@@ -378,10 +378,10 @@ class Envs:
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
-    # Speculative-step overhead optimizations outside the model forwards (verify
-    # prep, accept, relay), all bit-identical to the paths they replace. Verified on
-    # gfx1250 (MI455X), so on by default there only; 0 restores every old path at once,
-    # and explicitly set children win: SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY,
+    # Speculative-step overhead optimizations outside the model forwards (verify prep,
+    # accept, relay, graph inputs), all bit-identical to the paths they replace.
+    # Verified on gfx1250 (MI455X), so on by default there only; 0 restores every old
+    # path at once, and explicitly set children win: SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY,
     # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, SGLANG_OPT_SPEC_RELAY_IN_PLACE.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
@@ -2115,6 +2115,13 @@ class Envs:
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
     # SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.
     SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD = EnvBool(_nv_mega_default)
+    # A greedy top-k-1 chain verify (argmax, tree accept, the SGLANG_SIMULATE_ACC_LEN
+    # injection and the commit outputs) in two launches instead of 8-13
+    # (kernels/ops/speculative/chain_greedy_verify.py); the same values, with
+    # torch.argmax's tie and NaN choice. Follows
+    # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores eagle_sample +
+    # prepare_verify_commit_outputs.
+    SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY = EnvBool(_amd_spec_step_default)
     # Debug: every fused speculative-step path that has a stock counterpart also runs
     # the stock one on the same inputs and raises on the first difference (device
     # syncs every step; not for serving).
