@@ -290,10 +290,13 @@ QSA_TOPK_MAX_ROWS = 1 << 16
 _topk_counters: dict = {}
 
 
-def qsa_topk512_multiblock(logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+def qsa_topk512_multiblock(
+    logits: torch.Tensor, lengths: torch.Tensor, variant: int = 1
+) -> torch.Tensor:
     """Top-512 column indices of each fp32 row's first ``lengths[r]`` scores, as the
     stable one-block radix kernel writes them: ascending, ties at the 512th score to
-    the smallest indices, rows of length <= 512 as 0..length-1 with -1 padding."""
+    the smallest indices, rows of length <= 512 as 0..length-1 with -1 padding.
+    ``variant`` 2 finds each radix digit with the whole block (benchmarks only)."""
     rows, width = logits.shape
     out = torch.empty((rows, 512), dtype=torch.int32, device=logits.device)
     if rows == 0:
@@ -309,6 +312,6 @@ def qsa_topk512_multiblock(logits: torch.Tensor, lengths: torch.Tensor) -> torch
         (rows, blocks * QSA_TOPK_CHUNK), dtype=torch.int32, device=logits.device
     )
     _jit_qsa_topk_module().topk512(
-        logits, lengths[:rows], out, counters, seg_counts, seg_index
+        logits, lengths[:rows], out, counters, seg_counts, seg_index, variant
     )
     return out

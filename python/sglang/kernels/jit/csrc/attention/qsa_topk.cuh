@@ -98,35 +98,82 @@ SGL_DEVICE int block_exclusive_sum(int v, Shared& s, int& total) {
 }
 
 // The k-th largest key's top 8 * kPasses bits (low bits zero) among key_at(0..count),
-// k <= count, and the number of keys whose top bits are above it.
-template <int kPasses, typename KeyAt>
+// k <= count, and the number of keys whose top bits are above it. kWaveSelect: wave 0
+// sums the per-wave histograms and finds the digit alone (two block barriers a pass
+// instead of six).
+template <int kPasses, bool kWaveSelect, typename KeyAt>
 SGL_DEVICE void radix_select(KeyAt key_at, int count, int k, Shared& s, uint32_t& kth, int& greater) {
   uint32_t prefix = 0;
   int remaining = k;
   int above = 0;
+  int32_t* hist = s.hist[threadIdx.x >> 5];
+  if constexpr (kWaveSelect) {
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) s.hist[w][threadIdx.x] = 0;
+    __syncthreads();
+  }
 #pragma unroll 1
   for (int pass = 0; pass < kPasses; ++pass) {
     const int shift = 24 - 8 * pass;
     const uint32_t high = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8));
-    int32_t* hist = s.hist[threadIdx.x >> 5];
+    if constexpr (!kWaveSelect) {
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) s.hist[w][threadIdx.x] = 0;
-    __syncthreads();
+      for (int w = 0; w < kWarps; ++w) s.hist[w][threadIdx.x] = 0;
+      __syncthreads();
+    }
     for (int i = threadIdx.x; i < count; i += kThreads) {
       const uint32_t key = key_at(i);
       if ((key & high) == prefix) atomicAdd(&hist[(key >> shift) & 0xFF], 1);
     }
     __syncthreads();
-    const int bin = 255 - threadIdx.x;
-    int c = 0;
+    if constexpr (kWaveSelect) {
+      if (threadIdx.x < 32) {
+        const int lane = threadIdx.x;
+        int cnt[8];
+        int sum = 0;
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) c += s.hist[w][bin];
-    int total;
-    const int excl = block_exclusive_sum(c, s, total);
-    if (excl < remaining && excl + c >= remaining) {
-      s.prefix = prefix | (static_cast<uint32_t>(bin) << shift);
-      s.remaining = remaining - excl;
-      s.greater = above + excl;
+        for (int j = 0; j < 8; ++j) {
+          const int bin = 255 - (lane * 8 + j);
+          int c = 0;
+#pragma unroll
+          for (int w = 0; w < kWarps; ++w) {
+            c += s.hist[w][bin];
+            s.hist[w][bin] = 0;
+          }
+          cnt[j] = c;
+          sum += c;
+        }
+        int incl = sum;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+          const int n = __shfl_up(incl, d, 32);
+          if (lane >= d) incl += n;
+        }
+        int run = incl - sum;
+        if (run < remaining && incl >= remaining) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            if (run < remaining && run + cnt[j] >= remaining) {
+              s.prefix = prefix | (static_cast<uint32_t>(255 - (lane * 8 + j)) << shift);
+              s.remaining = remaining - run;
+              s.greater = above + run;
+            }
+            run += cnt[j];
+          }
+        }
+      }
+    } else {
+      const int bin = 255 - threadIdx.x;
+      int c = 0;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) c += s.hist[w][bin];
+      int total;
+      const int excl = block_exclusive_sum(c, s, total);
+      if (excl < remaining && excl + c >= remaining) {
+        s.prefix = prefix | (static_cast<uint32_t>(bin) << shift);
+        s.remaining = remaining - excl;
+        s.greater = above + excl;
+      }
     }
     __syncthreads();
     prefix = s.prefix;
@@ -187,6 +234,7 @@ SGL_DEVICE void ordered_select(
   }
 }
 
+template <bool kWaveSelect>
 __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Params p) {
   __shared__ Shared s;
   const int row = blockIdx.y;
@@ -233,7 +281,7 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
     const int r = static_cast<int>(
         (static_cast<int64_t>(kTargetCandidates) * kSamples + n - 1) / n);
     int unused;
-    radix_select<2>([&](int i) { return s.keys[i]; }, kSamples, r, s, bound, unused);
+    radix_select<2, kWaveSelect>([&](int i) { return s.keys[i]; }, kSamples, r, s, bound, unused);
   }
 
   int count = 0;
@@ -298,7 +346,7 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
       }
     }
     __syncthreads();
-    radix_select<4>([&](int i) { return s.keys[i]; }, candidates, kTopK, s, kth, greater);
+    radix_select<4, kWaveSelect>([&](int i) { return s.keys[i]; }, candidates, kTopK, s, kth, greater);
     ordered_select<kCapPerThread>(
         [&](int i) { return s.keys[i]; },
         [&](int i) { return s.index[i]; },
@@ -308,7 +356,7 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
         out,
         s);
   } else {
-    radix_select<4>([&](int i) { return order_key(x[i]); }, n, kTopK, s, kth, greater);
+    radix_select<4, kWaveSelect>([&](int i) { return order_key(x[i]); }, n, kTopK, s, kth, greater);
     ordered_select<kPerThread>(
         [&](int i) { return order_key(x[i]); }, [](int i) { return i; }, n, kth, kTopK - greater, out, s);
   }
@@ -323,7 +371,8 @@ void qsa_topk512_multiblock(
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView counters,
     tvm::ffi::TensorView seg_counts,
-    tvm::ffi::TensorView seg_index) {
+    tvm::ffi::TensorView seg_index,
+    int64_t variant) {
   using namespace host;
   using namespace qsa_topk;
   auto rows = SymbolicSize{"rows"};
@@ -358,10 +407,11 @@ void qsa_topk512_multiblock(
       .logits_stride = logits.stride(0),
       .max_blocks = static_cast<int32_t>(blocks),
   };
+  const auto kernel = variant == 2 ? topk512_multiblock_kernel<false> : topk512_multiblock_kernel<true>;
   LaunchKernel(
       dim3(static_cast<uint32_t>(blocks), static_cast<uint32_t>(num_rows)),
       dim3(kThreads),
-      device.unwrap())(topk512_multiblock_kernel, params);
+      device.unwrap())(kernel, params);
 }
 
 }  // namespace sglang
