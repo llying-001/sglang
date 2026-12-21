@@ -384,7 +384,7 @@ class Envs:
     # path at once, and explicitly set children win: SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY,
     # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, SGLANG_OPT_SPEC_RELAY_IN_PLACE,
     # SGLANG_OPT_SMALL_FIELD_COPY_ROCM, SGLANG_OPT_TRITON_FAST_LAUNCH,
-    # SGLANG_OPT_FUSED_REPLAY_METADATA.
+    # SGLANG_OPT_FUSED_REPLAY_METADATA, SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2142,6 +2142,11 @@ class Envs:
     # host time per launch. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 makes
     # every such launch kernel[grid](...) again.
     SGLANG_OPT_TRITON_FAST_LAUNCH = EnvBool(_amd_spec_step_default)
+    # QSA graph replay of a draft extend whose requests all extend by the same number
+    # of rows (the speculative decode path): row layout and compressed metadata in one
+    # launch, as decode and verify do, instead of a layout launch and a metadata
+    # launch; the same buffers. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION.
+    SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT = EnvBool(_amd_spec_step_default)
     # Debug: every fused speculative-step path that has a stock counterpart also runs
     # the stock one on the same inputs and raises on the first difference (device
     # syncs every step; not for serving).

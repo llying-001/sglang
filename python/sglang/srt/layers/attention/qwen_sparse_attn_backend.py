@@ -89,6 +89,8 @@ from sglang.srt.utils.aiter import use_aiter
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_UNIFORM_EXTEND_LAYOUT = envs.SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT.get()
+_SPEC_STEP_CHECK = envs.SGLANG_SPEC_STEP_CHECK.get()
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 # FA3 page-table rows are padded to a multiple of this many slots. Any value
@@ -1482,9 +1484,24 @@ class QwenSparseAttnBackend(AttentionBackend):
                 extend_lens = None
                 extend_len = int(spec_info.draft_token_num)
             else:
-                mode = 2
-                extend_len = 0
-                extend_lens = self._stage_extend_lens(spec_info, bs, num_rows)
+                # SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT: a draft extend whose
+                # requests all extend by the same number of rows (the decode
+                # path says so on its input) needs no layout launch.
+                uniform = (
+                    int(getattr(spec_info, "uniform_extend_len", 0) or 0)
+                    if _UNIFORM_EXTEND_LAYOUT
+                    else 0
+                )
+                # Whole buckets only: a padded request's staged extend length is
+                # the captured width, which is then this one too.
+                if uniform > 0 and bs * uniform == num_rows:
+                    mode = 3
+                    extend_len = uniform
+                    extend_lens = None
+                else:
+                    mode = 2
+                    extend_len = 0
+                    extend_lens = self._stage_extend_lens(spec_info, bs, num_rows)
         else:
             mode = 0
             extend_lens = None
@@ -1503,6 +1520,80 @@ class QwenSparseAttnBackend(AttentionBackend):
             pool=pool,
             seq_offset=seq_offset,
         )
+        if mode == 3 and _SPEC_STEP_CHECK:
+            self._check_uniform_extend_layout(
+                metadata,
+                bs=bs,
+                num_rows=num_rows,
+                seq_lens=seq_lens,
+                req_pool_indices=req_pool_indices,
+                spec_info=spec_info,
+                num_padding=num_padding,
+                seq_offset=seq_offset,
+            )
+
+    _uniform_extend_layout_checks = 0
+
+    def _check_uniform_extend_layout(
+        self,
+        metadata,
+        *,
+        bs,
+        num_rows,
+        seq_lens,
+        req_pool_indices,
+        spec_info,
+        num_padding,
+        seq_offset,
+    ) -> None:
+        """SGLANG_SPEC_STEP_CHECK: the graph buffers the one-launch draft-extend
+        refill wrote against the layout + row-metadata pair's. Syncs."""
+        from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
+
+        indexer = metadata.indexer_metadata
+
+        def buffers():
+            return {
+                "row lengths": metadata.sequence_lengths,
+                "row request slots": metadata.row_req_pool_indices,
+                "row prefix lengths": indexer.graph_prefix_lengths,
+                "compressed lengths": indexer.graph_compressed_lengths,
+                "write locs": indexer.graph_write_locs,
+                "page table": indexer.graph_compressed_page_table,
+                "logical positions": indexer.decode_logical_positions,
+                "ring slots": indexer.pending_ring_slots,
+                "ring group locs": indexer.graph_ring_group_locs,
+            }
+
+        fused = {name: buf.clone() for name, buf in buffers().items()}
+        launch_graph_metadata(
+            mode=2,
+            bs=bs,
+            num_rows=num_rows,
+            seq_lens=seq_lens,
+            req_pool_indices=req_pool_indices,
+            extend_lens=self._stage_extend_lens(spec_info, bs, num_rows),
+            extend_len=0,
+            num_padding=num_padding,
+            metadata=metadata,
+            req_to_token=self.req_to_token,
+            pool=indexer.token_to_kv_pool,
+            seq_offset=seq_offset,
+        )
+        for name, stock in buffers().items():
+            if not torch.equal(stock, fused[name]):
+                raise RuntimeError(
+                    "SGLANG_SPEC_STEP_CHECK: the one-launch draft-extend QSA "
+                    f"metadata differs from the layout + row launches in {name}"
+                )
+        cls = QwenSparseAttnBackend
+        cls._uniform_extend_layout_checks += 1
+        if cls._uniform_extend_layout_checks in (1, 100, 1000, 10000):
+            logger.info(
+                "SGLANG_SPEC_STEP_CHECK: %d one-launch draft-extend QSA metadata "
+                "refills matched the layout + row launches",
+                cls._uniform_extend_layout_checks,
+            )
 
     def _update_qsa_cuda_graph_metadata(
         self, metadata: QSAIndexerMetadata, req_pool_indices: torch.Tensor
