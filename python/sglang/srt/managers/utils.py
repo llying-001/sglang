@@ -55,6 +55,31 @@ logger = logging.getLogger(__name__)
 
 # Async copy of the top logprobs to the host: one copy for the [rows, k] tensor
 # (every row asks the same k), or one batched copy for the per-row list.
+_JOIN_RESULT_D2H = envs.SGLANG_OPT_SPEC_JOIN_RESULT_D2H.get()
+
+
+def _joined_view(first: Any, second: Any) -> Optional[torch.Tensor]:
+    """One 1-D tensor over ``first`` and ``second`` when ``second``'s elements
+    follow ``first``'s in the same allocation (the fused chain verify lays the
+    token ids and the accept lengths out that way), else None."""
+    if not (
+        torch.is_tensor(first)
+        and torch.is_tensor(second)
+        and first.dtype == second.dtype
+        and first.device == second.device
+        and first.numel() > 0
+        and second.numel() > 0
+        and first.is_contiguous()
+        and second.is_contiguous()
+    ):
+        return None
+    if second.data_ptr() != first.data_ptr() + first.numel() * first.element_size():
+        return None
+    if first.untyped_storage().data_ptr() != second.untyped_storage().data_ptr():
+        return None
+    return torch.as_strided(first.reshape(-1), (first.numel() + second.numel(),), (1,))
+
+
 def _async_d2h_top_logprobs(
     rows: Optional[Union[torch.Tensor, List]],
 ) -> Optional[Union[torch.Tensor, List]]:
@@ -400,10 +425,22 @@ class GenerationBatchResult:
                     slot_idx, "cap_lens", self.cap_lens, copy_stream
                 )
         else:
-            self.next_token_ids = _async_d2h(self.next_token_ids)
+            joined = (
+                _joined_view(self.next_token_ids, self.accept_lens)
+                if _JOIN_RESULT_D2H
+                else None
+            )
+            if joined is not None:
+                # SGLANG_OPT_SPEC_JOIN_RESULT_D2H: one copy for the pair
+                ids, lens = self.next_token_ids, self.accept_lens
+                host = _async_d2h(joined)
+                self.next_token_ids = host[: ids.numel()].view(ids.shape)
+                self.accept_lens = host[ids.numel() :].view(lens.shape)
+            else:
+                self.next_token_ids = _async_d2h(self.next_token_ids)
 
-            if self.accept_lens is not None:
-                self.accept_lens = _async_d2h(self.accept_lens)
+                if self.accept_lens is not None:
+                    self.accept_lens = _async_d2h(self.accept_lens)
 
             if self.block_accept_lens is not None:
                 self.block_accept_lens = _async_d2h(self.block_accept_lens)

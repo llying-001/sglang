@@ -384,7 +384,8 @@ class Envs:
     # path at once, and explicitly set children win: SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY,
     # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, SGLANG_OPT_SPEC_RELAY_IN_PLACE,
     # SGLANG_OPT_SMALL_FIELD_COPY_ROCM, SGLANG_OPT_TRITON_FAST_LAUNCH,
-    # SGLANG_OPT_FUSED_REPLAY_METADATA, SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT.
+    # SGLANG_OPT_FUSED_REPLAY_METADATA, SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT,
+    # SGLANG_OPT_SPEC_JOIN_RESULT_D2H.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2147,6 +2148,12 @@ class Envs:
     # launch, as decode and verify do, instead of a layout launch and a metadata
     # launch; the same buffers. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION.
     SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT = EnvBool(_amd_spec_step_default)
+    # A speculative step's token ids and accept lengths reach the host in one pinned
+    # copy instead of two: the fused chain verify allocates them back to back and
+    # copy_to_cpu copies the pair (each D2H launch is ~15 us of scheduler CPU on ROCm).
+    # Same values. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the
+    # two allocations and copies.
+    SGLANG_OPT_SPEC_JOIN_RESULT_D2H = EnvBool(_amd_spec_step_default)
     # Debug: every fused speculative-step path that has a stock counterpart also runs
     # the stock one on the same inputs and raises on the first difference (device
     # syncs every step; not for serving).
