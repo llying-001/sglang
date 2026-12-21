@@ -119,7 +119,8 @@ def _hcg_down_kernel(
         if PENDING:
             yv = y_2d.slice(i * BLOCK_M, BLOCK_M).load(layout=BLK)
             x = (x.to(ttgl.float32) + gate[:, None] * yv.to(ttgl.float32)).to(dt)
-            if nb == 0:
+            # Each chunk of the combined residual is written by a different N block.
+            if nb == i:
                 offs_k = k_base + i * BK + ttgl.arange(0, BK, layout=COLS)
                 ttgl.store(
                     hout_ptr + offs_m[:, None].to(ttgl.int64) * stride_hout + offs_k[None, :],

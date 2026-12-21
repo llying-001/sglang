@@ -536,6 +536,9 @@ def hc_mix_opt(
     if c["DOWN_IMPL"] == "gluon":
         from sglang.kernels.ops.gemm.hc_mix_gluon import launch_down
 
+        # N block i stores chunk i of the combined residual.
+        assert pending is None or nb >= hs // spb // c["BK"]
+
         launch_down(
             down_grid, h, y, gp, x, w_down, inject_weight if ni else w_down, norm_weight, part, ss, m, 1.0 / hc,
             k=k, hs=hs, hc=hc, r=r, ni=ni, nb_down=nb_down, np_=np_, spb=spb, pending=pending is not None,
