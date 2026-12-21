@@ -36,11 +36,17 @@ constexpr int kCapacity = 4096;
 constexpr int kCapPerThread = kCapacity / kThreads;
 constexpr int kTargetCandidates = 1536;
 constexpr int kMaxBlocks = 64;
+// Expanded output: each block is kRatio tokens; kRatio - 1 tail tokens follow.
+constexpr int kRatio = 4;
+constexpr int kTokenWidth = kTopK * kRatio + kRatio - 1;
 
 struct Params {
   const float* logits;
   const int32_t* lengths;
   int32_t* out;
+  int32_t* tokens;
+  const int32_t* positions;
+  const int32_t* seq_lens;
   int32_t* counters;
   int32_t* seg_counts;
   int32_t* seg_index;
@@ -184,10 +190,10 @@ SGL_DEVICE void radix_select(KeyAt key_at, int count, int k, Shared& s, uint32_t
   greater = above;
 }
 
-// Writes, in index order, the keys above kth and the first `need` keys equal to it.
-template <int kItems, typename KeyAt, typename IndexAt>
+// Emits, in index order, the keys above kth and the first `need` keys equal to it.
+template <int kItems, typename KeyAt, typename IndexAt, typename Emit>
 SGL_DEVICE void ordered_select(
-    KeyAt key_at, IndexAt index_at, int count, uint32_t kth, int need, int32_t* out, Shared& s) {
+    KeyAt key_at, IndexAt index_at, int count, uint32_t kth, int need, Emit emit, Shared& s) {
   int tie_base = 0;
   int out_base = 0;
 #pragma unroll 1
@@ -226,7 +232,7 @@ SGL_DEVICE void ordered_select(
           take = rank < need;
           ++rank;
         }
-        if (take) out[pos++] = index_at(beg + j);
+        if (take) emit(pos++, index_at(beg + j));
       }
     }
     tie_base += tie_total;
@@ -234,16 +240,40 @@ SGL_DEVICE void ordered_select(
   }
 }
 
-template <bool kWaveSelect>
+// The expansion's tail: the visible tokens of the query's open compression group,
+// right after the expanded blocks (expand_qsa_block_indices).
+SGL_DEVICE int32_t tail_token(int t, int position, int seq_len) {
+  const int visible = position + 1;
+  const int start = visible / kRatio * kRatio;
+  const int token = start + t;
+  return t < visible - start && token < seq_len ? token : -1;
+}
+
+template <bool kWaveSelect, bool kExpand>
 __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Params p) {
   __shared__ Shared s;
   const int row = blockIdx.y;
   const int b = blockIdx.x;
   const int n = p.lengths[row];
-  int32_t* out = p.out + static_cast<int64_t>(row) * kTopK;
+  int32_t* out = kExpand ? p.tokens + static_cast<int64_t>(row) * kTokenWidth : p.out + static_cast<int64_t>(row) * kTopK;
   if (n <= kTopK) {
     if (b == 0) {
-      for (int i = threadIdx.x; i < kTopK; i += kThreads) out[i] = i < n ? i : -1;
+      if constexpr (kExpand) {
+        const int seq_len = p.seq_lens[row];
+        const int position = p.positions[row];
+        const int valid = max(n, 0) * kRatio;
+        for (int c = threadIdx.x; c < kTokenWidth; c += kThreads) {
+          int32_t v = -1;
+          if (c < valid) {
+            v = c < seq_len ? c : -1;
+          } else if (c < valid + kRatio - 1) {
+            v = tail_token(c - valid, position, seq_len);
+          }
+          out[c] = v;
+        }
+      } else {
+        for (int i = threadIdx.x; i < kTopK; i += kThreads) out[i] = i < n ? i : -1;
+      }
     }
     return;
   }
@@ -316,6 +346,18 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
   const int candidates = s.seg_offset[nblocks];
   uint32_t kth;
   int greater;
+  const int seq_len = kExpand ? p.seq_lens[row] : 0;
+  auto emit = [&](int pos, int idx) {
+    if constexpr (kExpand) {
+#pragma unroll
+      for (int o = 0; o < kRatio; ++o) {
+        const int token = idx * kRatio + o;
+        out[pos * kRatio + o] = token < seq_len ? token : -1;
+      }
+    } else {
+      out[pos] = idx;
+    }
+  };
   if (candidates >= kTopK && candidates <= kCapacity) {
     const int32_t* segs = p.seg_index + static_cast<int64_t>(row) * p.max_blocks * kChunk;
     int idx[kCapPerThread];
@@ -353,35 +395,41 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
         candidates,
         kth,
         kTopK - greater,
-        out,
+        emit,
         s);
   } else {
     radix_select<4, kWaveSelect>([&](int i) { return order_key(x[i]); }, n, kTopK, s, kth, greater);
     ordered_select<kPerThread>(
-        [&](int i) { return order_key(x[i]); }, [](int i) { return i; }, n, kth, kTopK - greater, out, s);
+        [&](int i) { return order_key(x[i]); }, [](int i) { return i; }, n, kth, kTopK - greater, emit, s);
+  }
+  if constexpr (kExpand) {
+    if (threadIdx.x < kRatio - 1) {
+      out[kTopK * kRatio + threadIdx.x] = tail_token(threadIdx.x, p.positions[row], seq_len);
+    }
   }
   if (threadIdx.x == 0) p.counters[row] = 0;
 }
 
 }  // namespace qsa_topk
 
-void qsa_topk512_multiblock(
+namespace qsa_topk {
+
+inline void launch(
     tvm::ffi::TensorView logits,
     tvm::ffi::TensorView lengths,
-    tvm::ffi::TensorView out,
     tvm::ffi::TensorView counters,
     tvm::ffi::TensorView seg_counts,
     tvm::ffi::TensorView seg_index,
-    int64_t variant) {
+    int64_t variant,
+    Params params,
+    bool expand) {
   using namespace host;
-  using namespace qsa_topk;
   auto rows = SymbolicSize{"rows"};
   auto width = SymbolicSize{"width"};
   auto device = SymbolicDevice{};
   device.set_options<kDLGPU>();
   TensorMatcher({rows, width}).with_strides({-1, 1}).with_dtype<fp32_t>().with_device(device).verify(logits);
   TensorMatcher({rows}).with_dtype<int32_t>().with_device(device).verify(lengths);
-  TensorMatcher({rows, kTopK}).with_dtype<int32_t>().with_device(device).verify(out);
   auto counter_rows = SymbolicSize{"counter_rows"};
   TensorMatcher({counter_rows}).with_dtype<int32_t>().with_device(device).verify(counters);
   auto max_blocks = SymbolicSize{"max_blocks"};
@@ -397,21 +445,70 @@ void qsa_topk512_multiblock(
   CHECK_HOST(seg_width.unwrap() == blocks * kChunk) << "qsa_topk512_multiblock: segment width";
   CHECK_HOST(counter_rows.unwrap() >= num_rows) << "qsa_topk512_multiblock: counters";
 
-  const auto params = Params{
-      .logits = static_cast<const float*>(logits.data_ptr()),
-      .lengths = static_cast<const int32_t*>(lengths.data_ptr()),
-      .out = static_cast<int32_t*>(out.data_ptr()),
-      .counters = static_cast<int32_t*>(counters.data_ptr()),
-      .seg_counts = static_cast<int32_t*>(seg_counts.data_ptr()),
-      .seg_index = static_cast<int32_t*>(seg_index.data_ptr()),
-      .logits_stride = logits.stride(0),
-      .max_blocks = static_cast<int32_t>(blocks),
-  };
-  const auto kernel = variant == 2 ? topk512_multiblock_kernel<false> : topk512_multiblock_kernel<true>;
+  params.logits = static_cast<const float*>(logits.data_ptr());
+  params.lengths = static_cast<const int32_t*>(lengths.data_ptr());
+  params.counters = static_cast<int32_t*>(counters.data_ptr());
+  params.seg_counts = static_cast<int32_t*>(seg_counts.data_ptr());
+  params.seg_index = static_cast<int32_t*>(seg_index.data_ptr());
+  params.logits_stride = logits.stride(0);
+  params.max_blocks = static_cast<int32_t>(blocks);
+  const bool wave = variant != 2;
+  const auto kernel = expand ? (wave ? topk512_multiblock_kernel<true, true> : topk512_multiblock_kernel<false, true>)
+                             : (wave ? topk512_multiblock_kernel<true, false> : topk512_multiblock_kernel<false, false>);
   LaunchKernel(
       dim3(static_cast<uint32_t>(blocks), static_cast<uint32_t>(num_rows)),
       dim3(kThreads),
       device.unwrap())(kernel, params);
+}
+
+}  // namespace qsa_topk
+
+// Top-512 column indices per row ([rows, 512]).
+void qsa_topk512_multiblock(
+    tvm::ffi::TensorView logits,
+    tvm::ffi::TensorView lengths,
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView counters,
+    tvm::ffi::TensorView seg_counts,
+    tvm::ffi::TensorView seg_index,
+    int64_t variant) {
+  using namespace host;
+  using namespace qsa_topk;
+  auto rows = SymbolicSize{"rows"};
+  auto device = SymbolicDevice{};
+  device.set_options<kDLGPU>();
+  TensorMatcher({rows, kTopK}).with_dtype<int32_t>().with_device(device).verify(out);
+  Params params{};
+  params.out = static_cast<int32_t*>(out.data_ptr());
+  launch(logits, lengths, counters, seg_counts, seg_index, variant, params, false);
+}
+
+// The same selection written as expand_qsa_block_indices writes it: [rows, 2051]
+// logical token indices (each block's 4 tokens below the row's sequence length,
+// then the open group's visible tail, -1 elsewhere).
+void qsa_topk512_expand_multiblock(
+    tvm::ffi::TensorView logits,
+    tvm::ffi::TensorView lengths,
+    tvm::ffi::TensorView positions,
+    tvm::ffi::TensorView seq_lens,
+    tvm::ffi::TensorView tokens,
+    tvm::ffi::TensorView counters,
+    tvm::ffi::TensorView seg_counts,
+    tvm::ffi::TensorView seg_index,
+    int64_t variant) {
+  using namespace host;
+  using namespace qsa_topk;
+  auto rows = SymbolicSize{"rows"};
+  auto device = SymbolicDevice{};
+  device.set_options<kDLGPU>();
+  TensorMatcher({rows, kTokenWidth}).with_dtype<int32_t>().with_device(device).verify(tokens);
+  TensorMatcher({rows}).with_dtype<int32_t>().with_device(device).verify(positions);
+  TensorMatcher({rows}).with_dtype<int32_t>().with_device(device).verify(seq_lens);
+  Params params{};
+  params.tokens = static_cast<int32_t*>(tokens.data_ptr());
+  params.positions = static_cast<const int32_t*>(positions.data_ptr());
+  params.seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr());
+  launch(logits, lengths, counters, seg_counts, seg_index, variant, params, true);
 }
 
 }  // namespace sglang

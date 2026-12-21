@@ -14,6 +14,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     qsa_decode_topk,
     qsa_fast_topk,
+    use_multiblock_topk,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     build_group_ring_slots,
@@ -744,6 +745,24 @@ class QSAIndexer(MultiPlatformOp):
             rows_per_request=rows_per_request,
             num_query_heads=self.index_n_heads,
         )
+        if (
+            use_fast_topk
+            and self.compress_ratio == 4
+            and self.token_topk == 4 * self.block_topk
+            and use_multiblock_topk(logits, compressed_lengths, self.block_topk)
+        ):
+            from sglang.kernels.ops.attention.qsa_indexer import (
+                qsa_topk512_expand_multiblock,
+            )
+
+            # Top-k and block expansion in one launch; the backend leaves rows of
+            # token indices as they are, so this also covers deferred expansion.
+            return qsa_topk512_expand_multiblock(
+                logits,
+                compressed_lengths.to(torch.int32),
+                query_positions,
+                sequence_lengths,
+            )
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
             # skip the generic zero-fill + subtract.

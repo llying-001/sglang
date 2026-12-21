@@ -124,7 +124,7 @@ def _hip_radix_topk(
     return indices
 
 
-def _use_multiblock_topk(logits: torch.Tensor, lengths: torch.Tensor, topk: int) -> bool:
+def use_multiblock_topk(logits: torch.Tensor, lengths: torch.Tensor, topk: int) -> bool:
     if topk != 512 or os.environ.get("SGLANG_QWEN38_OPT_QSA_TOPK", "0") != "1":
         return False
     from sglang.kernels.ops.attention.qsa_indexer import (
@@ -149,7 +149,7 @@ def qsa_decode_topk(
 ) -> torch.Tensor:
     """qsa_fast_topk for rows that all start at column 0 (decode), on CUDA/HIP."""
     lengths = lengths.to(torch.int32)
-    if _use_multiblock_topk(logits, lengths, topk):
+    if use_multiblock_topk(logits, lengths, topk):
         from sglang.kernels.ops.attention.qsa_indexer import qsa_topk512_multiblock
 
         return qsa_topk512_multiblock(logits, lengths)
