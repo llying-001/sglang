@@ -5,7 +5,7 @@ from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import get_bool_env_var, is_hip
 
 _is_hip = is_hip()
 
@@ -134,6 +134,52 @@ def fused_sigmoid_mul(
         **pdl_kwargs,
     )
     return (q, s) if quant else out
+
+
+_OPT_ATTN_GLUE = get_bool_env_var("SGLANG_QWEN38_OPT_ATTN_GLUE")
+
+
+def fused_sigmoid_mul_fp8_linear_applies(
+    attn_output: torch.Tensor, gate, linear: torch.nn.Module
+) -> bool:
+    """Whether fused_sigmoid_mul_fp8_linear serves this gated output projection:
+    a TP1 Quark per-channel FP8 linear with dynamic per-token input, no bias."""
+    if not (_OPT_ATTN_GLUE and is_hip() and gate is not None and attn_output.is_cuda):
+        return False
+    scheme = getattr(linear, "scheme", None)
+    return (
+        attn_output.ndim == 2
+        and attn_output.dtype == torch.bfloat16
+        and attn_output.shape[0] > 0
+        and type(scheme).__name__ == "QuarkW8A8Fp8"
+        and scheme.per_token
+        and scheme.weight_qscheme == "per_channel"
+        and getattr(linear, "input_scale", None) is None
+        and getattr(linear, "weight_scale", None) is not None
+        and linear.bias is None
+        and getattr(linear, "input_size_per_partition", None)
+        == getattr(linear, "input_size", None)
+        and not getattr(linear, "use_decode_attn_tp", False)
+        and not torch.compiler.is_compiling()
+    )
+
+
+def fused_sigmoid_mul_fp8_linear(
+    attn_output: torch.Tensor, gate: torch.Tensor, linear: torch.nn.Module
+) -> torch.Tensor:
+    """linear(attn_output * sigmoid(gate)) with the per-token FP8 quant of the
+    linear's input done in the gate kernel instead of a separate quant kernel."""
+    from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
+
+    q, scale = fused_sigmoid_mul(attn_output, gate, quant=True)
+    return apply_fp8_linear(
+        q,
+        linear.weight,
+        linear.weight_scale,
+        input_scale=scale,
+        cutlass_fp8_supported=linear.scheme.cutlass_fp8_supported,
+        use_per_token_if_dynamic=True,
+    )
 
 
 @triton.jit
