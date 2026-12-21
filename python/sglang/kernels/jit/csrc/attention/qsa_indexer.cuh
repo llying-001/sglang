@@ -387,25 +387,24 @@ struct QsaIndexPrepCompressParams {
  * ring entries or rows of this CTA, so no other CTA writes what it reads.
  */
 template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
-__global__ __launch_bounds__(128) void qsa_index_prep_compress_kernel(
+__global__ __launch_bounds__(512) void qsa_index_prep_compress_kernel(
     const QsaIndexPrepCompressParams __grid_constant__ params) {
   using namespace device;
   constexpr int kPerLane = kHeadDim / kWarpThreads;
   using vec_t = AlignedVector<T, kPerLane>;
   using out_vec_t = AlignedVector<TOut, kPerLane>;
-  const uint32_t warp = threadIdx.x / kWarpThreads;
+  // Four warps per row, as in qsa_index_q_prep_kernel (one CTA per token there).
+  const uint32_t warp_all = threadIdx.x / kWarpThreads;
+  const uint32_t warp = warp_all % 4;
   const uint32_t lane = threadIdx.x % kWarpThreads;
-  __shared__ T smem_rows[4][kHeadDim];
+  __shared__ T smem_rows[16][kHeadDim];
 
   device::PDLWaitPrimary<kUsePDL>();
 
   const QsaIndexQPrepParams& qp = params.prep;
   const int32_t row0 = static_cast<int32_t>(blockIdx.x) * params.rows_per_cta;
-  for (int32_t r = 0; r < params.rows_per_cta; ++r) {
-    const int32_t token = row0 + r;
-    if (token >= params.num_tokens) {
-      break;
-    }
+  const int32_t token = row0 + static_cast<int32_t>(warp_all / 4);
+  if (token < params.num_tokens) {
     const int64_t qk_row = static_cast<int64_t>(token) * (qp.num_q_heads + 1) * kHeadDim;
     const int64_t loc = qp.cache_loc[token];
     int64_t pos[3];
@@ -418,9 +417,9 @@ __global__ __launch_bounds__(128) void qsa_index_prep_compress_kernel(
       TOut* out_row = static_cast<TOut*>(qp.q_out) + (static_cast<int64_t>(token) * qp.q_heads_padded + h) * kHeadDim;
       if (h < qp.num_q_heads) {
         const T* x_row = static_cast<const T*>(qp.qk) + qk_row + h * kHeadDim;
-        qsa_gemma_norm_row<T, kHeadDim>(x_row, static_cast<const T*>(qp.weight), qp.eps, smem_rows[warp]);
+        qsa_gemma_norm_row<T, kHeadDim>(x_row, static_cast<const T*>(qp.weight), qp.eps, smem_rows[warp_all]);
         qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
-            smem_rows[warp], out_row, qp.cos_sin_cache, qp.axis_map, pos, qp.rotary_dim);
+            smem_rows[warp_all], out_row, qp.cos_sin_cache, qp.axis_map, pos, qp.rotary_dim);
       } else {
         out_vec_t zv;
         zv.fill(DTypeTrait<TOut>::from(0.0f));
@@ -442,8 +441,8 @@ __global__ __launch_bounds__(128) void qsa_index_prep_compress_kernel(
   __syncthreads();
 
   const QsaIndexKCompressParams& cp = params.comp;
-  const int32_t group = row0 + static_cast<int32_t>(warp);
-  if (static_cast<int32_t>(warp) < params.rows_per_cta && group < cp.num_groups) {
+  const int32_t group = row0 + static_cast<int32_t>(warp_all);
+  if (static_cast<int32_t>(warp_all) < params.rows_per_cta && group < cp.num_groups) {
     const int32_t* locs = cp.group_locs + group * cp.compress_ratio;
     const int32_t loc0 = locs[0];
     float mf[kPerLane];
@@ -462,14 +461,14 @@ __global__ __launch_bounds__(128) void qsa_index_prep_compress_kernel(
     for (int i = 0; i < kPerLane; ++i) {
       const T m = DTypeTrait<T>::from(acc[i] * inv_ratio);
       mf[i] = static_cast<float>(m);
-      smem_rows[warp][lane * kPerLane + i] = m;
+      smem_rows[warp_all][lane * kPerLane + i] = m;
     }
     __syncwarp();
     float ss = 0.0f;
     if (lane < kHeadDim / 8) {
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        const float f = static_cast<float>(smem_rows[warp][lane * 8 + j]);
+        const float f = static_cast<float>(smem_rows[warp_all][lane * 8 + j]);
         ss += f * f;
       }
     }
@@ -478,7 +477,7 @@ __global__ __launch_bounds__(128) void qsa_index_prep_compress_kernel(
 #pragma unroll
     for (int i = 0; i < kPerLane; ++i) {
       const float wf = static_cast<float>(static_cast<const T*>(cp.weight)[lane * kPerLane + i]);
-      smem_rows[warp][lane * kPerLane + i] = DTypeTrait<T>::from(mf[i] * nf * (1.0f + wf));
+      smem_rows[warp_all][lane * kPerLane + i] = DTypeTrait<T>::from(mf[i] * nf * (1.0f + wf));
     }
     __syncwarp();
     int64_t pos[3];
@@ -488,7 +487,7 @@ __global__ __launch_bounds__(128) void qsa_index_prep_compress_kernel(
     }
     TOut* out_row = static_cast<TOut*>(cp.compressed_k_buffer) + static_cast<int64_t>(cp.write_locs[group]) * kHeadDim;
     qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
-        smem_rows[warp], out_row, cp.cos_sin_cache, cp.axis_map, pos, cp.rotary_dim);
+        smem_rows[warp_all], out_row, cp.cos_sin_cache, cp.axis_map, pos, cp.rotary_dim);
   }
 
   device::PDLTriggerSecondary<kUsePDL>();
@@ -722,7 +721,10 @@ void qsa_index_prep_compress(
       .num_tokens = static_cast<int32_t>(num_tokens),
       .rows_per_cta = static_cast<int32_t>(rows_per_cta),
   };
-  LaunchKernel(static_cast<uint32_t>(div_ceil(num_tokens, rows_per_cta)), 128, device.unwrap())
+  LaunchKernel(
+      static_cast<uint32_t>(div_ceil(num_tokens, rows_per_cta)),
+      static_cast<uint32_t>(128 * rows_per_cta),
+      device.unwrap())
       .enable_pdl(kUsePDL)(qsa_index_prep_compress_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
 }
 

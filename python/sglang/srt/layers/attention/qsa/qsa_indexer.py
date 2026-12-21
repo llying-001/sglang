@@ -49,6 +49,33 @@ _is_npu = is_npu()
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 
 
+def _topk_hist_enabled(q: torch.Tensor) -> bool:
+    """Histogram top-k: HIP, where decode scoring runs the Triton MQA kernel."""
+    if os.environ.get("SGLANG_QWEN38_OPT_QSA_TOPK", "0") != "1":
+        return False
+    from sglang.srt.layers.attention.qsa.mqa import HAS_TILELANG, HAS_TRITON_QSA_MQA
+    from sglang.srt.utils import is_hip
+
+    return is_hip() and not HAS_TILELANG and HAS_TRITON_QSA_MQA
+
+
+# Per-device int32 [rows, bins] score histograms of the decode top-k, zero
+# between calls (the top-k clears its rows). Graphs keep the address, so a
+# buffer is never freed.
+_score_hists: dict = {}
+
+
+def _score_hist_buffer(device, rows: int) -> torch.Tensor:
+    from sglang.kernels.ops.attention.qsa_mqa import SCORE_HIST_BINS
+
+    bufs = _score_hists.setdefault(device, [])
+    if not bufs or bufs[-1].shape[0] < rows:
+        bufs.append(
+            torch.zeros((max(rows, 1024), SCORE_HIST_BINS), dtype=torch.int32, device=device)
+        )
+    return bufs[-1]
+
+
 def _prep_compress_enabled() -> bool:
     return os.environ.get("SGLANG_QWEN38_OPT_QSA_INDEXER", "0") == "1"
 
@@ -695,6 +722,36 @@ class QSAIndexer(MultiPlatformOp):
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )
+        if use_fast_topk and _topk_hist_enabled(q):
+            # The scoring also builds each row's coarse score histogram, from
+            # which the top-k selects in one pass over the scores.
+            from sglang.kernels.ops.attention.qsa_mqa import triton_qsa_mqa_decode_hist
+            from sglang.srt.layers.attention.qsa.kernel import qsa_decode_topk_hist
+
+            hist = _score_hist_buffer(q.device, q.shape[0])
+            logits = triton_qsa_mqa_decode_hist(
+                q,
+                compressed_cache,
+                compressed_page_table,
+                compressed_lengths,
+                max_model_len,
+                hist,
+                min_scored_len=self.block_topk,
+                rows_per_request=rows_per_request,
+                num_query_heads=self.index_n_heads,
+            )
+            block_indices = qsa_decode_topk_hist(
+                logits, compressed_lengths, hist, self.block_topk
+            )
+            if defer_expansion:
+                return block_indices
+            return expand_qsa_block_indices(
+                block_indices,
+                query_positions,
+                sequence_lengths,
+                compress_ratio=self.compress_ratio,
+                token_topk=self.token_topk,
+            )
         logits = qsa_mqa_decode(
             q,
             compressed_cache,
