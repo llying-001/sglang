@@ -330,6 +330,16 @@ def gdn_replayssm_spec_circular_kernel(
             conv_w, stride_cw_dim, stride_cw_w, conv_bias,
             cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
         )  # fmt: skip
+        # The checkpoint tile, issued before the gate / norm work that precedes its use.
+        sc_pre = tl.load(
+            h0
+            + tl.maximum(state_idx, 0) * stride_state_slot
+            + i_hv * V * K
+            + o_v[:, None] * K
+            + o_k1[None, :],
+            mask=mask_v[:, None] & mask_k1[None, :] & (state_idx > NULL_BLOCK_ID),
+            other=0.0,
+        )
         if conv_ok:
             win_row = tl.load(conv_win_idx + i_n * stride_widx).to(tl.int64)
             win_base = conv_win + win_row * stride_win_row
@@ -496,7 +506,12 @@ def gdn_replayssm_spec_circular_kernel(
             + o_v[:, None] * K
             + o_kt[None, :]
         )
-        sc_tile = tl.load(p_h0, mask=mask_v[:, None] & mask_kt[None, :], other=0.0)
+        if CONV_FUSED:
+            sc_tile = sc_pre
+        else:
+            sc_tile = tl.load(
+                p_h0, mask=mask_v[:, None] & mask_kt[None, :], other=0.0
+            )
 
         qT = tl.trans(q_tile)
         kT = tl.trans(k_tile)
