@@ -26,6 +26,9 @@ BF16 before the GEMM instead of ``h * rstd * (1 + w)``.
 
 from __future__ import annotations
 
+import json
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -406,6 +409,9 @@ def _hcx_up_kernel(
 # Tuned on MI455 (gfx1250) at K=10240, R=320, HS=2560 with cold weights.
 _CFG = dict(
     DOWN_IMPL="gluon",
+    UP_IMPL="triton",
+    RC=64,
+    G_UP_WARPS=4,
     BK=256,
     G_DOWN_WARPS=4,
     SPB=2,
@@ -422,6 +428,10 @@ _CFG = dict(
 )
 
 
+# A/B overrides of _CFG, e.g. SGLANG_QWEN38_OPT_HC_MIX_CFG='{"UP_IMPL": "gluon"}'.
+_CFG.update(json.loads(os.environ.get("SGLANG_QWEN38_OPT_HC_MIX_CFG", "{}")))
+
+
 def _shape_ok(hs: int, r: int, c: dict) -> bool:
     try:
         _split_pow2(hs // c["SPB"])
@@ -433,6 +443,7 @@ def _shape_ok(hs: int, r: int, c: dict) -> bool:
         and (hs // c["SPB"]) % c["BK"] == 0
         and hs % c["BLOCK_J"] == 0
         and r % c["RED_BLOCK_R"] == 0
+        and r % c["RC"] == 0
     )
 
 
@@ -593,36 +604,46 @@ def hc_mix_opt(
             num_warps=c["RED_WARPS"],
         )
     up_bm = c["UP_BLOCK_M"]
-    _hcx_up_kernel[(hs // c["BLOCK_J"], triton.cdiv(m, up_bm))](
-        part,
-        ss,
-        t,
-        rstd,
-        w_up,
-        x,
-        norm_weight,
-        out,
-        g if ni else part,
-        m,
-        m,
-        x.stride(0),
-        out.stride(0),
-        1.0 / hc,
-        eps,
-        HS=hs,
-        HC=hc,
-        R=r,
-        NI=ni,
-        S=s,
-        S_P2=s_p2,
-        SPB=spb,
-        NP=np_,
-        G_COL=g_col,
-        REDUCE=reduce_in_up,
-        BLOCK_M=up_bm,
-        BLOCK_J=c["BLOCK_J"],
-        RA=ra,
-        RB=rb,
-        num_warps=c["UP_WARPS"],
-    )
+    up_grid = (hs // c["BLOCK_J"], triton.cdiv(m, up_bm))
+    if c["UP_IMPL"] == "gluon":
+        from sglang.kernels.ops.gemm.hc_mix_gluon import launch_up
+
+        launch_up(
+            up_grid, part, ss, t, rstd, w_up, x, norm_weight, out, g if ni else part, m, 1.0 / hc, eps,
+            hs=hs, hc=hc, r=r, ni=ni, s=s, spb=spb, np_=np_, g_col=g_col, reduce=reduce_in_up,
+            block_m=up_bm, block_j=c["BLOCK_J"], rc=c["RC"], num_warps=c["G_UP_WARPS"],
+        )
+    else:
+        _hcx_up_kernel[up_grid](
+            part,
+            ss,
+            t,
+            rstd,
+            w_up,
+            x,
+            norm_weight,
+            out,
+            g if ni else part,
+            m,
+            m,
+            x.stride(0),
+            out.stride(0),
+            1.0 / hc,
+            eps,
+            HS=hs,
+            HC=hc,
+            R=r,
+            NI=ni,
+            S=s,
+            S_P2=s_p2,
+            SPB=spb,
+            NP=np_,
+            G_COL=g_col,
+            REDUCE=reduce_in_up,
+            BLOCK_M=up_bm,
+            BLOCK_J=c["BLOCK_J"],
+            RA=ra,
+            RB=rb,
+            num_warps=c["UP_WARPS"],
+        )
     return out, g
