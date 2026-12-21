@@ -58,6 +58,7 @@ def _router_topk_kernel(
     OPERAND_LAYOUT_A: gl.constexpr,
     OPERAND_LAYOUT_B: gl.constexpr,
     ROW_LAYOUT: gl.constexpr,
+    LANE_LAYOUT: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     DO_GEMM: gl.constexpr,
     DO_ROUTE: gl.constexpr,
@@ -200,34 +201,43 @@ def _router_topk_kernel(
         value = gl.where(offs_n[None, :] < N_ROUTED, rounded, accumulator)
         mask = (offs_m[:, None] < M) & (offs_n[None, :] <= N_ROUTED)
         ptrs = logit_ptr + offs_m[:, None] * LOGIT_STRIDE + offs_n[None, :]
-        if DO_ROUTE:
-            # Release stores: visible GPU-wide before this program arrives.
-            gl.atomic_xchg(ptrs, value, mask=mask, sem="release", scope="gpu")
-        else:
-            gl.store(ptrs, value, mask=mask)
+        gl.store(ptrs, value, mask=mask)
 
     if DO_ROUTE:
         if DO_GEMM:
-            # Self-resetting grid barrier, any grid size: ctr[0] counts arrivals, ctr[1]
-            # is the generation. The last program to arrive zeroes the count and bumps
-            # the generation; every program waits for the generation it saw plus one.
-            gl.barrier()
-            gen = gl.atomic_load(ctr_ptr + 1, sem="acquire", scope="gpu")
-            old = gl.atomic_add(ctr_ptr, 1, sem="acq_rel", scope="gpu")
-            if old == nprog - 1:
-                gl.atomic_xchg(ctr_ptr, 0, sem="relaxed", scope="gpu")
-                gl.atomic_add(ctr_ptr + 1, 1, sem="release", scope="gpu")
+            # Self-resetting grid barrier, any grid size, one arrival per warp: the
+            # warp's acq_rel add releases its own logit stores. ctr holds
+            # generation << 32 | arrivals; the last warp to arrive zeroes the arrivals and
+            # bumps the generation in one add; every warp waits for that word.
+            wrow = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, LANE_LAYOUT))
+            wcol = gl.arange(0, 32, layout=gl.SliceLayout(0, LANE_LAYOUT))
+            zero = (wrow[:, None] * 0 + wcol[None, :] * 0).to(gl.int64)
+            lead = (wcol[None, :] == 0) & (wrow[:, None] >= 0)
+            total = (nprog * NUM_WARPS).to(gl.int64)
+            old = gl.atomic_add(
+                ctr_ptr + zero, zero + 1, mask=lead, sem="acq_rel", scope="gpu"
+            )
+            old_w = gl.max(gl.where(lead, old, 0), axis=1)
+            gen = old_w >> 32
+            last = (old_w & 0xFFFFFFFF) == total - 1
+            gl.atomic_add(
+                ctr_ptr + zero,
+                zero + (4294967296 - total),
+                mask=lead & last[:, None],
+                sem="release",
+                scope="gpu",
+            )
+            expected = ((gen + 1) << 32)[:, None] + zero
             if POLL_TIMEOUT_NS > 0:
                 gl.atomic_poll(
-                    ctr_ptr + 1,
-                    gen + 1,
+                    ctr_ptr + zero,
+                    expected,
                     sem="acquire",
                     scope="gpu",
                     timeout_ns=POLL_TIMEOUT_NS,
                 )
             else:
-                gl.atomic_poll(ctr_ptr + 1, gen + 1, sem="acquire", scope="gpu")
-            gl.barrier()
+                gl.atomic_poll(ctr_ptr + zero, expected, sem="acquire", scope="gpu")
 
         rows = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, ROW_LAYOUT))
         cols = gl.arange(0, N_ROUTED, layout=gl.SliceLayout(0, ROW_LAYOUT))
@@ -236,26 +246,16 @@ def _router_topk_kernel(
             r = r0 + rows
             rmask = r < M
             lptr = logit_ptr + r[:, None] * LOGIT_STRIDE
-            if DO_GEMM:
-                logits = gl.atomic_load(
-                    lptr + cols[None, :],
-                    mask=rmask[:, None],
-                    sem="relaxed",
-                    scope="gpu",
-                )
-                shared = gl.atomic_load(
-                    lptr + N_ROUTED + slots[None, :] * 0,
-                    mask=rmask[:, None],
-                    sem="relaxed",
-                    scope="gpu",
-                )
-            else:
-                logits = gl.load(lptr + cols[None, :], mask=rmask[:, None], other=0.0)
-                shared = gl.load(
-                    lptr + N_ROUTED + slots[None, :] * 0,
-                    mask=rmask[:, None],
-                    other=0.0,
-                )
+            # Other programs wrote these rows: read them from L2 (.cg), past the CU caches.
+            logits = gl.load(
+                lptr + cols[None, :], mask=rmask[:, None], other=0.0, cache_modifier=".cg"
+            )
+            shared = gl.load(
+                lptr + N_ROUTED + slots[None, :] * 0,
+                mask=rmask[:, None],
+                other=0.0,
+                cache_modifier=".cg",
+            )
             lmax = gl.max(logits, axis=1)
             work = logits
             out_ids = gl.full([NUM_WARPS, 16], N_ROUTED, gl.int32, layout=ROW_LAYOUT)
@@ -293,6 +293,7 @@ def _gemm_config(m: int):
     wmma, op_a, op_b = create_wmma_layouts(nw)
     sh_a, sh_b = create_shared_layouts(bm, bn, bk, "TN", 16)
     row = gl.BlockedLayout([1, N_ROUTED // 32], [1, 32], [nw, 1], [1, 0])
+    lane = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
     grid = triton.cdiv(m, bm) * (N_ROUTED // bn + 1)
     return dict(
         BLOCK_M=bm,
@@ -305,6 +306,7 @@ def _gemm_config(m: int):
         OPERAND_LAYOUT_A=op_a,
         OPERAND_LAYOUT_B=op_b,
         ROW_LAYOUT=row,
+        LANE_LAYOUT=lane,
         NUM_WARPS=nw,
         num_warps=nw,
         waves_per_eu=cfg.get("waves_per_eu", 0),
@@ -368,9 +370,9 @@ def routing_for_block(block, hidden_states: torch.Tensor):
 
 
 def new_counter(device) -> torch.Tensor:
-    """The grid-barrier state of one call site (arrivals, generation); allocate it outside
-    graph capture. Calls with different grid sizes may share it."""
-    return torch.zeros(2, dtype=torch.int64, device=device)
+    """The grid-barrier word of one call site (generation << 32 | arrivals); allocate it
+    outside graph capture. Calls with different grid sizes may share it."""
+    return torch.zeros(1, dtype=torch.int64, device=device)
 
 
 def qwen38_router_topk(
