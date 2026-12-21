@@ -1469,7 +1469,7 @@ def _resolve_prefill_slots(
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q, config=None
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -1512,7 +1512,8 @@ def sparse_gqa_paged_prefill_triton(
         num_warps=4,
     )
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
+    # (key tile, num_warps, num_stages)
+    block_n, warps, stages = config or _get_best_config(total_q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
