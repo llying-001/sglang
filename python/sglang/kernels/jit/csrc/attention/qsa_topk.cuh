@@ -1,0 +1,364 @@
+// Multi-block exact top-512 of QSA decode score rows.
+//
+// The selection of aiter's stable one-block radix kernel: the 512 largest scores of
+// each row, ties at the 512th score broken toward the smallest indices, written in
+// ascending index order with -1 padding; rows of length <= 512 write 0..length-1.
+//
+// Every block owns kChunk elements of a row. All blocks of a row take the same
+// strided sample of it and choose a bound with ~kTargetCandidates scores at or
+// above it; each block writes its chunk's scores at or above the bound, in index
+// order, to its own segment. The last block of the row (a self-resetting counter)
+// selects from the concatenated segments, which hold every score at or above the
+// bound and therefore the whole answer whenever they number >= 512. With fewer
+// than 512 or more than kCapacity candidates it selects from the whole row.
+
+#include <sgl_kernel/tensor.h>
+#include <sgl_kernel/type.cuh>
+#include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/utils.h>
+
+#include <tvm/ffi/container/tensor.h>
+
+#include <cstdint>
+
+namespace sglang {
+
+namespace qsa_topk {
+
+constexpr int kTopK = 512;
+constexpr int kThreads = 256;
+constexpr int kWarps = kThreads / 32;
+constexpr int kChunk = 2048;
+constexpr int kPerThread = kChunk / kThreads;
+constexpr int kSamples = 2048;
+constexpr int kSamplesPerThread = kSamples / kThreads;
+constexpr int kCapacity = 4096;
+constexpr int kCapPerThread = kCapacity / kThreads;
+constexpr int kTargetCandidates = 1536;
+constexpr int kMaxBlocks = 64;
+
+struct Params {
+  const float* logits;
+  const int32_t* lengths;
+  int32_t* out;
+  int32_t* counters;
+  int32_t* seg_counts;
+  int32_t* seg_index;
+  int64_t logits_stride;
+  int32_t max_blocks;
+};
+
+struct Shared {
+  int32_t warp[kWarps + 1];
+  int32_t hist[256];
+  uint32_t prefix;
+  int32_t remaining;
+  int32_t greater;
+  int32_t is_last;
+  int32_t seg_offset[kMaxBlocks + 1];
+  uint32_t keys[kCapacity];
+  int32_t index[kCapacity];
+};
+
+// Larger score -> larger key.
+SGL_DEVICE uint32_t order_key(float x) {
+  const uint32_t u = __float_as_uint(x);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+SGL_DEVICE int block_exclusive_sum(int v, Shared& s, int& total) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  int incl = v;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int n = __shfl_up(incl, d, 32);
+    if (lane >= d) incl += n;
+  }
+  if (lane == 31) s.warp[warp] = incl;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    const int w = threadIdx.x < kWarps ? s.warp[threadIdx.x] : 0;
+    int wi = w;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      const int n = __shfl_up(wi, d, 32);
+      if (lane >= d) wi += n;
+    }
+    if (threadIdx.x < kWarps) s.warp[threadIdx.x] = wi - w;
+    if (threadIdx.x == kWarps - 1) s.warp[kWarps] = wi;
+  }
+  __syncthreads();
+  const int excl = s.warp[warp] + incl - v;
+  total = s.warp[kWarps];
+  __syncthreads();
+  return excl;
+}
+
+// The k-th largest key's top 8 * kPasses bits (low bits zero) among key_at(0..count),
+// k <= count, and the number of keys whose top bits are above it.
+template <int kPasses, typename KeyAt>
+SGL_DEVICE void radix_select(KeyAt key_at, int count, int k, Shared& s, uint32_t& kth, int& greater) {
+  uint32_t prefix = 0;
+  int remaining = k;
+  int above = 0;
+#pragma unroll 1
+  for (int pass = 0; pass < kPasses; ++pass) {
+    const int shift = 24 - 8 * pass;
+    const uint32_t high = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8));
+    s.hist[threadIdx.x] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < count; i += kThreads) {
+      const uint32_t key = key_at(i);
+      if ((key & high) == prefix) atomicAdd(&s.hist[(key >> shift) & 0xFF], 1);
+    }
+    __syncthreads();
+    const int bin = 255 - threadIdx.x;
+    const int c = s.hist[bin];
+    int total;
+    const int excl = block_exclusive_sum(c, s, total);
+    if (excl < remaining && excl + c >= remaining) {
+      s.prefix = prefix | (static_cast<uint32_t>(bin) << shift);
+      s.remaining = remaining - excl;
+      s.greater = above + excl;
+    }
+    __syncthreads();
+    prefix = s.prefix;
+    remaining = s.remaining;
+    above = s.greater;
+  }
+  kth = prefix;
+  greater = above;
+}
+
+// Writes, in index order, the keys above kth and the first `need` keys equal to it.
+template <int kItems, typename KeyAt, typename IndexAt>
+SGL_DEVICE void ordered_select(
+    KeyAt key_at, IndexAt index_at, int count, uint32_t kth, int need, int32_t* out, Shared& s) {
+  int tie_base = 0;
+  int out_base = 0;
+#pragma unroll 1
+  for (int tile = 0; tile < count; tile += kThreads * kItems) {
+    const int beg = tile + threadIdx.x * kItems;
+    uint32_t key[kItems];
+    int ties = 0;
+#pragma unroll
+    for (int j = 0; j < kItems; ++j) {
+      key[j] = beg + j < count ? key_at(beg + j) : 0u;
+      ties += (beg + j < count && key[j] == kth);
+    }
+    int tie_total;
+    const int tie_rank = tie_base + block_exclusive_sum(ties, s, tie_total);
+    int sel = 0;
+    int rank = tie_rank;
+#pragma unroll
+    for (int j = 0; j < kItems; ++j) {
+      if (beg + j < count) {
+        if (key[j] > kth) {
+          ++sel;
+        } else if (key[j] == kth) {
+          sel += rank < need;
+          ++rank;
+        }
+      }
+    }
+    int sel_total;
+    int pos = out_base + block_exclusive_sum(sel, s, sel_total);
+    rank = tie_rank;
+#pragma unroll
+    for (int j = 0; j < kItems; ++j) {
+      if (beg + j < count) {
+        bool take = key[j] > kth;
+        if (key[j] == kth) {
+          take = rank < need;
+          ++rank;
+        }
+        if (take) out[pos++] = index_at(beg + j);
+      }
+    }
+    tie_base += tie_total;
+    out_base += sel_total;
+  }
+}
+
+__global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Params p) {
+  __shared__ Shared s;
+  const int row = blockIdx.y;
+  const int b = blockIdx.x;
+  const int n = p.lengths[row];
+  int32_t* out = p.out + static_cast<int64_t>(row) * kTopK;
+  if (n <= kTopK) {
+    if (b == 0) {
+      for (int i = threadIdx.x; i < kTopK; i += kThreads) out[i] = i < n ? i : -1;
+    }
+    return;
+  }
+  const int nblocks = (n + kChunk - 1) / kChunk;
+  if (b >= nblocks) return;
+  const float* x = p.logits + static_cast<int64_t>(row) * p.logits_stride;
+
+  const int base = b * kChunk + threadIdx.x * kPerThread;
+  uint32_t key[kPerThread];
+  if (base + kPerThread <= n) {
+#pragma unroll
+    for (int j = 0; j < kPerThread; j += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(x + base + j);
+      key[j] = order_key(v.x);
+      key[j + 1] = order_key(v.y);
+      key[j + 2] = order_key(v.z);
+      key[j + 3] = order_key(v.w);
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < kPerThread; ++j) key[j] = base + j < n ? order_key(x[base + j]) : 0u;
+  }
+
+  // Bound: the 16-bit prefix of the r-th largest of kSamples strided scores, with r
+  // chosen for ~kTargetCandidates scores at or above it. Rows that fit the capacity
+  // keep every score.
+  uint32_t bound = 0;
+  if (n > kCapacity) {
+#pragma unroll
+    for (int j = 0; j < kSamplesPerThread; ++j) {
+      const int i = threadIdx.x + j * kThreads;
+      s.keys[i] = order_key(x[static_cast<int64_t>(i) * n / kSamples]);
+    }
+    __syncthreads();
+    const int r = static_cast<int>(
+        (static_cast<int64_t>(kTargetCandidates) * kSamples + n - 1) / n);
+    int unused;
+    radix_select<2>([&](int i) { return s.keys[i]; }, kSamples, r, s, bound, unused);
+  }
+
+  int count = 0;
+#pragma unroll
+  for (int j = 0; j < kPerThread; ++j) count += (base + j < n && key[j] >= bound);
+  int total;
+  int off = block_exclusive_sum(count, s, total);
+  int32_t* seg = p.seg_index + (static_cast<int64_t>(row) * p.max_blocks + b) * kChunk;
+#pragma unroll
+  for (int j = 0; j < kPerThread; ++j) {
+    if (base + j < n && key[j] >= bound) seg[off++] = base + j;
+  }
+  if (threadIdx.x == 0) p.seg_counts[row * p.max_blocks + b] = total;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int prev =
+        __hip_atomic_fetch_add(p.counters + row, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    s.is_last = prev == nblocks - 1;
+  }
+  __syncthreads();
+  if (!s.is_last) return;
+  __threadfence();
+
+  if (threadIdx.x == 0) {
+    int run = 0;
+    for (int i = 0; i < nblocks; ++i) {
+      s.seg_offset[i] = run;
+      run += __hip_atomic_load(
+          p.seg_counts + row * p.max_blocks + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    s.seg_offset[nblocks] = run;
+  }
+  __syncthreads();
+  const int candidates = s.seg_offset[nblocks];
+  uint32_t kth;
+  int greater;
+  if (candidates >= kTopK && candidates <= kCapacity) {
+    const int32_t* segs = p.seg_index + static_cast<int64_t>(row) * p.max_blocks * kChunk;
+    int idx[kCapPerThread];
+#pragma unroll
+    for (int j = 0; j < kCapPerThread; ++j) {
+      const int i = threadIdx.x + j * kThreads;
+      idx[j] = 0;
+      if (i < candidates) {
+        int lo = 0;
+        int hi = nblocks;
+        while (hi - lo > 1) {
+          const int mid = (lo + hi) >> 1;
+          if (s.seg_offset[mid] <= i) {
+            lo = mid;
+          } else {
+            hi = mid;
+          }
+        }
+        idx[j] = segs[lo * kChunk + (i - s.seg_offset[lo])];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kCapPerThread; ++j) {
+      const int i = threadIdx.x + j * kThreads;
+      if (i < candidates) {
+        s.index[i] = idx[j];
+        s.keys[i] = order_key(x[idx[j]]);
+      }
+    }
+    __syncthreads();
+    radix_select<4>([&](int i) { return s.keys[i]; }, candidates, kTopK, s, kth, greater);
+    ordered_select<kCapPerThread>(
+        [&](int i) { return s.keys[i]; },
+        [&](int i) { return s.index[i]; },
+        candidates,
+        kth,
+        kTopK - greater,
+        out,
+        s);
+  } else {
+    radix_select<4>([&](int i) { return order_key(x[i]); }, n, kTopK, s, kth, greater);
+    ordered_select<kPerThread>(
+        [&](int i) { return order_key(x[i]); }, [](int i) { return i; }, n, kth, kTopK - greater, out, s);
+  }
+  if (threadIdx.x == 0) p.counters[row] = 0;
+}
+
+}  // namespace qsa_topk
+
+void qsa_topk512_multiblock(
+    tvm::ffi::TensorView logits,
+    tvm::ffi::TensorView lengths,
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView counters,
+    tvm::ffi::TensorView seg_counts,
+    tvm::ffi::TensorView seg_index) {
+  using namespace host;
+  using namespace qsa_topk;
+  auto rows = SymbolicSize{"rows"};
+  auto width = SymbolicSize{"width"};
+  auto device = SymbolicDevice{};
+  device.set_options<kDLGPU>();
+  TensorMatcher({rows, width}).with_strides({-1, 1}).with_dtype<fp32_t>().with_device(device).verify(logits);
+  TensorMatcher({rows}).with_dtype<int32_t>().with_device(device).verify(lengths);
+  TensorMatcher({rows, kTopK}).with_dtype<int32_t>().with_device(device).verify(out);
+  auto counter_rows = SymbolicSize{"counter_rows"};
+  TensorMatcher({counter_rows}).with_dtype<int32_t>().with_device(device).verify(counters);
+  auto max_blocks = SymbolicSize{"max_blocks"};
+  TensorMatcher({rows, max_blocks}).with_dtype<int32_t>().with_device(device).verify(seg_counts);
+  auto seg_width = SymbolicSize{"seg_width"};
+  TensorMatcher({rows, seg_width}).with_dtype<int32_t>().with_device(device).verify(seg_index);
+
+  const int64_t num_rows = rows.unwrap();
+  const int64_t blocks = max_blocks.unwrap();
+  CHECK_HOST(num_rows > 0) << "qsa_topk512_multiblock: no rows";
+  CHECK_HOST(blocks <= kMaxBlocks && blocks * kChunk >= width.unwrap())
+      << "qsa_topk512_multiblock: row width " << width.unwrap() << " needs <= " << kMaxBlocks << " blocks";
+  CHECK_HOST(seg_width.unwrap() == blocks * kChunk) << "qsa_topk512_multiblock: segment width";
+  CHECK_HOST(counter_rows.unwrap() >= num_rows) << "qsa_topk512_multiblock: counters";
+
+  const auto params = Params{
+      .logits = static_cast<const float*>(logits.data_ptr()),
+      .lengths = static_cast<const int32_t*>(lengths.data_ptr()),
+      .out = static_cast<int32_t*>(out.data_ptr()),
+      .counters = static_cast<int32_t*>(counters.data_ptr()),
+      .seg_counts = static_cast<int32_t*>(seg_counts.data_ptr()),
+      .seg_index = static_cast<int32_t*>(seg_index.data_ptr()),
+      .logits_stride = logits.stride(0),
+      .max_blocks = static_cast<int32_t>(blocks),
+  };
+  LaunchKernel(
+      dim3(static_cast<uint32_t>(blocks), static_cast<uint32_t>(num_rows)),
+      dim3(kThreads),
+      device.unwrap())(topk512_multiblock_kernel, params);
+}
+
+}  // namespace sglang

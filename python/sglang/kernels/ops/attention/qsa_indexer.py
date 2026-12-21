@@ -269,3 +269,46 @@ def qsa_index_k_compress_store(
         rotary_dim,
         eps,
     )
+
+
+@cache_once
+def _jit_qsa_topk_module() -> Module:
+    """The multi-block top-512 of decode score rows."""
+    return load_jit(
+        "qsa_topk512_multiblock",
+        cuda_files=["attention/qsa_topk.cuh"],
+        cuda_wrappers=[("topk512", "qsa_topk512_multiblock")],
+    )
+
+
+QSA_TOPK_CHUNK = 2048
+QSA_TOPK_MAX_WIDTH = 64 * QSA_TOPK_CHUNK
+QSA_TOPK_MAX_ROWS = 1 << 16
+# Per-row arrival counters, zero between launches (each row's last block resets
+# its own). One buffer per (device, stream): captured graphs keep its pointer, so it
+# is sized once and never reallocated.
+_topk_counters: dict = {}
+
+
+def qsa_topk512_multiblock(logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+    """Top-512 column indices of each fp32 row's first ``lengths[r]`` scores, as the
+    stable one-block radix kernel writes them: ascending, ties at the 512th score to
+    the smallest indices, rows of length <= 512 as 0..length-1 with -1 padding."""
+    rows, width = logits.shape
+    out = torch.empty((rows, 512), dtype=torch.int32, device=logits.device)
+    if rows == 0:
+        return out
+    key = (logits.device, torch.cuda.current_stream(logits.device).cuda_stream)
+    counters = _topk_counters.get(key)
+    if counters is None:
+        counters = torch.zeros(QSA_TOPK_MAX_ROWS, dtype=torch.int32, device=logits.device)
+        _topk_counters[key] = counters
+    blocks = -(-width // QSA_TOPK_CHUNK)
+    seg_counts = torch.empty((rows, blocks), dtype=torch.int32, device=logits.device)
+    seg_index = torch.empty(
+        (rows, blocks * QSA_TOPK_CHUNK), dtype=torch.int32, device=logits.device
+    )
+    _jit_qsa_topk_module().topk512(
+        logits, lengths[:rows], out, counters, seg_counts, seg_index
+    )
+    return out
