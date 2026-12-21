@@ -383,7 +383,7 @@ class Envs:
     # Verified on gfx1250 (MI455X), so on by default there only; 0 restores every old
     # path at once, and explicitly set children win: SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY,
     # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, SGLANG_OPT_SPEC_RELAY_IN_PLACE,
-    # SGLANG_OPT_SMALL_FIELD_COPY_ROCM.
+    # SGLANG_OPT_SMALL_FIELD_COPY_ROCM, SGLANG_OPT_TRITON_FAST_LAUNCH.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2129,6 +2129,12 @@ class Envs:
     # cost ~50 us of scheduler CPU per staging (three per speculative step). Same
     # bytes. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION.
     SGLANG_OPT_SMALL_FIELD_COPY_ROCM = EnvBool(_amd_spec_step_default)
+    # The per-step Triton launches of a speculative step (verify / draft prep, accept,
+    # commit) go through their compiled handles once a call's specialization has been
+    # seen (kernels/fast_launch.py): the same binary on the same operands, ~10 us less
+    # host time per launch. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 makes
+    # every such launch kernel[grid](...) again.
+    SGLANG_OPT_TRITON_FAST_LAUNCH = EnvBool(_amd_spec_step_default)
     # Debug: every fused speculative-step path that has a stock counterpart also runs
     # the stock one on the same inputs and raises on the first difference (device
     # syncs every step; not for serving).

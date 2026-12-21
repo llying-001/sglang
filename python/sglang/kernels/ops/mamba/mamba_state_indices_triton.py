@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fast_launch import fast_launch
+
 
 @triton.jit(do_not_specialize=["valid_bs", "total_bs"])
 def _fused_replay_state_indices_kernel(
@@ -74,7 +76,9 @@ def fused_replay_state_indices(
 
     Returns the filled ``out_state_indices[:total_bs]`` view.
     """
-    _fused_replay_state_indices_kernel[(1,)](
+    fast_launch(
+        _fused_replay_state_indices_kernel,
+        (1,),
         req_pool_indices,
         mamba_index_mapping,
         out_state_indices,
