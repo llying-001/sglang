@@ -49,6 +49,8 @@ def _hcg_down_kernel(
     NUM_K_P2: ttgl.constexpr,
     X_SMEM: ttgl.constexpr,
     W_SMEM: ttgl.constexpr,
+    X_SMEM_B: ttgl.constexpr,
+    W_SMEM_B: ttgl.constexpr,
     V_SMEM: ttgl.constexpr,
     BLK: ttgl.constexpr,
     ACC: ttgl.constexpr,
@@ -63,43 +65,79 @@ def _hcg_down_kernel(
     k_base = s * KS
     m0 = mb * BLOCK_M
 
-    # One 3-D copy per operand, [chunk, row, BK] (chunks past NUM_K are zero-filled, not read):
-    # the TDM queue keeps only about ten copies in flight.
-    x_buf = ttgl.allocate_shared_memory(dt, [NUM_K_P2, BLOCK_M, BK], X_SMEM)
-    w_buf = ttgl.allocate_shared_memory(dt, [NUM_K_P2, BLOCK_N, BK], W_SMEM)
-    nw_buf = ttgl.allocate_shared_memory(dt, [NUM_K_P2, 1, BK], V_SMEM)
+    # Two 3-D copies per operand, [chunk, row, BK] with NKA + NKB = NUM_K chunks (both powers
+    # of two): the TDM queue keeps only about ten copies in flight, and padding the chunk count
+    # to a power of two would cost LDS, i.e. programs per WGP.
+    NKA: ttgl.constexpr = NUM_K_P2 if NUM_K_P2 == NUM_K else NUM_K_P2 // 2
+    NKB: ttgl.constexpr = NUM_K - NKA
+    x_a = ttgl.allocate_shared_memory(dt, [NKA, BLOCK_M, BK], X_SMEM)
+    w_a = ttgl.allocate_shared_memory(dt, [NKA, BLOCK_N, BK], W_SMEM)
+    nw_a = ttgl.allocate_shared_memory(dt, [NKA, 1, BK], V_SMEM)
+    x_desc = cdna5.tdm.make_tensor_descriptor(
+        base=h_ptr + k_base, shape=(NUM_K, num_rows, BK), strides=(BK, stride_h, 1),
+        block_shape=(NKA, BLOCK_M, BK), layout=X_SMEM,
+    )
     wd_desc = cdna5.tdm.make_tensor_descriptor(
         base=w_down_ptr + k_base, shape=(NUM_K, R, BK), strides=(BK, K, 1),
-        block_shape=(NUM_K_P2, BLOCK_N, BK), layout=W_SMEM,
+        block_shape=(NKA, BLOCK_N, BK), layout=W_SMEM,
     )
     wi_desc = cdna5.tdm.make_tensor_descriptor(
         base=w_inject_ptr + k_base, shape=(NUM_K, NI_ROWS, BK), strides=(BK, K, 1),
-        block_shape=(NUM_K_P2, BLOCK_N, BK), layout=W_SMEM,
-    )
-    x_desc = cdna5.tdm.make_tensor_descriptor(
-        base=h_ptr + k_base, shape=(NUM_K, num_rows, BK), strides=(BK, stride_h, 1),
-        block_shape=(NUM_K_P2, BLOCK_M, BK), layout=X_SMEM,
+        block_shape=(NKA, BLOCK_N, BK), layout=W_SMEM,
     )
     nw_desc = cdna5.tdm.make_tensor_descriptor(
         base=norm_w_ptr + k_base, shape=(NUM_K, 1, BK), strides=(BK, BK, 1),
-        block_shape=(NUM_K_P2, 1, BK), layout=V_SMEM,
+        block_shape=(NKA, 1, BK), layout=V_SMEM,
     )
     is_down = (nb < NB_DOWN).to(ttgl.int32)
-    cdna5.tdm.async_load(wd_desc, [0, nb * BLOCK_N, 0], w_buf, pred=is_down)
-    cdna5.tdm.async_load(wi_desc, [0, 0, 0], w_buf, pred=1 - is_down)
-    cdna5.tdm.async_load(x_desc, [0, m0, 0], x_buf)
-    cdna5.tdm.async_load(nw_desc, [0, 0, 0], nw_buf)
+    cdna5.tdm.async_load(wd_desc, [0, nb * BLOCK_N, 0], w_a, pred=is_down)
+    cdna5.tdm.async_load(wi_desc, [0, 0, 0], w_a, pred=1 - is_down)
+    if NKB > 0:
+        x_b = ttgl.allocate_shared_memory(dt, [NKB, BLOCK_M, BK], X_SMEM_B)
+        w_b = ttgl.allocate_shared_memory(dt, [NKB, BLOCK_N, BK], W_SMEM_B)
+        nw_b = ttgl.allocate_shared_memory(dt, [NKB, 1, BK], V_SMEM)
+        wd_desc_b = cdna5.tdm.make_tensor_descriptor(
+            base=w_down_ptr + k_base + NKA * BK, shape=(NKB, R, BK), strides=(BK, K, 1),
+            block_shape=(NKB, BLOCK_N, BK), layout=W_SMEM_B,
+        )
+        wi_desc_b = cdna5.tdm.make_tensor_descriptor(
+            base=w_inject_ptr + k_base + NKA * BK, shape=(NKB, NI_ROWS, BK), strides=(BK, K, 1),
+            block_shape=(NKB, BLOCK_N, BK), layout=W_SMEM_B,
+        )
+        cdna5.tdm.async_load(wd_desc_b, [0, nb * BLOCK_N, 0], w_b, pred=is_down)
+        cdna5.tdm.async_load(wi_desc_b, [0, 0, 0], w_b, pred=1 - is_down)
+    cdna5.tdm.async_load(x_desc, [0, m0, 0], x_a)
+    cdna5.tdm.async_load(nw_desc, [0, 0, 0], nw_a)
+    if NKB > 0:
+        x_desc_b = cdna5.tdm.make_tensor_descriptor(
+            base=h_ptr + k_base + NKA * BK, shape=(NKB, num_rows, BK), strides=(BK, stride_h, 1),
+            block_shape=(NKB, BLOCK_M, BK), layout=X_SMEM_B,
+        )
+        nw_desc_b = cdna5.tdm.make_tensor_descriptor(
+            base=norm_w_ptr + k_base + NKA * BK, shape=(NKB, 1, BK), strides=(BK, BK, 1),
+            block_shape=(NKB, 1, BK), layout=V_SMEM,
+        )
+        cdna5.tdm.async_load(x_desc_b, [0, m0, 0], x_b)
+        cdna5.tdm.async_load(nw_desc_b, [0, 0, 0], nw_b)
     ROWS: ttgl.constexpr = ttgl.SliceLayout(1, BLK)
     COLS: ttgl.constexpr = ttgl.SliceLayout(0, BLK)
     offs_m = m0 + ttgl.arange(0, BLOCK_M, layout=ROWS)
     mask_m = offs_m < num_rows
     if PENDING:
-        y_buf = ttgl.allocate_shared_memory(dt, [NUM_K_P2, BLOCK_M, BK], X_SMEM)
+        y_base = y_ptr + (k_base - branch * HS)
+        y_a = ttgl.allocate_shared_memory(dt, [NKA, BLOCK_M, BK], X_SMEM)
         y_desc = cdna5.tdm.make_tensor_descriptor(
-            base=y_ptr + (k_base - branch * HS), shape=(NUM_K, num_rows, BK), strides=(BK, stride_y, 1),
-            block_shape=(NUM_K_P2, BLOCK_M, BK), layout=X_SMEM,
+            base=y_base, shape=(NUM_K, num_rows, BK), strides=(BK, stride_y, 1),
+            block_shape=(NKA, BLOCK_M, BK), layout=X_SMEM,
         )
-        cdna5.tdm.async_load(y_desc, [0, m0, 0], y_buf)
+        cdna5.tdm.async_load(y_desc, [0, m0, 0], y_a)
+        if NKB > 0:
+            y_b = ttgl.allocate_shared_memory(dt, [NKB, BLOCK_M, BK], X_SMEM_B)
+            y_desc_b = cdna5.tdm.make_tensor_descriptor(
+                base=y_base + NKA * BK, shape=(NKB, num_rows, BK), strides=(BK, stride_y, 1),
+                block_shape=(NKB, BLOCK_M, BK), layout=X_SMEM_B,
+            )
+            cdna5.tdm.async_load(y_desc_b, [0, m0, 0], y_b)
         gp = ttgl.load(gp_ptr + offs_m * HC + branch, mask=mask_m, other=0.0)
     cdna5.tdm.async_wait(0)
 
@@ -109,15 +147,31 @@ def _hcg_down_kernel(
     ss = ttgl.zeros([BLOCK_M], ttgl.float32, ROWS)
     if PENDING:
         gate = 2.0 / (1.0 + ttgl.exp(-gp * inv_hc))
-    x_2d = x_buf.reshape([NUM_K_P2 * BLOCK_M, BK])
-    w_2d = w_buf.reshape([NUM_K_P2 * BLOCK_N, BK])
-    nw_2d = nw_buf.reshape([NUM_K_P2, BK])
+    x_2a = x_a.reshape([NKA * BLOCK_M, BK])
+    w_2a = w_a.reshape([NKA * BLOCK_N, BK])
+    nw_2a = nw_a.reshape([NKA, BK])
     if PENDING:
-        y_2d = y_buf.reshape([NUM_K_P2 * BLOCK_M, BK])
-    for i in ttgl.static_range(NUM_K):
-        x = x_2d.slice(i * BLOCK_M, BLOCK_M).load(layout=BLK)
+        y_2a = y_a.reshape([NKA * BLOCK_M, BK])
+    if NKB > 0:
+        x_2b = x_b.reshape([NKB * BLOCK_M, BK])
+        w_2b = w_b.reshape([NKB * BLOCK_N, BK])
+        nw_2b = nw_b.reshape([NKB, BK])
         if PENDING:
-            yv = y_2d.slice(i * BLOCK_M, BLOCK_M).load(layout=BLK)
+            y_2b = y_b.reshape([NKB * BLOCK_M, BK])
+    for i in ttgl.static_range(NUM_K):
+        if i < NKA:
+            x = x_2a.slice(i * BLOCK_M, BLOCK_M).load(layout=BLK)
+            nw = nw_2a.slice(i, 1).load(layout=BLK).to(ttgl.float32)
+            wv = w_2a.slice(i * BLOCK_N, BLOCK_N)
+            if PENDING:
+                yv = y_2a.slice(i * BLOCK_M, BLOCK_M).load(layout=BLK)
+        else:
+            x = x_2b.slice((i - NKA) * BLOCK_M, BLOCK_M).load(layout=BLK)
+            nw = nw_2b.slice(i - NKA, 1).load(layout=BLK).to(ttgl.float32)
+            wv = w_2b.slice((i - NKA) * BLOCK_N, BLOCK_N)
+            if PENDING:
+                yv = y_2b.slice((i - NKA) * BLOCK_M, BLOCK_M).load(layout=BLK)
+        if PENDING:
             x = (x.to(ttgl.float32) + gate[:, None] * yv.to(ttgl.float32)).to(dt)
             # Each chunk of the combined residual is written by a different N block.
             if nb == i:
@@ -128,10 +182,9 @@ def _hcg_down_kernel(
                     mask=mask_m[:, None],
                 )
         xf = x.to(ttgl.float32)
-        nw = nw_2d.slice(i, 1).load(layout=BLK).to(ttgl.float32)
         ss += ttgl.sum(xf * xf, axis=1)
         a = ttgl.convert_layout((xf * (1.0 + nw)).to(dt), OPA)
-        b = w_2d.slice(i * BLOCK_N, BLOCK_N).permute([1, 0]).load(layout=OPB)
+        b = wv.permute([1, 0]).load(layout=OPB)
         acc = cdna5.wmma(a, b, acc)
 
     ACC_ROWS: ttgl.constexpr = ttgl.SliceLayout(1, ACC)
@@ -175,11 +228,13 @@ def _hcg_up_kernel(
     G_COL: ttgl.constexpr,
     REDUCE: ttgl.constexpr,
     BLOCK_M: ttgl.constexpr,
+    MR: ttgl.constexpr,
     BLOCK_J: ttgl.constexpr,
     RC: ttgl.constexpr,
     NR_P2: ttgl.constexpr,
     W_SMEM: ttgl.constexpr,
     T_SMEM: ttgl.constexpr,
+    T_SMEM_2D: ttgl.constexpr,
     P_SMEM: ttgl.constexpr,
     X_SMEM: ttgl.constexpr,
     G_SMEM: ttgl.constexpr,
@@ -190,7 +245,8 @@ def _hcg_up_kernel(
 ):
     """out[m, j] = mean_c sigmoid(t[m] . w_up[c * HS + j]) * normed[m, c * HS + j]; with
     REDUCE, t (= SiLU(sum_s rstd * part_s / HC)), the rstd and the inject logits come from the
-    down kernel's split partials."""
+    down kernel's split partials, reduced over the first MR rows only (the rows that exist;
+    the WMMA tile is padded to BLOCK_M with zeros)."""
     NR: ttgl.constexpr = R // RC
     HJ: ttgl.constexpr = HC * BLOCK_J
     dt: ttgl.constexpr = w_up_ptr.dtype.element_ty
@@ -211,10 +267,10 @@ def _hcg_up_kernel(
     )
     cdna5.tdm.async_load(w_desc, [0, 0, 0, 0], w_buf)
     if REDUCE:
-        p_buf = ttgl.allocate_shared_memory(ttgl.float32, [NR, S, BLOCK_M, RC], P_SMEM)
+        p_buf = ttgl.allocate_shared_memory(ttgl.float32, [NR, S, MR, RC], P_SMEM)
         p_desc = cdna5.tdm.make_tensor_descriptor(
             base=part_ptr, shape=(S, num_rows, NP), strides=(part_rows * NP, NP, 1),
-            block_shape=(S, BLOCK_M, RC), layout=P_SMEM,
+            block_shape=(S, MR, RC), layout=P_SMEM,
         )
         for i in ttgl.static_range(NR):
             cdna5.tdm.async_load(p_desc, [0, m0, i * RC], p_buf.index(i))
@@ -247,7 +303,7 @@ def _hcg_up_kernel(
         # The same sums per split, [S, BLOCK_M], for the partial reduction.
         P_SM: ttgl.constexpr = ttgl.SliceLayout(2, BLK_P)
         ps = ttgl.arange(0, S, layout=ttgl.SliceLayout(1, P_SM))
-        pm = m0 + ttgl.arange(0, BLOCK_M, layout=ttgl.SliceLayout(0, P_SM))
+        pm = m0 + ttgl.arange(0, MR, layout=ttgl.SliceLayout(0, P_SM))
         sq = ttgl.load(ss_ptr + ps[:, None] * part_rows + pm[None, :], mask=(pm < num_rows)[None, :], other=0.0)
         if NI > 0:
             # Only program 0 of each row block finishes the inject logits.
@@ -269,13 +325,17 @@ def _hcg_up_kernel(
         rstd_s = ttgl.rsqrt(ttgl.sum(sq3, axis=2) / HS + eps)
         rstd_mc = ttgl.convert_layout(rstd_s, E_MC)
         sbranch = ps // SPB
-        scale = ttgl.zeros([S, BLOCK_M], ttgl.float32, P_SM)
+        scale = ttgl.zeros([S, MR], ttgl.float32, P_SM)
         for b in ttgl.static_range(HC):
             in_b = (sbranch == b)[:, None]
             tot = ttgl.sum(ttgl.where(in_b, sq, 0.0), axis=0)
             scale = ttgl.where(in_b, ttgl.rsqrt(tot / HS + eps)[None, :], scale)
     acc = ttgl.zeros([BLOCK_M, HJ], ttgl.float32, ACC)
     w_2d = w_buf.reshape([NR_P2 * HJ, RC])
+    if REDUCE:
+        if MR < BLOCK_M:
+            t_pad = ttgl.allocate_shared_memory(dt, [BLOCK_M, RC], T_SMEM_2D)
+            t_pad.store(ttgl.zeros([BLOCK_M, RC], dt, ttgl.SliceLayout(0, BLK_P)))
     if not REDUCE:
         t_2d = t_buf.reshape([NR_P2 * BLOCK_M, RC])
     for i in ttgl.static_range(NR):
@@ -283,7 +343,11 @@ def _hcg_up_kernel(
             p = p_buf.index(i).load(layout=BLK_P)
             a = ttgl.sum(p * scale[:, :, None], axis=0) * inv_hc
             t = (a / (1.0 + ttgl.exp(-a))).to(dt)
-            ta = ttgl.convert_layout(t, OPA)
+            if MR < BLOCK_M:
+                t_pad.slice(0, MR).store(t)
+                ta = t_pad.load(layout=OPA)
+            else:
+                ta = ttgl.convert_layout(t, OPA)
         else:
             ta = t_2d.slice(i * BLOCK_M, BLOCK_M).load(layout=OPA)
         wb = w_2d.slice(i * HJ, HJ).permute([1, 0]).load(layout=OPB)
@@ -308,12 +372,13 @@ def _hcg_up_kernel(
         if NI > 0:
             g = ttgl.sum(pg * scale[:, :, None], axis=0)
             G_MC: ttgl.constexpr = ttgl.SliceLayout(0, BLK_P)
-            gm = m0 + ttgl.arange(0, BLOCK_M, layout=ttgl.SliceLayout(1, G_MC))
+            gm = m0 + ttgl.arange(0, MR, layout=ttgl.SliceLayout(1, G_MC))
             gc = ttgl.arange(0, HC, layout=ttgl.SliceLayout(0, G_MC))
             ttgl.store(g_ptr + gm[:, None] * HC + gc[None, :], g, mask=((gm < num_rows) & (pid == 0))[:, None])
 
 
 def up_layouts(block_m: int, block_j: int, hc: int, rc: int, s: int, spb_p2: int, nr_p2: int, num_warps: int):
+    t_smem_2d = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     w_smem = ttgl.PaddedSharedLayout.with_identity_for([[rc, 8]], [nr_p2, hc, block_j, rc], [3, 2, 1, 0])
     t_smem = ttgl.PaddedSharedLayout.with_identity_for([[rc, 8]], [nr_p2, block_m, rc], [2, 1, 0])
     p_smem = ttgl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
@@ -326,7 +391,7 @@ def up_layouts(block_m: int, block_j: int, hc: int, rc: int, s: int, spb_p2: int
     # [BLOCK_M, HC * BLOCK_J] output: warps along N.
     warp_bases = [[0, 1 << i] for i in range(num_warps.bit_length() - 1)]
     acc = ttgl.amd.AMDWMMALayout(3, True, warp_bases, [], [16, 16, 32])
-    return w_smem, t_smem, p_smem, x_smem, g_smem, blk_p, blk_e, blk_s, acc
+    return w_smem, t_smem, t_smem_2d, p_smem, x_smem, g_smem, blk_p, blk_e, blk_s, acc
 
 
 def launch_up(
@@ -361,7 +426,7 @@ def launch_up(
     nr_p2 = triton.next_power_of_2(r // rc)
     spb_p2 = triton.next_power_of_2(spb)
     layouts = up_layouts(block_m, block_j, hc, rc, s, spb_p2, nr_p2, num_warps)
-    w_smem, t_smem, p_smem, x_smem, g_smem, blk_p, blk_e, blk_s, acc = layouts
+    w_smem, t_smem, t_smem_2d, p_smem, x_smem, g_smem, blk_p, blk_e, blk_s, acc = layouts
     _hcg_up_kernel[grid](
         part,
         ss,
@@ -389,11 +454,13 @@ def launch_up(
         G_COL=g_col,
         REDUCE=reduce,
         BLOCK_M=block_m,
+        MR=min(block_m, triton.next_power_of_2(m)) if reduce else block_m,
         BLOCK_J=block_j,
         RC=rc,
         NR_P2=nr_p2,
         W_SMEM=w_smem,
         T_SMEM=t_smem,
+        T_SMEM_2D=t_smem_2d,
         P_SMEM=p_smem,
         X_SMEM=x_smem,
         G_SMEM=g_smem,
@@ -405,16 +472,21 @@ def launch_up(
     )
 
 
-def down_layouts(block_m: int, block_n: int, bk: int, num_warps: int, nk: int = 8):
-    """(X_SMEM, W_SMEM, V_SMEM, BLK, ACC) for ``_hcg_down_kernel``."""
-    x_smem = ttgl.PaddedSharedLayout.with_identity_for([[bk, 8]], [nk, block_m, bk], [2, 1, 0])
-    w_smem = ttgl.PaddedSharedLayout.with_identity_for([[bk, 8]], [nk, block_n, bk], [2, 1, 0])
+def down_layouts(block_m: int, block_n: int, bk: int, num_warps: int, num_k: int):
+    """(X_SMEM, W_SMEM, X_SMEM_B, W_SMEM_B, V_SMEM, BLK, ACC) for ``_hcg_down_kernel``."""
+    nk_p2 = triton.next_power_of_2(num_k)
+    nka = nk_p2 if nk_p2 == num_k else nk_p2 // 2
+    nkb = max(num_k - nka, 1)
+    x_smem = ttgl.PaddedSharedLayout.with_identity_for([[bk, 8]], [nka, block_m, bk], [2, 1, 0])
+    w_smem = ttgl.PaddedSharedLayout.with_identity_for([[bk, 8]], [nka, block_n, bk], [2, 1, 0])
+    x_smem_b = ttgl.PaddedSharedLayout.with_identity_for([[bk, 8]], [nkb, block_m, bk], [2, 1, 0])
+    w_smem_b = ttgl.PaddedSharedLayout.with_identity_for([[bk, 8]], [nkb, block_n, bk], [2, 1, 0])
     v_smem = ttgl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
     blk = ttgl.BlockedLayout([1, 8], [1, 32], [num_warps, 1], [1, 0])
     # One 16 x 16 output tile per program: every warp computes it (the WMMA work is small).
     warp_bases = [[0, 0]] * (num_warps.bit_length() - 1)
     acc = ttgl.amd.AMDWMMALayout(3, True, warp_bases, [], [16, 16, 32])
-    return x_smem, w_smem, v_smem, blk, acc
+    return x_smem, w_smem, x_smem_b, w_smem_b, v_smem, blk, acc
 
 
 def launch_down(
@@ -445,8 +517,9 @@ def launch_down(
     bk,
     num_warps,
 ):
-    nk = triton.next_power_of_2(hs // spb // bk)
-    x_smem, w_smem, v_smem, blk, acc = down_layouts(block_m, block_n, bk, num_warps, nk)
+    num_k = hs // spb // bk
+    nk = triton.next_power_of_2(num_k)
+    x_smem, w_smem, x_smem_b, w_smem_b, v_smem, blk, acc = down_layouts(block_m, block_n, bk, num_warps, num_k)
     _hcg_down_kernel[grid](
         h,
         y,
@@ -479,6 +552,8 @@ def launch_down(
         NUM_K_P2=nk,
         X_SMEM=x_smem,
         W_SMEM=w_smem,
+        X_SMEM_B=x_smem_b,
+        W_SMEM_B=w_smem_b,
         V_SMEM=v_smem,
         BLK=blk,
         ACC=acc,
