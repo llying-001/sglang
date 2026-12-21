@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from typing import NamedTuple, Optional
 
@@ -13,6 +14,8 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix_opt import MAX_ROWS as _HCX_MAX_ROWS
+from sglang.kernels.ops.gemm.hc_mix_opt import hc_mix_opt, hc_mix_opt_supported
 from sglang.kernels.ops.gemm.hc_mix_twopass import (
     hc_apply_inject as hc_twopass_apply_inject,
     hc_mix_twopass,
@@ -49,6 +52,16 @@ _HIP_PREFILL_MIX_MIN_ROWS = 2048
 # Past this the unfused norm, two-pass mix and combine beat the fused two-pass
 # mix on MI455 (25 vs 29 us at 64 rows).
 _TWOPASS_FUSED_MAX_ROWS = 32
+
+
+def _qwen38_opt(name: str) -> bool:
+    """SGLANG_QWEN38_OPT_* switches (default off); read once per module at init."""
+    return os.environ.get(f"SGLANG_QWEN38_OPT_{name}", "0").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 class _SM120Gate(NamedTuple):
@@ -100,6 +113,16 @@ class _InjectLogits(NamedTuple):
     def tensor_split(self, sections: int) -> list["_InjectLogits"]:
         """Row slices that follow the residual through attention-TP scatter."""
         return [_InjectLogits(g) for g in self.logits.tensor_split(sections)]
+
+
+class _PendingInject(NamedTuple):
+    """A combine ``residual + 2 sigmoid(logits / HC) * block_output`` deferred into the
+    next stage's ``hc_mix_opt``, which writes the combined streams into the
+    placeholder handed out in their place."""
+
+    block_output: torch.Tensor
+    residual: torch.Tensor
+    logits: torch.Tensor
 
 
 class _PendingCombine(NamedTuple):
@@ -294,6 +317,16 @@ class GatedResidual(nn.Module):
             and self.config.hc_per_branch_norm
             and envs.SGLANG_ROCM_HC_MIX_TWOPASS_FUSED.get()
         )
+        # Up to 256 rows on gfx1250: norm + mix (+ inject logits) in hc_mix_opt, and
+        # with COMBINE_NORM each combine deferred into the next stage's mix.
+        self._hcx_ok = (
+            use_mix
+            and _is_hip
+            and is_gfx1250_supported()
+            and self.config.hc_per_branch_norm
+            and _qwen38_opt("HC_MIX")
+        )
+        self._hcx_defer = self._hcx_ok and _qwen38_opt("HC_COMBINE_NORM")
 
         self._use_combine = use_combine
         self._gate_stream = None
@@ -462,6 +495,54 @@ class GatedResidual(nn.Module):
             None if logits is None else _InjectLogits(logits),
         )
 
+    def _hcx_mix(self, hyper_input: torch.Tensor, prepared_norm):
+        """hc_mix_opt on the raw (or, with a pending combine, still to be combined)
+        residual; None when it does not fit."""
+        down = self.input_mix_weight_down.weight
+        up = self.input_mix_weight_up.weight
+        norm_weight = self.hc_norm.weight
+        inject = self.block_inject_weight.weight if self._use_combine else None
+        if not hc_mix_opt_supported(
+            hyper_input,
+            down,
+            up,
+            norm_weight,
+            self.hc_count,
+            self.hidden_size,
+            inject_weight=inject,
+        ):
+            return None
+        pending = None
+        if isinstance(prepared_norm, _PendingInject):
+            block_output, residual, logits = prepared_norm
+            if not (
+                block_output.dtype == residual.dtype == hyper_input.dtype
+                and block_output.shape == (hyper_input.shape[0], self.hidden_size)
+                and residual.shape == hyper_input.shape
+                and block_output.stride(-1) == 1
+                and residual.stride(-1) == 1
+                and logits.is_contiguous()
+            ):
+                return None
+            pending = (residual, block_output, logits)
+        mixed_input, logits = hc_mix_opt(
+            hyper_input,
+            down,
+            up,
+            norm_weight,
+            self.hc_count,
+            self.hidden_size,
+            self.hc_norm.variance_epsilon,
+            inject_weight=inject,
+            pending=pending,
+        )
+        # The inject combine never reads the normed slot.
+        return mixed_input, (
+            hyper_input,
+            hyper_input,
+            None if logits is None else _InjectLogits(logits),
+        )
+
     def _sm120_boundary_mix(
         self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
     ):
@@ -524,6 +605,20 @@ class GatedResidual(nn.Module):
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
             )
             return mixed_input, (hyper_input, hyper_input, None)
+        if (
+            self._hcx_ok
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+        ):
+            fused = self._hcx_mix(hyper_input, prepared_norm)
+            if fused is not None:
+                return fused
+        if isinstance(prepared_norm, _PendingInject):
+            block_output, residual, logits = prepared_norm
+            hyper_input.copy_(
+                hc_twopass_apply_inject(residual, block_output, logits, self.hc_count)
+            )
+            prepared_norm = None
         if (
             self._fused_hc_ok
             and not torch.compiler.is_compiling()
@@ -747,6 +842,17 @@ class GatedResidual(nn.Module):
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )
             return out, (sumsq if next_norm is not None else None)
+        if (
+            self._hcx_defer
+            and isinstance(partials, _InjectLogits)
+            and next_norm is not None
+            and 0 < block_output.shape[0] <= _HCX_MAX_ROWS
+            and not torch.compiler.is_compiling()
+        ):
+            # The next stage's hc_mix_opt writes the placeholder before any read of it.
+            return torch.empty_like(hyper_input), _PendingInject(
+                block_output, hyper_input, partials.logits
+            )
         if isinstance(partials, _InjectLogits):
             # The next fused mix normalizes the raw residual itself.
             return self.combine(block_output, residuals), None
