@@ -1415,6 +1415,7 @@ def fused_chain_greedy_verify(
             sampling_info,
             mamba_track_interval=mamba_track_interval,
             simulated_acc_len_rng=simulated_acc_len_rng,
+            published=None if publish_lens is None else publish_lens[rows[:bs]],
         )
     return fused
 
@@ -1433,9 +1434,11 @@ def _check_fused_chain_verify(
     *,
     mamba_track_interval: int,
     simulated_acc_len_rng,
+    published: Optional[torch.Tensor] = None,
 ) -> None:
     """SGLANG_SPEC_STEP_CHECK: the stock eager accept and commit outputs on the same
-    inputs must equal the fused ones."""
+    inputs must equal the fused ones. ``published``: the relay's committed lengths
+    at the batch's request rows, when the launch scattered them."""
     from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 
     global _fused_chain_verify_checks
@@ -1469,6 +1472,9 @@ def _check_fused_chain_verify(
         "select": (draft_inputs[1], fused.draft_extend_inputs[1]),
         "ids": (draft_inputs[2], fused.draft_extend_inputs[2]),
     }
+    if published is not None:
+        # FutureMap.publish's scatter casts to the relay buffer's dtype
+        pairs["published lens"] = (new_seq_lens.to(published.dtype), published)
     for name, (want, got) in pairs.items():
         if want is None and got is None:
             continue
