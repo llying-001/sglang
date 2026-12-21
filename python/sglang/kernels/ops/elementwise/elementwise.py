@@ -104,7 +104,8 @@ def fused_sigmoid_mul(
         gate_stride_head = hidden_dim
 
     if attn_output.dtype == torch.float8_e4m3fn:
-        assert not quant
+        # quant=True rounds through gate.dtype (out's element type), as the
+        # unquantized result followed by the per-token quant would.
         out = torch.empty_like(attn_output, dtype=gate.dtype)
     else:
         out = attn_output if inplace else torch.empty_like(attn_output)
@@ -149,7 +150,8 @@ def fused_sigmoid_mul_fp8_linear_applies(
     scheme = getattr(linear, "scheme", None)
     return (
         attn_output.ndim == 2
-        and attn_output.dtype == torch.bfloat16
+        and attn_output.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and gate.dtype == torch.bfloat16
         and attn_output.shape[0] > 0
         and type(scheme).__name__ == "QuarkW8A8Fp8"
         and scheme.per_token

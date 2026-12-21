@@ -344,7 +344,8 @@ def _layer_norm_fwd(
         quant = {"Q": q, "S": s, "QUANT": True}
         if quant_heads & (quant_heads - 1):
             rows_per_block = next_power_of_2(quant_heads)
-            num_warps = min(next_power_of_2(num_warps), 16)
+            # 4 warps per token block measured fastest on MI455X (2/8/16 slower).
+            num_warps = 4
             quant["QUANT_ROWS"] = quant_heads
     # Update grid to use rows_per_block
     grid = (cdiv(M, quant_heads or rows_per_block), ngroups)
