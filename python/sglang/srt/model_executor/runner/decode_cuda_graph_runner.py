@@ -277,6 +277,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     _restage_skip = False
     _staged_inputs = None
+    # (ids, version, n, bs, stream) of the last _stage_verify_checkpoint_ids.
+    _staged_checkpoint_ids = None
     # Unlimited-OCR v2 decode input/output relay; None for every other model.
     uocr_graph_io: Optional[UOCRDecodeGraphIO] = None
 
@@ -2047,6 +2049,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         assert n <= bs <= self._verify_checkpoint_ids.shape[0], (
             f"checkpoint ids do not fit the replay: {n=} {bs=}"
         )
+        if self._restage_skip:
+            # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: the verify hands over the
+            # same unwritten ids tensor while its inputs are unchanged
+            # (VerifyTrackIndices), and only this method writes the buffer.
+            staged = (
+                None
+                if ids.is_inference()
+                else (ids, ids._version, n, bs, self.device_module.current_stream())
+            )
+            last, self._staged_checkpoint_ids = self._staged_checkpoint_ids, staged
+            if (
+                staged is not None
+                and last is not None
+                and last[0] is ids
+                and last[1:] == staged[1:]
+            ):
+                return
         self._verify_checkpoint_ids[:n].copy_(ids, non_blocking=True)
         if n < bs:
             self._verify_checkpoint_ids[n:bs].zero_()
