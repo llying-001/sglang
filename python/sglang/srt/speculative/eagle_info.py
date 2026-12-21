@@ -350,6 +350,9 @@ class EagleDraftExtendInput(SpecInput):
     num_front_tokens: int = 0
     # CPU view, read by attention backends during the extend forward.
     num_accept_tokens_cpu: List[int] = None
+    # Rows every request extends by when they all extend by the same number (the
+    # decode path's window), so a backend need not read extend_seq_lens; 0: unknown.
+    uniform_extend_len: int = 0
 
     # Per-req batch-state slices for the draft-extend forward:
     #   - input_ids:        accept tokens flat over surviving reqs

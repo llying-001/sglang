@@ -7,7 +7,9 @@ accept-dependent speculative lengths never need the host.
 
 Decode and target verify build row layout and compressed metadata in one kernel.
 Draft extend first builds its variable-length row layout, then derives metadata
-from those rows. Multi-step draft builds metadata for all steps in one launch.
+from those rows; when every request extends by the same known number of rows it
+takes the one-kernel form too (mode 3). Multi-step draft builds metadata for all
+steps in one launch.
 The launchers refresh graph buffers on device before replay.
 """
 
@@ -98,7 +100,7 @@ def _qsa_graph_row_metadata_kernel(
     MODE: tl.constexpr,
 ):
     row = tl.program_id(0)
-    if MODE == 0 or MODE == 1:
+    if MODE == 0 or MODE == 1 or MODE == 3:
         req_row = row if MODE == 0 else row // extend_len
         real = req_row < bs - num_padding
         base = tl.load(seq_lens_ptr + req_row, real, other=0).to(tl.int32)
@@ -106,9 +108,16 @@ def _qsa_graph_row_metadata_kernel(
         if MODE == 0:
             seq_len = tl.where(real, base + seq_offset, 1)
             prefix = tl.maximum(seq_len - 1, 0)
-        else:
+        elif MODE == 1:
             seq_len = tl.where(real, base + row % extend_len + 1, 1)
             prefix = tl.where(real, base, 0)
+        else:
+            # Draft extend with extend_len rows for every request: the rows
+            # _qsa_graph_layout_kernel lays out from the post-write lengths, and
+            # its dummy rows past the live requests.
+            prefix = tl.maximum(base - extend_len, 0)
+            seq_len = tl.where(real, tl.minimum(prefix + row % extend_len + 1, base), 1)
+            prefix = tl.where(real, prefix, 0)
         if tl.program_id(1) == 0:
             tl.store(row_seq_lens_ptr + row, seq_len)
             tl.store(row_req_pool_ptr + row, req.to(tl.int32))
