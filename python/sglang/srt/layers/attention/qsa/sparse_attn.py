@@ -1,5 +1,7 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+import os
+import sys
 from typing import Optional
 
 import torch
@@ -662,9 +664,374 @@ def _sparse_gqa_decode_combine(
     tl.store(out + row * so_m + head * so_h + offs_d, result)
 
 
+@triton.jit
+def _union_merge_rows(v, ok, rr, out, R: tl.constexpr, NB: tl.constexpr, RATIO: tl.constexpr):
+    N: tl.constexpr = R * NB
+    # key = block * 4 + row: sorted, the rows of a block are adjacent.
+    key = tl.where(ok, (v // RATIO) * 4 + rr[:, None], 0x7FFFFFFF)
+    key = tl.sort(tl.reshape(key, [N]))
+    idx = tl.arange(0, N)
+    blk = key >> 2
+    valid = key != 0x7FFFFFFF
+    prev = tl.gather(blk, tl.maximum(idx - 1, 0), 0)
+    head = valid & ((idx == 0) | (blk != prev))
+    mask = 1 << (key & 3)
+    for k in tl.static_range(1, R):
+        nxt = tl.gather(key, tl.minimum(idx + k, N - 1), 0)
+        same = (idx + k < N) & (nxt != 0x7FFFFFFF) & ((nxt >> 2) == blk)
+        mask = mask | tl.where(same, 1 << (nxt & 3), 0)
+    pos = tl.cumsum(head.to(tl.int32), 0) - 1
+    tl.store(out + pos, (blk * 16 + mask).to(tl.int32), mask=head)
+    return tl.sum(head.to(tl.int32), 0)
+
+
+@triton.jit
+def _union_concat_rows(v, ok, rr, out, R: tl.constexpr, NB: tl.constexpr, RATIO: tl.constexpr):
+    N: tl.constexpr = R * NB
+    entry = tl.reshape((v // RATIO) * 16 + (1 << rr)[:, None], [N])
+    flag = tl.reshape(ok, [N])
+    pos = tl.cumsum(flag.to(tl.int32), 0) - 1
+    tl.store(out + pos, entry.to(tl.int32), mask=flag)
+    return tl.sum(flag.to(tl.int32), 0)
+
+
+@triton.jit
+def _sparse_verify_union(
+    indices,
+    seq_lens,
+    row_req,
+    entries,
+    counts,
+    si_m,
+    se_g,
+    R: tl.constexpr,
+    NB: tl.constexpr,
+    RATIO: tl.constexpr,
+):
+    """Work list of one group of ``R`` consecutive rows: every distinct selected
+    block once, packed ``block << 4 | row mask``, then one tail entry per row.
+
+    ``indices[row, RATIO * j]`` for ``j < NB`` starts the row's ``j``-th selected
+    block (expanded by ``expand_qsa_block_indices``); entries past the row's
+    complete blocks are its tail. Rows of one request (graph verify) merge their
+    blocks; a group whose rows belong to different requests keeps each row's
+    blocks apart (draft decode)."""
+    g = tl.program_id(0)
+    row0 = g * R
+    rr = tl.arange(0, R)
+    jj = tl.arange(0, NB)
+    rows = (row0 + rr).to(tl.int64)
+    lens = tl.load(seq_lens + rows)
+    reqs = tl.load(row_req + rows)
+    full = lens // RATIO
+    v = tl.load(indices + rows[:, None] * si_m + jj[None, :] * RATIO)
+    ok = (v >= 0) & (v % RATIO == 0) & (v // RATIO < full[:, None])
+    out = entries + g.to(tl.int64) * se_g
+    if R == 1:
+        count = _union_concat_rows(v, ok, rr, out, R, NB, RATIO)
+    else:
+        if tl.min(reqs, 0) == tl.max(reqs, 0):
+            count = _union_merge_rows(v, ok, rr, out, R, NB, RATIO)
+        else:
+            count = _union_concat_rows(v, ok, rr, out, R, NB, RATIO)
+    # Each row's incomplete last group; its tokens past seq_len are masked later.
+    tl.store(out + count + rr, (full * 16 + (1 << rr)).to(tl.int32))
+    tl.store(counts + g, count + R)
+
+
+@triton.jit
+def _sparse_verify_split(
+    q,
+    k,
+    v,
+    req_to_token,
+    row_req,
+    seq_lens,
+    entries,
+    counts,
+    part_out,
+    part_lse,
+    scale,
+    sq_m,
+    sq_h,
+    sk_n,
+    sk_h,
+    sv_n,
+    sv_h,
+    sr_m,
+    se_g,
+    sp_m,
+    sp_h,
+    sp_s,
+    sl_m,
+    sl_h,
+    R: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    RATIO: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    """One group of ``R`` rows x one KV head over one split of the group's work
+    list: each block is loaded once and scored against all ``R x GROUP_SIZE``
+    query heads, masked by the rows that selected it."""
+    g = tl.program_id(0)
+    group = tl.program_id(1)
+    split = tl.program_id(2)
+    row0 = g * R
+    count = tl.load(counts + g)
+    per = tl.cdiv(tl.cdiv(count, NUM_SPLITS), BLOCK_E) * BLOCK_E
+    start = split * per
+    end = tl.minimum(start + per, count)
+
+    BLOCK_M: tl.constexpr = R * BLOCK_H
+    offs_m = tl.arange(0, BLOCK_M)
+    m_row = offs_m // BLOCK_H
+    m_head = offs_m % BLOCK_H
+    head_mask = m_head < GROUP_SIZE
+    rows = (row0 + m_row).to(tl.int64)
+    heads = group * GROUP_SIZE + m_head
+    offs_d = tl.arange(0, HEAD_DIM)
+    q_values = tl.load(
+        q + rows[:, None] * sq_m + heads[:, None] * sq_h + offs_d[None, :],
+        mask=head_mask[:, None],
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    m_len = tl.load(seq_lens + rows)
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
+    entry_base = entries + g.to(tl.int64) * se_g
+
+    BLOCK_N: tl.constexpr = BLOCK_E * RATIO
+    offs_n = tl.arange(0, BLOCK_N)
+    n_entry = offs_n // RATIO
+    n_tok = offs_n % RATIO
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    for e0 in range(start, end, BLOCK_E):
+        e = e0 + n_entry
+        live = e < end
+        entry = tl.load(entry_base + e, mask=live, other=0)
+        rmask = entry & 15
+        position = (entry >> 4) * RATIO + n_tok
+        # The first row in the mask owns the request (one bit unless rows merged).
+        owner = tl.where(
+            (rmask & 1) != 0, 0, tl.where((rmask & 2) != 0, 1, tl.where((rmask & 4) != 0, 2, 3))
+        )
+        req = tl.load(row_req + row0 + owner, mask=live, other=0).to(tl.int64)
+        slot = tl.load(req_to_token + req * sr_m + position, mask=live, other=0).to(
+            tl.int64
+        )
+        keys = tl.load(
+            k_base + slot[None, :] * sk_n + offs_d[:, None],
+            mask=live[None, :],
+            other=0.0,
+        ).to(q_values.dtype)
+        values = tl.load(
+            v_base + slot[:, None] * sv_n + offs_d[None, :],
+            mask=live[:, None],
+            other=0.0,
+        ).to(q_values.dtype)
+        attend = (
+            live[None, :]
+            & (((rmask[None, :] >> m_row[:, None]) & 1) != 0)
+            & (position[None, :] < m_len[:, None])
+        )
+        scores = tl.where(attend, tl.dot(q_values, keys), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+        alpha = tl.math.exp2(max_value - safe_max)
+        probabilities = tl.math.exp2(scores - safe_max[:, None])
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    has_tokens = normalizer > 0
+    denom = tl.where(has_tokens, normalizer, 1.0)
+    lse = tl.where(has_tokens, max_value + tl.math.log2(denom), -float("inf"))
+    tl.store(
+        part_out
+        + rows[:, None] * sp_m
+        + heads[:, None] * sp_h
+        + split * sp_s
+        + offs_d[None, :],
+        accumulator / denom[:, None],
+        mask=head_mask[:, None],
+    )
+    tl.store(part_lse + rows * sl_m + heads * sl_h + split, lse, mask=head_mask)
+
+
+def _sparse_verify_enabled() -> bool:
+    return os.environ.get("SGLANG_QWEN38_OPT_SPARSE_VERIFY", "0") == "1"
+
+
+_VERIFY_ROWS_PER_GROUP = 4
+# (blocks per tile, target programs, num_warps, num_stages)
+_VERIFY_CONFIG = (8, 512, 8, 2)
+
+
+def sparse_gqa_verify_decode_triton(
+    q,
+    k_cache,
+    v_cache,
+    req_to_token,
+    row_req_pool_indices,
+    indices,
+    seq_lens,
+    scale,
+    ratio: int = 4,
+    num_splits: Optional[int] = None,
+    config: Optional[tuple] = None,
+):
+    """``sparse_gqa_decode_splitk_triton`` over each group of 4 rows' distinct
+    selected blocks: the verify rows of a request read a block they share once.
+
+    ``indices`` must be ``expand_qsa_block_indices`` output (``[rows, NB * ratio +
+    ratio - 1]``: selected blocks expanded in place, then the tail)."""
+    rows, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_cache.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    topk = indices.shape[-1]
+    nb = (topk - ratio + 1) // ratio
+    out = torch.empty_like(q)
+    if rows == 0:
+        return out
+    group_rows = _VERIFY_ROWS_PER_GROUP if rows % _VERIFY_ROWS_PER_GROUP == 0 else 1
+    groups = rows // group_rows
+    cap = group_rows * (nb + 1)
+    entries = torch.empty((groups, cap), dtype=torch.int32, device=q.device)
+    counts = torch.empty((groups,), dtype=torch.int32, device=q.device)
+    _sparse_verify_union[(groups,)](
+        indices,
+        seq_lens,
+        row_req_pool_indices,
+        entries,
+        counts,
+        indices.stride(0),
+        entries.stride(0),
+        R=group_rows,
+        NB=nb,
+        RATIO=ratio,
+        num_warps=8,
+    )
+    block_e, target_programs, num_warps, num_stages = config or _VERIFY_CONFIG
+    max_tiles = triton.cdiv(cap, block_e)
+    if num_splits is None:
+        num_splits = triton.cdiv(target_programs, groups * num_kv_heads)
+    num_splits = max(1, min(num_splits, max_tiles))
+    part_out = torch.empty(
+        (rows, num_q_heads, num_splits, head_dim), dtype=torch.float32, device=q.device
+    )
+    part_lse = torch.empty(
+        (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
+    )
+    _sparse_verify_split[(groups, num_kv_heads, num_splits)](
+        q,
+        k_cache,
+        v_cache,
+        req_to_token,
+        row_req_pool_indices,
+        seq_lens,
+        entries,
+        counts,
+        part_out,
+        part_lse,
+        scale,
+        q.stride(0),
+        q.stride(1),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        req_to_token.stride(0),
+        entries.stride(0),
+        part_out.stride(0),
+        part_out.stride(1),
+        part_out.stride(2),
+        part_lse.stride(0),
+        part_lse.stride(1),
+        R=group_rows,
+        GROUP_SIZE=group_size,
+        BLOCK_H=max(16 // group_rows, triton.next_power_of_2(group_size)),
+        BLOCK_E=block_e,
+        RATIO=ratio,
+        HEAD_DIM=head_dim,
+        NUM_SPLITS=num_splits,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    _sparse_gqa_decode_combine[(rows, num_q_heads)](
+        part_out,
+        part_lse,
+        out,
+        part_out.stride(0),
+        part_out.stride(1),
+        part_out.stride(2),
+        part_lse.stride(0),
+        part_lse.stride(1),
+        out.stride(0),
+        out.stride(1),
+        NUM_SPLITS=num_splits,
+        BLOCK_S=triton.next_power_of_2(num_splits),
+        HEAD_DIM=head_dim,
+        num_warps=4,
+    )
+    return out
+
+
 # Programs one split-K decode launch aims for: enough to spread a few rows'
 # 2K-token selections over every CU without splitting below one key tile.
 _DECODE_SPLIT_TARGET_PROGRAMS = 512
+
+# Debug only: a directory to save sampled decode selections into (eager runs,
+# --disable-decode-cuda-graph); replayed graphs never reach Python.
+_SELECTION_DUMP_DIR = os.environ.get("SGLANG_QWEN38_OPT_QSA_DUMP_SELECTION", "")
+_SELECTION_DUMP_EVERY = int(os.environ.get("SGLANG_QWEN38_OPT_QSA_DUMP_EVERY", "5"))
+_SELECTION_DUMP_MAX = int(os.environ.get("SGLANG_QWEN38_OPT_QSA_DUMP_MAX", "4000"))
+_SELECTION_DUMP_MIN_LEN = int(
+    os.environ.get("SGLANG_QWEN38_OPT_QSA_DUMP_MIN_LEN", "4096")
+)
+_selection_dump_state = {"calls": 0, "saved": 0}
+
+
+def _dump_decode_selection(q, k_cache, req_to_token, indices, row_req_pool_indices, seq_lens, scale):
+    state = _selection_dump_state
+    if state["saved"] >= _SELECTION_DUMP_MAX or torch.cuda.is_current_stream_capturing():
+        return
+    state["calls"] += 1
+    if state["calls"] % _SELECTION_DUMP_EVERY:
+        return
+    rows = indices.shape[0]
+    lens = seq_lens[:rows].cpu()
+    if int(lens.max()) < _SELECTION_DUMP_MIN_LEN:
+        return
+    layer = sys._getframe(2).f_locals.get("layer")
+    os.makedirs(_SELECTION_DUMP_DIR, exist_ok=True)
+    torch.save(
+        {
+            "layer_id": getattr(layer, "layer_id", -1),
+            "q": (str(q.dtype), tuple(q.shape), tuple(q.stride())),
+            "k_cache": (str(k_cache.dtype), tuple(k_cache.shape), tuple(k_cache.stride())),
+            "req_to_token": (tuple(req_to_token.shape), str(req_to_token.dtype)),
+            "scale": float(scale),
+            "slots": req_to_token[
+                torch.unique(row_req_pool_indices[:rows].long()), : int(lens.max())
+            ].cpu()
+            if state["saved"] < 10
+            else None,
+            "req": row_req_pool_indices[:rows].cpu(),
+            "seq_lens": lens,
+            "indices": indices.cpu(),
+        },
+        os.path.join(
+            _SELECTION_DUMP_DIR, f"sel_{os.getpid()}_{state['calls']:08d}.pt"
+        ),
+    )
+    state["saved"] += 1
 
 
 def sparse_gqa_decode_splitk_triton(
@@ -695,6 +1062,21 @@ def sparse_gqa_decode_splitk_triton(
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
+    if _SELECTION_DUMP_DIR:
+        _dump_decode_selection(
+            q, k_cache, req_to_token, indices, row_req_pool_indices, seq_lens, scale
+        )
+    if _sparse_verify_enabled() and num_splits is None and topk % 4 == 3:
+        return sparse_gqa_verify_decode_triton(
+            q,
+            k_cache,
+            v_cache,
+            req_to_token,
+            row_req_pool_indices,
+            indices,
+            seq_lens,
+            scale,
+        )
     block_n = 64
     num_tiles = triton.cdiv(topk, block_n)
     if num_splits is None:
@@ -1343,6 +1725,7 @@ __all__ = [
     "qwen_sparse_fp4_kv_gather_paged_triton",
     "qwen_sparse_kv_extraction_compact_triton",
     "sparse_gqa_decode_splitk_triton",
+    "sparse_gqa_verify_decode_triton",
     "sparse_gqa_fwd_interface_triton",
     "sparse_gqa_fwd_interface_triton_ck",
     "sparse_gqa_packed_decode_triton",
