@@ -71,7 +71,7 @@ from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_cuda, is_hip, is_npu, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.device import (
     is_gfx95_supported,
@@ -81,6 +81,8 @@ from sglang.srt.utils.device import (
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
+# Target verify computes the Conv1D inside the ReplaySSM kernel (no separate conv launch).
+_OPT_GDN_CONV_FOLD = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_CONV_FOLD")
 # Up to this many requests the Triton ReplaySSM verify is faster than the CUDA one (GB300).
 _REPLAYSSM_VERIFY_TRITON_MAX_BATCH = 8
 _use_aiter = use_aiter()
@@ -1667,9 +1669,39 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states_contig = ssm_states
             state_cache_indices = cache_indices
 
+        conv_fold = None
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
+            if (
+                _OPT_GDN_CONV_FOLD
+                # Above 16 requests the separate Conv1D launch is faster (MI455X).
+                and batch_size <= 16
+                and use_replayssm_spec
+                and not use_replayssm_fold
+                and not self._replayssm_verify_cuda
+                and self._use_strided_target_verify_qkv
+                and retrieve_next_token is None
+                and self.kernel_dispatcher.verify_conv_update is causal_conv1d_update
+                and layer.conv_weights.shape[-1] == 4
+                and layer.conv_weights.dtype == mixed_qkv.dtype == conv_states.dtype
+                and intermediate_conv_window_cache.stride(1)
+                == intermediate_conv_window_cache.stride(3)
+                and mixed_qkv.stride(-1) == 1
+            ):
+                conv_fold = dict(
+                    x=mixed_qkv,
+                    weight=layer.conv_weights,
+                    bias=layer.bias,
+                    state=conv_states,
+                    state_indices=cache_indices[:batch_size],
+                    window=intermediate_conv_window_cache,
+                    window_indices=intermediate_state_indices[:batch_size],
+                    activation=layer.activation,
+                )
+        if conv_fold is not None:
+            pass  # the ReplaySSM verify kernel convolves mixed_qkv itself
+        elif is_target_verify:
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)
@@ -1764,6 +1796,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     replay_indices=self.forward_metadata.request_units,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
+                    conv=conv_fold,
                 )
             else:
                 # Under the lossless tuple verify the pool swaps the
@@ -2193,6 +2226,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replay_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         draft_token_num: int,
+        conv: Optional[dict] = None,
     ) -> torch.Tensor:
         """ReplaySSM GDN spec-verify (Part B of #28511).
 
@@ -2281,6 +2315,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # acceptance; the active path is therefore a single launch/layer.
             launch_mode="verify",
             num_stages=self._replayssm_verify_num_stages,
+            conv=conv,
         )
         # Match the recurrent target_verify output shape (== value.shape).
         return out.reshape(value.shape)

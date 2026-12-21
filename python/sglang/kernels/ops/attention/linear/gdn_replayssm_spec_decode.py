@@ -109,6 +109,85 @@ def _use_tiled_commit(
 
 
 @triton.jit
+def _conv_u(x, stride_x_t, bos, t, spec_len, chans, mask_c, st0, st1, st2):
+    # Conv1D input u(t) of one request: x[t] for 0 <= t < spec_len, the conv state
+    # columns state[3 + t] for t = -3..-1 ([BS, BC], x dtype).
+    xt = tl.load(
+        x + (bos + tl.maximum(t, 0)[:, None]) * stride_x_t + chans[None, :],
+        mask=((t >= 0) & (t < spec_len))[:, None] & mask_c[None, :],
+        other=0.0,
+    )
+    from_state = tl.where(
+        (t == -1)[:, None],
+        st2[None, :],
+        tl.where((t == -2)[:, None], st1[None, :], st0[None, :]),
+    )
+    return tl.where((t >= 0)[:, None], xt, from_state)
+
+
+@triton.jit
+def _conv_qkv_tile(
+    x,
+    stride_x_t,
+    bos,
+    o_s,
+    spec_len,
+    chans,
+    mask_c,
+    conv_w,
+    stride_cw_dim,
+    stride_cw_w,
+    conv_bias,
+    cs_base,
+    stride_cs_dim,
+    stride_cs_tok,
+    conv_ok,
+    CONV_HAS_BIAS: tl.constexpr,
+    CONV_SILU: tl.constexpr,
+):
+    # Width-4 causal Conv1D of `chans` for tokens o_s, with the operand types and
+    # summation order of causal_conv1d_update (linear chain), rounded to x dtype.
+    w_base = conv_w + chans * stride_cw_dim
+    w0 = tl.load(w_base, mask=mask_c, other=0.0)
+    w1 = tl.load(w_base + stride_cw_w, mask=mask_c, other=0.0)
+    w2 = tl.load(w_base + 2 * stride_cw_w, mask=mask_c, other=0.0)
+    w3 = tl.load(w_base + 3 * stride_cw_w, mask=mask_c, other=0.0)
+    s_base = cs_base + chans * stride_cs_dim
+    st0 = tl.load(s_base, mask=mask_c & conv_ok, other=0.0)
+    st1 = tl.load(s_base + stride_cs_tok, mask=mask_c & conv_ok, other=0.0)
+    st2 = tl.load(s_base + 2 * stride_cs_tok, mask=mask_c & conv_ok, other=0.0)
+    u3 = _conv_u(x, stride_x_t, bos, o_s - 3, spec_len, chans, mask_c, st0, st1, st2)
+    u2 = _conv_u(x, stride_x_t, bos, o_s - 2, spec_len, chans, mask_c, st0, st1, st2)
+    u1 = _conv_u(x, stride_x_t, bos, o_s - 1, spec_len, chans, mask_c, st0, st1, st2)
+    u0 = _conv_u(x, stride_x_t, bos, o_s, spec_len, chans, mask_c, st0, st1, st2)
+    acc = tl.zeros(u0.shape, dtype=tl.float32)
+    if CONV_HAS_BIAS:
+        acc += tl.load(conv_bias + chans, mask=mask_c, other=0.0).to(tl.float32)[
+            None, :
+        ]
+    acc += u3 * w0[None, :]
+    acc += u2 * w1[None, :]
+    acc += u1 * w2[None, :]
+    acc += u0 * w3[None, :]
+    if CONV_SILU:
+        acc = acc / (1 + tl.exp(-acc))
+    # The state columns and the current tokens also make up the window row.
+    return acc.to(x.dtype.element_ty).to(tl.float32), st1, st2, u0
+
+
+@triton.jit
+def _conv_store_window(
+    win_base, chans, mask_c, st1, st2, u0, o_s, spec_len, stride_win_dim, stride_win_col
+):
+    # Deduplicated intermediate window row per channel: [state[1], state[2], x_0..].
+    w_row = win_base + chans * stride_win_dim
+    tl.store(w_row, st1, mask=mask_c)
+    tl.store(w_row + stride_win_col, st2, mask=mask_c)
+    mask_t = (o_s < spec_len)[:, None] & mask_c[None, :]
+    tl.store(w_row[None, :] + (2 + o_s[:, None]) * stride_win_col, u0, mask=mask_t)
+
+
+@triton.jit
 def gdn_replayssm_spec_circular_kernel(
     q,  # [total_tokens, H, K]
     k,  # [total_tokens, H, K]
@@ -173,6 +252,32 @@ def gdn_replayssm_spec_circular_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    # CONV_FUSED: q/k/v are not read; the width-4 causal Conv1D of the pre-conv
+    # [q | k | v] rows `x` is computed here from the (read-only) conv state, and
+    # the deduplicated intermediate conv windows are written as
+    # causal_conv1d_update writes them. The conv state itself is left to the
+    # commit, which restores it from the window at the accepted step.
+    conv_x=None,
+    conv_w=None,
+    conv_bias=None,
+    conv_state=None,
+    conv_idx=None,
+    conv_win=None,
+    conv_win_idx=None,
+    stride_x_t: tl.constexpr = 0,
+    stride_cw_dim: tl.constexpr = 0,
+    stride_cw_w: tl.constexpr = 0,
+    stride_cs_slot: tl.constexpr = 0,
+    stride_cs_dim: tl.constexpr = 0,
+    stride_cs_tok: tl.constexpr = 0,
+    stride_cidx: tl.constexpr = 0,
+    stride_win_row: tl.constexpr = 0,
+    stride_win_dim: tl.constexpr = 0,
+    stride_win_col: tl.constexpr = 0,
+    stride_widx: tl.constexpr = 0,
+    CONV_FUSED: tl.constexpr = False,
+    CONV_HAS_BIAS: tl.constexpr = False,
+    CONV_SILU: tl.constexpr = True,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -201,6 +306,48 @@ def gdn_replayssm_spec_circular_kernel(
 
     # output pointer (packed): token (bos + o_s), value-head i_hv, dim o_v
     p_o = o + (bos + o_s_safe[:, None]) * stride_o_t + i_hv * V + o_v[None, :]
+
+    if CONV_FUSED:
+        tl.static_assert(NK == 1, "the fused Conv1D takes K in one tile")
+        conv_slot = tl.load(conv_idx + i_n * stride_cidx).to(tl.int64)
+        # causal_conv1d_update skips the pad slot (-1): no window, no output.
+        conv_ok = conv_slot != -1
+        cs_base = conv_state + tl.maximum(conv_slot, 0) * stride_cs_slot
+        o_k1 = tl.arange(0, BKT)
+        mask_k1 = o_k1 < K
+        q_conv, q_st1, q_st2, q_u0 = _conv_qkv_tile(
+            conv_x, stride_x_t, bos, o_s_safe, spec_len, i_h * K + o_k1, mask_k1,
+            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
+        )  # fmt: skip
+        k_conv, k_st1, k_st2, k_u0 = _conv_qkv_tile(
+            conv_x, stride_x_t, bos, o_s_safe, spec_len, H * K + i_h * K + o_k1, mask_k1,
+            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
+        )  # fmt: skip
+        v_conv, v_st1, v_st2, v_u0 = _conv_qkv_tile(
+            conv_x, stride_x_t, bos, o_s_safe, spec_len, 2 * H * K + i_hv * V + o_v, mask_v,
+            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
+        )  # fmt: skip
+        if conv_ok:
+            win_row = tl.load(conv_win_idx + i_n * stride_widx).to(tl.int64)
+            win_base = conv_win + win_row * stride_win_row
+            # Each channel's window is written once: v channels by their own
+            # program, q/k channels by the program that also stores the keys.
+            _conv_store_window(
+                win_base, 2 * H * K + i_hv * V + o_v, mask_v, v_st1, v_st2, v_u0,
+                o_s, spec_len, stride_win_dim, stride_win_col,
+            )  # fmt: skip
+            if (i_v == 0) and (i_hv == i_h * (HV // H)):
+                _conv_store_window(
+                    win_base, i_h * K + o_k1, mask_k1, q_st1, q_st2, q_u0,
+                    o_s, spec_len, stride_win_dim, stride_win_col,
+                )  # fmt: skip
+                _conv_store_window(
+                    win_base, H * K + i_h * K + o_k1, mask_k1, k_st1, k_st2, k_u0,
+                    o_s, spec_len, stride_win_dim, stride_win_col,
+                )  # fmt: skip
 
     if IS_FLUSH:
         if state_idx <= NULL_BLOCK_ID:
@@ -264,16 +411,22 @@ def gdn_replayssm_spec_circular_kernel(
             o_kt = kk * BKT + tl.arange(0, BKT)
             mask_kt = o_kt < K
             ld = mask_s[:, None] & mask_kt[None, :]
-            qn = tl.load(
-                q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
-                mask=ld,
-                other=0.0,
-            ).to(tl.float32)
-            knn = tl.load(
-                k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
-                mask=ld,
-                other=0.0,
-            ).to(tl.float32)
+            if CONV_FUSED:
+                qn = q_conv
+                knn = k_conv
+                qn = tl.where(ld, qn, 0.0)
+                knn = tl.where(ld, knn, 0.0)
+            else:
+                qn = tl.load(
+                    q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
+                    mask=ld,
+                    other=0.0,
+                ).to(tl.float32)
+                knn = tl.load(
+                    k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
+                    mask=ld,
+                    other=0.0,
+                ).to(tl.float32)
             qnorm_acc += tl.sum(qn * qn, axis=1)
             knorm_acc += tl.sum(knn * knn, axis=1)
         q_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(qnorm_acc + 1e-6), 0.0)
@@ -307,16 +460,20 @@ def gdn_replayssm_spec_circular_kernel(
         # staging leaks into the *valid* output columns (manifests at
         # spec_len=2). Loading the full (token-unmasked) tile keeps staging
         # fully written; the result is numerically identical.
-        q_tile = tl.load(
-            q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
-            mask=mask_kt[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        k_tile = tl.load(
-            k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
-            mask=mask_kt[None, :],
-            other=0.0,
-        ).to(tl.float32)
+        if CONV_FUSED:
+            q_tile = q_conv
+            k_tile = k_conv
+        else:
+            q_tile = tl.load(
+                q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
+                mask=mask_kt[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            k_tile = tl.load(
+                k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
+                mask=mask_kt[None, :],
+                other=0.0,
+            ).to(tl.float32)
         k_raw_tile = k_tile
         q_precise = q_tile * (q_rnorm * scale)[:, None]
         k_precise = k_tile * k_rnorm[:, None]
@@ -485,10 +642,14 @@ def gdn_replayssm_spec_circular_kernel(
     # ------------------------------------------------------------------
     # R and D_spec = R @ T^T.
     # ------------------------------------------------------------------
-    p_v = v + (bos + o_s_safe[None, :]) * stride_v_t + i_hv * V + o_v[:, None]
-    v_tile = tl.load(p_v, mask=mask_v[:, None] & mask_s[None, :], other=0.0).to(
-        tl.float32
-    )
+    if CONV_FUSED:
+        v_tile = tl.trans(v_conv)
+        v_tile = tl.where(mask_v[:, None] & mask_s[None, :], v_tile, 0.0)
+    else:
+        p_v = v + (bos + o_s_safe[None, :]) * stride_v_t + i_hv * V + o_v[:, None]
+        v_tile = tl.load(p_v, mask=mask_v[:, None] & mask_s[None, :], other=0.0).to(
+            tl.float32
+        )
     R_mat = beta_s[None, :] * (v_tile - expG_s[None, :] * hw_k)
     D_spec = tl.zeros([BV, BS], dtype=tl.float32)
     for j in tl.static_range(BS):
@@ -1266,10 +1427,15 @@ def _launch_gdn_spec(
     bs_min,
     null_block_id,
     dot_precision,
+    conv=None,
 ):
     num_slots, HV, V, K = checkpoint_state.shape
     H = k.shape[1]
     B = query_start_loc.shape[0] - 1
+    conv_kwargs = {}
+    if conv is not None:
+        conv_kwargs = _conv_fused_kwargs(conv, H, HV, K, V)
+        nk = 1
     assert max_cache_len & (max_cache_len - 1) == 0, (
         "circular cache requires power-of-two max_cache_len"
     )
@@ -1361,6 +1527,46 @@ def _launch_gdn_spec(
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
+        **conv_kwargs,
+    )
+
+
+def _conv_fused_kwargs(conv: dict, H: int, HV: int, K: int, V: int) -> dict:
+    """Kernel arguments of the fused Conv1D: `conv` holds x [T, >= qkv] (pre-conv
+    q | k | v rows), weight [qkv, 4], bias or None, state [slots, qkv, 3],
+    state_indices [B], window (the deduplicated [rows, steps, qkv, 3] view),
+    window_indices [B], activation."""
+    x, weight, state, window = conv["x"], conv["weight"], conv["state"], conv["window"]
+    qkv = 2 * H * K + HV * V
+    assert x.ndim == 2 and x.shape[1] >= qkv and x.stride(1) == 1
+    assert weight.shape == (qkv, 4) and state.shape[1:] == (qkv, 3)
+    # causal_conv1d_update multiplies in the operand dtype; one dtype keeps it exact.
+    assert x.dtype == weight.dtype == state.dtype == window.dtype
+    assert window.ndim == 4 and window.shape[2:] == (qkv, 3)
+    assert window.stride(1) == window.stride(3), "needs the deduplicated window view"
+    bias = conv.get("bias")
+    return dict(
+        conv_x=x,
+        conv_w=weight,
+        conv_bias=bias if bias is not None else weight,
+        conv_state=state,
+        conv_idx=conv["state_indices"],
+        conv_win=window,
+        conv_win_idx=conv["window_indices"],
+        stride_x_t=x.stride(0),
+        stride_cw_dim=weight.stride(0),
+        stride_cw_w=weight.stride(1),
+        stride_cs_slot=state.stride(0),
+        stride_cs_dim=state.stride(1),
+        stride_cs_tok=state.stride(2),
+        stride_cidx=conv["state_indices"].stride(0),
+        stride_win_row=window.stride(0),
+        stride_win_dim=window.stride(2),
+        stride_win_col=window.stride(3),
+        stride_widx=conv["window_indices"].stride(0),
+        CONV_FUSED=True,
+        CONV_HAS_BIAS=bias is not None,
+        CONV_SILU=conv.get("activation") in ("silu", "swish"),
     )
 
 
@@ -1467,6 +1673,9 @@ def gdn_replayssm_spec_decode(
     launch_mode: str = "both",
     # Triton only accepts TF32 input precision on Ampere-or-newer NVIDIA GPUs.
     dot_precision: str = "tf32" if is_tf32_supported else "ieee",
+    # Fused Conv1D (see _conv_fused_kwargs): q/k/v are then the pre-conv views,
+    # used for shapes only. Verify launch only.
+    conv: dict | None = None,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
 
@@ -1497,6 +1706,7 @@ def gdn_replayssm_spec_decode(
         block_v, num_stages = 128, 1
     if is_flush.dtype != torch.int8:
         is_flush = is_flush.to(torch.int8)
+    assert conv is None or launch_mode == "verify", "fused Conv1D is verify-only"
 
     if launch_mode in ("both", "flush"):
         if rawv_cache is None or rawk_cache is None or beta_cache is None:
@@ -1554,6 +1764,7 @@ def gdn_replayssm_spec_decode(
             bs_min,
             null_block_id,
             dot_precision,
+            conv=conv,
         )
     if launch_mode in ("both", "flush"):
         _launch_gdn_spec(
