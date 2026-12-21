@@ -1,15 +1,21 @@
 """Qwen3.8-Flash-Next MoE routing front on gfx1250, one launch (SGLANG_QWEN38_OPT_MOE_ROUTER).
 
-Replaces the router GEMM, ``topkGatingSoftmax`` and the shared-expert append:
+Replaces the router GEMM, ``topkGatingSoftmax``, the shared-expert append and (with
+SGLANG_QWEN38_OPT_MOE_SORT, whose fused route path aiter then takes) aiter's route + psum:
 
 * GEMM: router logits ``x [M, 2560] @ W [512, 2560]^T`` plus the shared-expert gate row as
   one more N block, with the WMMA pipeline of aiter's gfx1250 ``gemm_a16w16``
-  bandwidth-bound kernel and its per-M tile config, so the logits (rounded to BF16 as the
-  served GEMM stores them) match it bit for bit.
-* A self-resetting grid barrier (every program of the grid is resident: at most 72
-  workgroups for M <= 256), then each warp routes one row: softmax top-10 over the 512 logits with the
-  lowest id winning ties, renormalized as ``exp(l - max) * (1 / sum)``, and slot 11 =
-  shared expert 512 with weight ``sigmoid(shared logit) * scale``.
+  bandwidth-bound kernel (the same instruction chain over K), so the logits (rounded to
+  BF16 as the served GEMM stores them) match it bit for bit. 16 x 16 tiles: 33 x
+  ceil(M / 16) programs.
+* A grid barrier (every program resident; one monotonic counter per grid size), then
+  each warp routes one row: softmax top-10 over the 512 logits with the lowest id winning
+  ties, renormalized as ``exp(l - max) * (1 / sum)``, and slot 11 = shared expert 512
+  with weight ``sigmoid(shared logit) * scale``.
+* Sort tail: every route claims its slot in its expert with an atomic on per-expert
+  counters; the last warp to finish scans the counts into aiter's contiguous layout
+  (rows, psum, fine tile -> expert map), as ``fused_route_psum_remap`` does, zeroes the
+  counters and hands the layout to aiter (``register_qwen38_presort``).
 
 Outputs ``topk_weights`` FP32 ``[M, 11]`` and ``topk_ids`` int32 ``[M, 11]``, the layout
 aiter ``fused_moe`` consumes after ``fused_append_shared_experts_with_weights``.
@@ -41,6 +47,13 @@ def _router_topk_kernel(
     ctr_ptr,
     ids_ptr,
     wts_ptr,
+    cnt_ptr,
+    rslot_ptr,
+    starts_ptr,
+    rows_ptr,
+    psum_ptr,
+    map_ptr,
+    max_tiles,
     M,
     K,
     stride_xm,
@@ -63,6 +76,12 @@ def _router_topk_kernel(
     DO_GEMM: gl.constexpr,
     DO_ROUTE: gl.constexpr,
     POLL_TIMEOUT_NS: gl.constexpr = 0,
+    SORT: gl.constexpr = False,
+    N_EXPERTS: gl.constexpr = 513,
+    ALIGN: gl.constexpr = 16,
+    ETM: gl.constexpr = 16,
+    SORT_LAYOUT: gl.constexpr = None,
+    SLOT_LAYOUT: gl.constexpr = None,
 ):
     pid = gl.program_id(axis=0)
     nprog = gl.num_programs(axis=0)
@@ -205,10 +224,10 @@ def _router_topk_kernel(
 
     if DO_ROUTE:
         if DO_GEMM:
-            # Self-resetting grid barrier, any grid size, one arrival per warp: the
-            # warp's acq_rel add releases its own logit stores. ctr holds
-            # generation << 32 | arrivals; the last warp to arrive zeroes the arrivals and
-            # bumps the generation in one add; every warp waits for that word.
+            # Grid barrier, one arrival per warp: the warp's acq_rel add releases its own
+            # logit stores. ctr is a monotonic counter used only by grids of this size,
+            # so it is a multiple of the arrivals per launch at every launch start; each
+            # warp waits for the next multiple (no reset, one atomic round trip).
             wrow = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, LANE_LAYOUT))
             wcol = gl.arange(0, 32, layout=gl.SliceLayout(0, LANE_LAYOUT))
             zero = (wrow[:, None] * 0 + wcol[None, :] * 0).to(gl.int64)
@@ -218,16 +237,7 @@ def _router_topk_kernel(
                 ctr_ptr + zero, zero + 1, mask=lead, sem="acq_rel", scope="gpu"
             )
             old_w = gl.max(gl.where(lead, old, 0), axis=1)
-            gen = old_w >> 32
-            last = (old_w & 0xFFFFFFFF) == total - 1
-            gl.atomic_add(
-                ctr_ptr + zero,
-                zero + (4294967296 - total),
-                mask=lead & last[:, None],
-                sem="release",
-                scope="gpu",
-            )
-            expected = ((gen + 1) << 32)[:, None] + zero
+            expected = ((old_w // total + 1) * total)[:, None] + zero
             if POLL_TIMEOUT_NS > 0:
                 gl.atomic_poll(
                     ctr_ptr + zero,
@@ -256,41 +266,101 @@ def _router_topk_kernel(
                 other=0.0,
                 cache_modifier=".cg",
             )
-            lmax = gl.max(logits, axis=1)
-            work = logits
+            # One int32 key per logit: the order-preserving 16-bit code of its BF16 value
+            # in the high half, 65535 - id in the low half, so one max reduction yields the
+            # largest logit and, among equal ones, the lowest id (as topkGatingSoftmax).
+            h = logits.to(gl.int32, bitcast=True) >> 16
+            h = h & 0xFFFF
+            h = gl.where(h == 0x8000, 0, h)  # -0.0 ties +0.0, as in a float compare
+            o = gl.where(h >= 0x8000, 0xFFFF - h, h | 0x8000)
+            key = (o - 0x8000) * 65536 + (65535 - cols[None, :])
+            key = gl.where(rmask[:, None], key, -2147483647)
             out_ids = gl.full([NUM_WARPS, 16], N_ROUTED, gl.int32, layout=ROW_LAYOUT)
             out_w = gl.zeros([NUM_WARPS, 16], gl.float32, layout=ROW_LAYOUT)
             denom = gl.zeros([NUM_WARPS], gl.float32, layout=gl.SliceLayout(1, ROW_LAYOUT))
+            lmax = gl.zeros([NUM_WARPS], gl.float32, layout=gl.SliceLayout(1, ROW_LAYOUT))
             for k in gl.static_range(TOPK):
-                mx = gl.max(work, axis=1)
-                idx = gl.min(
-                    gl.where(work == mx[:, None], cols[None, :], 2 * N_ROUTED), axis=1
-                )
-                e = gl.exp(mx - lmax)
+                kmax = gl.max(key, axis=1)
+                idx = 65535 - (kmax & 0xFFFF)
+                ob = (kmax >> 16) + 0x8000
+                hb = gl.where(ob >= 0x8000, ob & 0x7FFF, 0xFFFF - ob)
+                val = (hb << 16).to(gl.float32, bitcast=True)
+                if k == 0:
+                    lmax = val
+                e = gl.exp(val - lmax)
                 denom += e
                 out_ids = gl.where(slots[None, :] == k, idx[:, None], out_ids)
                 out_w = gl.where(slots[None, :] == k, e[:, None], out_w)
-                work = gl.where(cols[None, :] == idx[:, None], -float("inf"), work)
+                key = gl.where(key == kmax[:, None], -2147483647, key)
             inv = 1.0 / denom
             out_w = out_w * inv[:, None]
             sig = 1.0 / (1.0 + gl.exp(-shared)) * shared_scale
             out_w = gl.where(slots[None, :] == TOPK, sig, out_w)
             omask = rmask[:, None] & (slots[None, :] <= TOPK)
             optr = r[:, None] * (TOPK + 1) + slots[None, :]
-            gl.store(ids_ptr + optr, out_ids, mask=omask)
-            gl.store(wts_ptr + optr, out_w, mask=omask)
+            # One lane per slot: single vector stores / atomics rather than 16 masked,
+            # serialized ones per lane.
+            ids_l = gl.convert_layout(out_ids, SLOT_LAYOUT)
+            ptr_l = gl.convert_layout(optr, SLOT_LAYOUT)
+            msk_l = gl.convert_layout(omask.to(gl.int32), SLOT_LAYOUT) != 0
+            gl.store(ids_ptr + ptr_l, ids_l, mask=msk_l)
+            gl.store(wts_ptr + ptr_l, gl.convert_layout(out_w, SLOT_LAYOUT), mask=msk_l)
+            if SORT:
+                # Each route claims its slot inside its expert, as aiter's route phase does.
+                one = gl.full([NUM_WARPS, 16], 1, gl.int32, layout=SLOT_LAYOUT)
+                slot = gl.atomic_add(
+                    cnt_ptr + ids_l, one, mask=msk_l, sem="relaxed", scope="gpu"
+                )
+                gl.store(rslot_ptr + ptr_l, slot, mask=msk_l)
+        if SORT:
+            # The last warp to finish its rows builds the contiguous layout (aiter's
+            # fused route + psum + remap outputs); the others are done. Its own monotonic
+            # counter (the barrier word + 1) needs no reset.
+            old2 = gl.atomic_add(
+                ctr_ptr + 1 + zero, zero + 1, mask=lead, sem="acq_rel", scope="gpu"
+            )
+            old2_w = gl.max(gl.max(gl.where(lead, old2, 0), axis=1), axis=0)
+            if old2_w % total == total - 1:
+                # Counters, starts and psum hold 1024 entries and the route buffers are
+                # padded to 1024, so these accesses need no mask and stay vectorized; the
+                # counters past expert 512 are always zero.
+                ev = gl.arange(0, 1024, layout=SORT_LAYOUT)
+                cnt = gl.load(cnt_ptr + ev, cache_modifier=".cg")
+                aligned = (cnt + ALIGN - 1) // ALIGN * ALIGN
+                starts = gl.cumsum(aligned, axis=0) - aligned
+                gl.store(psum_ptr + ev, starts + cnt)
+                gl.store(starts_ptr + ev, starts)
+                gl.store(cnt_ptr + ev, gl.zeros_like(cnt))
+                tile0 = starts // ETM
+                ntiles = aligned // ETM
+                for j in range(max_tiles):
+                    gl.store(map_ptr + tile0 + j, ev, mask=ntiles > j)
+                gl.barrier()
+                nroutes = M * (TOPK + 1)
+                for base in range(0, nroutes, 1024):
+                    ri = base + ev
+                    e = gl.load(ids_ptr + ri, cache_modifier=".cg") & 1023
+                    sl = gl.load(rslot_ptr + ri, cache_modifier=".cg")
+                    st = gl.load(starts_ptr + e, cache_modifier=".cg")
+                    gl.store(rows_ptr + ri, st + sl)
 
 
 @functools.lru_cache(maxsize=None)
 def _gemm_config(m: int):
-    from aiter.ops.triton.gemm.basic.gemm_a16w16 import get_gemm_config
-
-    cfg, _ = get_gemm_config("GEMM-A16W16", m, N_ROUTED, HIDDEN, backend="gluon")
-    cfg = dict(cfg)
-    bm, bn, bk = cfg["BLOCK_M"], cfg["BLOCK_N"], cfg["BLOCK_K"]
-    nw = cfg["num_warps"]
-    nb = min(cfg.get("NUM_BUFFERS", 2), triton.cdiv(HIDDEN, bk))
-    wmma, op_a, op_b = create_wmma_layouts(nw)
+    # Each logit is one WMMA chain over K in 32-wide steps whatever the tile, so the
+    # tiles are free to favour latency: 16-wide N blocks and 16-row M blocks give
+    # 33 x ceil(M / BLOCK_M) programs streaming 80 KB of weight each, with the whole K
+    # (5 x 512) in flight. The grid barrier needs every program resident, so fewer
+    # buffers (smaller LDS, more workgroups per WGP) as the grid grows: 132 programs at
+    # 160 KB, 264 at 128 KB (2 per WGP), 528 at 64 KB (4 per WGP).
+    bm, nw = 16, 1
+    nb = 5 if m <= 64 else (4 if m <= 128 else 2)
+    bn, bk = 16, 512
+    cfg = {"waves_per_eu": 0}
+    # Warps split M (16-row WMMA tiles); a 16-wide N block is a single WMMA column.
+    wmma, op_a, op_b = create_wmma_layouts(
+        nw, warp_bases=[(1 << (i + 4), 0) for i in range(nw.bit_length() - 1)]
+    )
     sh_a, sh_b = create_shared_layouts(bm, bn, bk, "TN", 16)
     row = gl.BlockedLayout([1, N_ROUTED // 32], [1, 32], [nw, 1], [1, 0])
     lane = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
@@ -363,21 +433,108 @@ def routing_for_block(block, hidden_states: torch.Tensor):
         if torch.cuda.is_current_stream_capturing():
             return None
         counter = block._qwen38_router_counter = new_counter(hidden_states.device)
-    wts, ids, _ = qwen38_router_topk(
-        hidden_states, gw, sw, block._shared_expert_scale(), counter
-    )
+        block._qwen38_router_counts = new_expert_counts(hidden_states.device)
+    m = hidden_states.shape[0]
+    presort = _presort_tiles(m)
+    if presort is None:
+        wts, ids, _ = qwen38_router_topk(
+            hidden_states, gw, sw, block._shared_expert_scale(), counter
+        )
+    else:
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import register_qwen38_presort
+
+        align, etm = presort
+        wts, ids, _, (rows, psum, tile_map) = qwen38_router_topk(
+            hidden_states,
+            gw,
+            sw,
+            block._shared_expert_scale(),
+            counter,
+            sort=dict(counts=block._qwen38_router_counts, align=align, etm=etm),
+        )
+        register_qwen38_presort(
+            dict(topk_ids=ids, rows=rows, psum=psum, tile_map=tile_map, align=align,
+                 etm=etm, experts=N_ROUTED + 1)
+        )
     return StandardTopKOutput(topk_weights=wts, topk_ids=ids, router_logits=None)
 
 
+@functools.lru_cache(maxsize=None)
+def _presort_tiles(m: int):
+    """(align, etm) of aiter's fused route path at m rows when the presort can serve it:
+    SGLANG_QWEN38_OPT_MOE_PRESORT on, SGLANG_QWEN38_OPT_MOE_SORT on (E = 513 takes the
+    fused route + psum path) and m * 11 within that path's route limit; else None."""
+    from sglang.kernels.ops.moe import qwen38_moe_flags
+
+    if not qwen38_moe_flags.PRESORT:
+        return None
+    try:
+        import aiter.ops.flydsl.grouped_moe_gfx1250 as agm
+        from aiter import dtypes
+    except ImportError:
+        return None
+    if not (
+        hasattr(agm, "register_qwen38_presort")
+        and agm._FUSED_ROUTE_PSUM_WIDE
+        and m * (TOPK + 1) <= agm._FUSED_ROUTE_PSUM_MAX_NUMEL
+    ):
+        return None
+    return agm.qwen38_presort_tiles(m, dtypes.fp8)
+
+
+def clear_presort():
+    try:
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import register_qwen38_presort
+    except ImportError:
+        return
+    register_qwen38_presort(None)
+
+
+_COUNTER_SLOTS = 64
+
+
 def new_counter(device) -> torch.Tensor:
-    """The grid-barrier word of one call site (generation << 32 | arrivals); allocate it
-    outside graph capture. Calls with different grid sizes may share it."""
-    return torch.zeros(1, dtype=torch.int64, device=device)
+    """The grid-barrier counters of one call site, one per grid size; allocate it outside
+    graph capture."""
+    return torch.zeros(_COUNTER_SLOTS, dtype=torch.int64, device=device)
+
+
+_grid_slot = {}
+
+
+def _counter_for_grid(counter: torch.Tensor, grid: int) -> torch.Tensor:
+    slot = 2 * _grid_slot.setdefault(grid, len(_grid_slot))
+    assert slot + 1 < counter.numel(), "more grid sizes than barrier counters"
+    return counter[slot : slot + 2]
+
+
+def _padded(numel: int) -> int:
+    return triton.cdiv(numel, 1024) * 1024
+
+
+def sort_buffers(m: int, device, align: int, etm: int, experts: int = 513):
+    numel = m * (TOPK + 1)
+    return dict(
+        rows=torch.empty(_padded(numel), dtype=torch.int32, device=device),
+        psum=torch.empty(1024, dtype=torch.int32, device=device),
+        tile_map=torch.empty(
+            (numel + experts * align + etm - 1) // etm, dtype=torch.int32, device=device
+        ),
+    )
+
+
+def new_expert_counts(device) -> torch.Tensor:
+    """Per-expert route counters of one call site, zero between calls (the kernel
+    resets them); allocate outside graph capture."""
+    return torch.zeros(1024, dtype=torch.int32, device=device)
 
 
 def qwen38_router_topk(
-    x, gate_weight, shared_weight, shared_scale, counter, fused=True, poll_timeout_ns=0
+    x, gate_weight, shared_weight, shared_scale, counter, fused=True, poll_timeout_ns=0,
+    sort=None,
 ):
+    """``sort`` = dict(counts, align, etm): also build aiter's contiguous route layout and
+    return it as a 4th value (rows, psum, tile_map)."""
     """Return (topk_weights FP32 [M, 11], topk_ids int32 [M, 11]); see the module doc.
 
     ``fused=False`` runs the same code as two launches (GEMM, then routing), for tests.
@@ -385,16 +542,32 @@ def qwen38_router_topk(
     m = x.shape[0]
     cfg, grid = _gemm_config(m)
     logits = torch.empty((m, N_ROUTED + 16), dtype=torch.float32, device=x.device)
-    ids = torch.empty((m, TOPK + 1), dtype=torch.int32, device=x.device)
+    numel = m * (TOPK + 1)
+    ids = torch.empty(_padded(numel), dtype=torch.int32, device=x.device)
     wts = torch.empty((m, TOPK + 1), dtype=torch.float32, device=x.device)
+    if sort is not None:
+        sb = sort_buffers(m, x.device, sort["align"], sort["etm"])
+        rslot = torch.empty(_padded(numel), dtype=torch.int32, device=x.device)
+        starts = torch.empty(1024, dtype=torch.int32, device=x.device)
+        sort_args = (sort["counts"], rslot, starts, sb["rows"], sb["psum"], sb["tile_map"],
+                     triton.cdiv(m, sort["etm"]))
+        sort_kw = dict(SORT=True, ALIGN=sort["align"], ETM=sort["etm"],
+                       SORT_LAYOUT=gl.BlockedLayout([32], [32], [1], [0]),
+                       SLOT_LAYOUT=gl.BlockedLayout([1, 1], [1, 32], [cfg["NUM_WARPS"], 1],
+                                                    [1, 0]))
+    else:
+        sort_args = (ids, ids, ids, ids, ids, ids, 0)
+        sort_kw = dict(SLOT_LAYOUT=gl.BlockedLayout([1, 1], [1, 32], [cfg["NUM_WARPS"], 1],
+                                                    [1, 0]))
     args = (
         x,
         gate_weight,
         shared_weight,
         logits,
-        counter,
+        _counter_for_grid(counter, grid),
         ids,
         wts,
+        *sort_args,
         m,
         HIDDEN,
         x.stride(0),
@@ -403,9 +576,16 @@ def qwen38_router_topk(
     common = dict(N_ROUTED=N_ROUTED, TOPK=TOPK, LOGIT_STRIDE=N_ROUTED + 16, **cfg)
     if fused:
         _router_topk_kernel[(grid,)](
-            *args, DO_GEMM=True, DO_ROUTE=True, POLL_TIMEOUT_NS=poll_timeout_ns, **common
+            *args, DO_GEMM=True, DO_ROUTE=True, POLL_TIMEOUT_NS=poll_timeout_ns,
+            **sort_kw, **common
         )
     else:
-        _router_topk_kernel[(grid,)](*args, DO_GEMM=True, DO_ROUTE=False, **common)
-        _router_topk_kernel[(grid,)](*args, DO_GEMM=False, DO_ROUTE=True, **common)
+        assert sort is None, "the sort tail needs the fused launch"
+        slot_kw = dict(SLOT_LAYOUT=sort_kw["SLOT_LAYOUT"])
+        _router_topk_kernel[(grid,)](*args, DO_GEMM=True, DO_ROUTE=False, **slot_kw, **common)
+        _router_topk_kernel[(grid,)](*args, DO_GEMM=False, DO_ROUTE=True, **slot_kw, **common)
+    ids = ids[:numel].view(m, TOPK + 1)
+    if sort is not None:
+        rows = sb["rows"][:numel]
+        return wts, ids, logits, (rows, sb["psum"][: N_ROUTED + 1], sb["tile_map"])
     return wts, ids, logits
