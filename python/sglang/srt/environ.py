@@ -382,7 +382,8 @@ class Envs:
     # accept, relay, graph inputs), all bit-identical to the paths they replace.
     # Verified on gfx1250 (MI455X), so on by default there only; 0 restores every old
     # path at once, and explicitly set children win: SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY,
-    # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, SGLANG_OPT_SPEC_RELAY_IN_PLACE.
+    # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, SGLANG_OPT_SPEC_RELAY_IN_PLACE,
+    # SGLANG_OPT_SMALL_FIELD_COPY_ROCM.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2122,6 +2123,12 @@ class Envs:
     # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores eagle_sample +
     # prepare_verify_commit_outputs.
     SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY = EnvBool(_amd_spec_step_default)
+    # ROCm: the CUDA graph runners stage their small per-step inputs (ids, positions,
+    # lengths, cache locs, ...) through the cached one-launch small-field copy, as on
+    # CUDA, instead of the Triton small copy, whose per-call host checks and launch
+    # cost ~50 us of scheduler CPU per staging (three per speculative step). Same
+    # bytes. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION.
+    SGLANG_OPT_SMALL_FIELD_COPY_ROCM = EnvBool(_amd_spec_step_default)
     # Debug: every fused speculative-step path that has a stock counterpart also runs
     # the stock one on the same inputs and raises on the first difference (device
     # syncs every step; not for serving).
