@@ -67,6 +67,45 @@ def _decode_rows_per_request(
     return 1
 
 
+# Debug: save sampled decode indexer inputs and outputs (eager steps only) to
+# replay the scoring and top-k on real data.
+_INDEXER_DUMP_DIR = os.environ.get("SGLANG_QWEN38_OPT_QSA_DUMP_INDEXER", "")
+_INDEXER_DUMP_EVERY = int(os.environ.get("SGLANG_QWEN38_OPT_QSA_DUMP_INDEXER_EVERY", "7"))
+_INDEXER_DUMP_MAX = int(os.environ.get("SGLANG_QWEN38_OPT_QSA_DUMP_INDEXER_MAX", "240"))
+_INDEXER_DUMP_MIN_LEN = 2048
+_indexer_dump_state = {"calls": 0, "saved": 0}
+
+
+def _dump_decode_indexer(layer_id, q, page_table, lengths, max_model_len, logits, blocks):
+    state = _indexer_dump_state
+    if state["saved"] >= _INDEXER_DUMP_MAX or torch.cuda.is_current_stream_capturing():
+        return
+    state["calls"] += 1
+    if state["calls"] % _INDEXER_DUMP_EVERY:
+        return
+    rows = q.shape[0]
+    lens = lengths[:rows].cpu()
+    width = int(lens.max())
+    if width < _INDEXER_DUMP_MIN_LEN:
+        return
+    pages = -(-width // max(1, max_model_len // page_table.shape[1]))
+    os.makedirs(_INDEXER_DUMP_DIR, exist_ok=True)
+    torch.save(
+        {
+            "layer_id": layer_id,
+            "q": q.cpu(),
+            "page_table": page_table[:rows, :pages].cpu(),
+            "page_table_shape": tuple(page_table.shape),
+            "lengths": lens,
+            "max_model_len": int(max_model_len),
+            "logits": logits[:rows, :width].cpu(),
+            "blocks": blocks[:rows].cpu(),
+        },
+        os.path.join(_INDEXER_DUMP_DIR, f"idx_{os.getpid()}_{state['calls']:08d}.pt"),
+    )
+    state["saved"] += 1
+
+
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     if rows <= 0 or keys <= 0:
         return max(rows, 1)
@@ -713,6 +752,16 @@ class QSAIndexer(MultiPlatformOp):
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(
                 logits, row_starts, compressed_lengths, topk=self.block_topk
+            )
+        if _INDEXER_DUMP_DIR:
+            _dump_decode_indexer(
+                self.layer_id,
+                q,
+                compressed_page_table,
+                compressed_lengths,
+                max_model_len,
+                logits,
+                block_indices,
             )
         if defer_expansion:
             return block_indices
