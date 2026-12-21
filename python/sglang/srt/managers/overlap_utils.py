@@ -79,6 +79,7 @@ _is_npu = is_npu()
 # write -1 back. Catches "gather without intermediate stash" bugs. CI enables
 # via the existing SGLANG_IS_IN_CI; off in production.
 _DEBUG_ASSERT = envs.SGLANG_IS_IN_CI.get()
+_SKIP_REDUNDANT_REFILLS = envs.SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS.get()
 
 
 def spec_relay_bypass_enabled(
@@ -412,7 +413,8 @@ class FutureMap:
         self._logged_fused_relay_gather = False
         # (future_indices, its version, new_seq_lens, its version, publish count)
         # of the last publish: an unchanged batch takes those lengths as they are
-        # instead of gathering them back (relay_bypass).
+        # instead of gathering them back (relay_bypass with
+        # SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS).
         self._last_publish: Optional[tuple] = None
         self._num_publishes = 0
         if (
@@ -857,6 +859,7 @@ class FutureMap:
                 self._num_publishes,
             )
             if self.relay_bypass
+            and _SKIP_REDUNDANT_REFILLS
             and not indices.is_inference()
             and not new_seq_lens.is_inference()
             and new_seq_lens.dtype == self.new_seq_lens_buf.dtype
