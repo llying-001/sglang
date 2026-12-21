@@ -19,6 +19,7 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     track_mamba_states_all_layers,
     track_mamba_states_if_needed,
 )
+from sglang.kernels.ops.mamba.verify_commit_fused import build_verify_commit_plan
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -78,6 +79,13 @@ _validate_mamba_replay_state_indices = (
 # use the portable form: a separate rounded multiply feeding an explicit fma.
 # Both are bit-exact against the verify kernel (H100 and MI325X).
 _REPLAY_USE_PTX = torch.version.hip is None
+# SGLANG_OPT_SPEC_FUSED_VERIFY_COMMIT: the verify commit's buffers in one launch.
+_FUSED_VERIFY_COMMIT = envs.SGLANG_OPT_SPEC_FUSED_VERIFY_COMMIT.get()
+_SPEC_STEP_CHECK = envs.SGLANG_SPEC_STEP_CHECK.get()
+# (state rows per program, warps) of the fused tuple replay, tuned on MI455X at the
+# Qwen4-Exp sizes; any tiling writes the same bytes (each state element runs its
+# own chain).
+_FUSED_RECON_TILE = (16, 2)
 _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 
@@ -2279,6 +2287,24 @@ class HybridLinearAttnBackend(AttentionBackend):
             )
             return
 
+        # SGLANG_OPT_SPEC_FUSED_VERIFY_COMMIT: everything below in one launch.
+        # Under SGLANG_SPEC_STEP_CHECK the stock commit below runs as well, on
+        # the restored rows, and ``check`` compares the two.
+        check = None
+        if _FUSED_VERIFY_COMMIT:
+            fused, check = _fused_verify_commit(
+                self,
+                mamba_caches,
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+                src_indices_raw,
+                ple_src_indices_raw,
+            )
+            if fused and check is None:
+                return
+
         # Lossless GDN tuple verify: the pool keeps per-step (u, k, g) tuples
         # instead of a full SSM snapshot per draft token, so the accepted SSM
         # state is replayed here instead of gather-scattered. Conv windows keep
@@ -2354,6 +2380,8 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_steps_to_track,
             ple_src_indices_raw,
         )
+        if check is not None:
+            check.compare_with_stock()
 
     @staticmethod
     def _scatter_speculative_state_with_mask(
@@ -2416,18 +2444,126 @@ class HybridLinearAttnBackend(AttentionBackend):
         )
 
 
-def commit_ple_states_after_verify(
-    router,
+def _fused_verify_commit(
+    backend,
+    mamba_caches,
     state_indices_tensor: torch.Tensor,
     last_correct_step_indices: torch.Tensor,
     mamba_track_indices: Optional[torch.Tensor],
     mamba_steps_to_track: Optional[torch.Tensor],
-    src_indices_raw: Optional[torch.Tensor] = None,
-):
-    """Roll the accepted per-step PLE side states into their main slots."""
-    if mamba_track_indices is not None:
-        assert mamba_steps_to_track is not None
+    src_indices_raw: Optional[torch.Tensor],
+    ple_src_indices_raw: Optional[torch.Tensor],
+) -> tuple:
+    """The generic tail of ``update_mamba_state_after_mtp_verify`` (SSM tuple replay
+    or snapshot scatter, conv windows, PLE side states) in one launch.
 
+    Returns ``(fused, check)``: ``fused`` False, with nothing written, for operands
+    the fused kernel does not take; ``check`` (SGLANG_SPEC_STEP_CHECK) holds the
+    fused result with the rows restored for the stock commit to run again."""
+    # One scratch-row set serves every buffer of the launch.
+    if src_indices_raw is not ple_src_indices_raw:
+        return False, None
+    plan, pools = _verify_commit_plan(backend, mamba_caches)
+    if plan is None:
+        return False, None
+    # The stock replay reads verify_intermediate_state_indices, which is the
+    # batch position for every row of the tuple scratch.
+    if (
+        plan.recon is not None
+        and src_indices_raw is None
+        and last_correct_step_indices.shape[0] > plan.recon[1].shape[1]
+    ):
+        return False, None
+    check = None
+    if _SPEC_STEP_CHECK:
+        check = _VerifyCommitCheck(pools, state_indices_tensor, mamba_track_indices)
+    if not plan.launch(
+        state_indices_tensor,
+        last_correct_step_indices,
+        mamba_track_indices,
+        mamba_steps_to_track,
+        src_indices_raw,
+    ):
+        return False, None
+    if check is not None:
+        check.take_fused_and_restore()
+    return True, check
+
+
+def _verify_commit_plan(backend, mamba_caches) -> tuple:
+    """The one-launch commit plan of this backend's pools and the pools it
+    writes; (None, None) when a buffer is outside what the kernel takes."""
+    router = backend.linear_attn_backend.token_to_kv_pool.layer_router
+    short_conv_pool = router.part_view(SHORT_CONV_PART)
+    ngram_pool = router.part_view(NGRAM_PART)
+    sources = (
+        mamba_caches.temporal,
+        mamba_caches.intermediate_ssm,
+        mamba_caches.intermediate_ssm_u,
+        mamba_caches.intermediate_ssm_k,
+        mamba_caches.intermediate_ssm_g,
+        *mamba_caches.conv,
+        *mamba_caches.intermediate_conv_window,
+        None if short_conv_pool is None else short_conv_pool.conv_state,
+        None if short_conv_pool is None else short_conv_pool.intermediate_conv_state,
+        None if ngram_pool is None else ngram_pool.context,
+        None if ngram_pool is None else ngram_pool.intermediate_context,
+    )
+    # (buffers the plan was built from, plan, destination pools) on the backend;
+    # rebuilt when a pool swaps a buffer (e.g. MambaPool.finalize_slots).
+    cached = getattr(backend, "_commit_plan", None)
+    if (
+        cached is not None
+        and len(cached[0]) == len(sources)
+        and all(a is b for a, b in zip(cached[0], sources))
+    ):
+        return cached[1], cached[2]
+    ssm_states = mamba_caches.temporal
+    copies = []
+    recon = None
+    buildable = True
+    if mamba_caches.intermediate_ssm_u is not None:
+        recon = (
+            ssm_states,
+            mamba_caches.intermediate_ssm_u,
+            mamba_caches.intermediate_ssm_k,
+            mamba_caches.intermediate_ssm_g,
+        )
+    elif ssm_states.numel() > 0:
+        # Without snapshots the stock path raises its own diagnostic.
+        buildable = mamba_caches.intermediate_ssm is not None
+        copies.append((ssm_states, mamba_caches.intermediate_ssm))
+    copies.extend(
+        (conv, window)
+        for conv, window in zip(
+            mamba_caches.conv, mamba_caches.intermediate_conv_window
+        )
+        if conv.numel() > 0
+    )
+    copies.extend(_ple_commit_pairs(router))
+    plan = None
+    if buildable:
+        plan = build_verify_commit_plan(
+            copies, recon, use_ptx=_REPLAY_USE_PTX, recon_tile=_FUSED_RECON_TILE
+        )
+    pools = [p for p in (ssm_states, *(dst for dst, _ in copies)) if p.numel() > 0]
+    if plan is None:
+        logger.info(
+            "The verify state commit keeps its per-buffer launches: a buffer is "
+            "outside what the one-launch commit takes."
+        )
+    else:
+        logger.info(
+            "The verify state commit runs in one launch (%s, %d copy tasks).",
+            "tuple replay" if recon is not None else "snapshot scatter",
+            len(copies),
+        )
+    backend._commit_plan = (sources, plan, pools)
+    return plan, pools
+
+
+def _ple_commit_pairs(router) -> list:
+    """(state, per-step state) of every PLE side state a verify commit rolls."""
     state_pairs = []
     short_conv_pool = router.part_view(SHORT_CONV_PART)
     if (
@@ -2454,6 +2590,61 @@ def commit_ple_states_after_verify(
                 ngram_pool.intermediate_context.unsqueeze(0),
             )
         )
+    return state_pairs
+
+
+class _VerifyCommitCheck:
+    """SGLANG_SPEC_STEP_CHECK for the verify commit: the rows a commit may write
+    are saved before the fused launch; ``take_fused_and_restore`` keeps the fused
+    result and puts the saved rows back, the stock commit runs, and
+    ``compare_with_stock`` raises unless both left the same bytes."""
+
+    passed = 0
+
+    def __init__(self, pools, state_indices, track_indices):
+        rows = state_indices.to(torch.int64)
+        if track_indices is not None:
+            rows = torch.cat([rows, track_indices.to(torch.int64)])
+        self._pools = pools
+        self._rows = [rows.clamp(min=0, max=pool.shape[1] - 1) for pool in pools]
+        self._saved = [pool[:, r].clone() for pool, r in zip(pools, self._rows)]
+        self._fused = None
+
+    def take_fused_and_restore(self) -> None:
+        self._fused = [pool[:, r].clone() for pool, r in zip(self._pools, self._rows)]
+        for pool, r, saved in zip(self._pools, self._rows, self._saved):
+            pool[:, r] = saved
+
+    def compare_with_stock(self) -> None:
+        for i, (pool, r, got) in enumerate(zip(self._pools, self._rows, self._fused)):
+            want = pool[:, r].contiguous()
+            if not torch.equal(want.view(torch.uint8), got.view(torch.uint8)):
+                raise RuntimeError(
+                    "SGLANG_SPEC_STEP_CHECK: the fused verify commit differs from "
+                    f"the stock commit in buffer {i} (shape {tuple(pool.shape)})"
+                )
+        _VerifyCommitCheck.passed += 1
+        if _VerifyCommitCheck.passed in (1, 100, 1000, 10000):
+            logger.info(
+                "SGLANG_SPEC_STEP_CHECK: %d fused verify commits matched the stock "
+                "commit",
+                _VerifyCommitCheck.passed,
+            )
+
+
+def commit_ple_states_after_verify(
+    router,
+    state_indices_tensor: torch.Tensor,
+    last_correct_step_indices: torch.Tensor,
+    mamba_track_indices: Optional[torch.Tensor],
+    mamba_steps_to_track: Optional[torch.Tensor],
+    src_indices_raw: Optional[torch.Tensor] = None,
+):
+    """Roll the accepted per-step PLE side states into their main slots."""
+    if mamba_track_indices is not None:
+        assert mamba_steps_to_track is not None
+
+    state_pairs = _ple_commit_pairs(router)
 
     # verified on gfx1250 only; other GPUs scatter each state and index set by itself
     if (
