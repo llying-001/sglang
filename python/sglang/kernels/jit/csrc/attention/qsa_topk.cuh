@@ -50,7 +50,9 @@ struct Params {
 
 struct Shared {
   int32_t warp[kWarps + 1];
-  int32_t hist[256];
+  // One histogram per wave: scores of a row share their top key bits, so the bins
+  // of one histogram would serialize every wave's atomics.
+  int32_t hist[kWarps][256];
   uint32_t prefix;
   int32_t remaining;
   int32_t greater;
@@ -106,15 +108,19 @@ SGL_DEVICE void radix_select(KeyAt key_at, int count, int k, Shared& s, uint32_t
   for (int pass = 0; pass < kPasses; ++pass) {
     const int shift = 24 - 8 * pass;
     const uint32_t high = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8));
-    s.hist[threadIdx.x] = 0;
+    int32_t* hist = s.hist[threadIdx.x >> 5];
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) s.hist[w][threadIdx.x] = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < count; i += kThreads) {
       const uint32_t key = key_at(i);
-      if ((key & high) == prefix) atomicAdd(&s.hist[(key >> shift) & 0xFF], 1);
+      if ((key & high) == prefix) atomicAdd(&hist[(key >> shift) & 0xFF], 1);
     }
     __syncthreads();
     const int bin = 255 - threadIdx.x;
-    const int c = s.hist[bin];
+    int c = 0;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) c += s.hist[w][bin];
     int total;
     const int excl = block_exclusive_sum(c, s, total);
     if (excl < remaining && excl + c >= remaining) {
@@ -252,14 +258,11 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
   if (!s.is_last) return;
   __threadfence();
 
-  if (threadIdx.x == 0) {
-    int run = 0;
-    for (int i = 0; i < nblocks; ++i) {
-      s.seg_offset[i] = run;
-      run += __hip_atomic_load(
-          p.seg_counts + row * p.max_blocks + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    }
-    s.seg_offset[nblocks] = run;
+  {
+    const int c = threadIdx.x < nblocks ? p.seg_counts[row * p.max_blocks + threadIdx.x] : 0;
+    int all;
+    const int start = block_exclusive_sum(c, s, all);
+    if (threadIdx.x <= nblocks) s.seg_offset[threadIdx.x] = start;
   }
   __syncthreads();
   const int candidates = s.seg_offset[nblocks];
