@@ -1534,10 +1534,6 @@ def _launch_gdn_spec(
     if norm_quant is not None:
         conv_kwargs.update(_norm_quant_kwargs(norm_quant, HV, V))
         block_v = V
-        # With whole value heads, K in one tile is faster up to 16 requests and
-        # much slower at 24 (MI455X, cold state).
-        if B <= 16:
-            nk = 1
     assert max_cache_len & (max_cache_len - 1) == 0, (
         "circular cache requires power-of-two max_cache_len"
     )

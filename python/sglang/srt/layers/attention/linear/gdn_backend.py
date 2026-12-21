@@ -2314,12 +2314,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ):
             return out.reshape(value.shape)
         nq = None
+        launch_cfg = {"num_stages": self._replayssm_verify_num_stages}
         if norm_fold is not None:
             nq = dict(
                 norm_fold,
                 q=q.new_empty((seq_len, HV * V), dtype=torch.float8_e4m3fn),
                 scale=q.new_empty((seq_len, 1), dtype=torch.float32),
             )
+            # With whole value heads (the fold's block_v), K in one tile is faster
+            # up to 16 requests and much slower at 24 (MI455X, cold state).
+            if query_start_loc.shape[0] - 1 <= 16:
+                launch_cfg["nk"] = 1
+        launch_cfg.update(_OPT_GDN_RSSM_CFG)
         gdn_replayssm_spec_decode(
             q=q,
             k=k,
@@ -2357,7 +2363,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # Capacity folds are committed once across every GDN layer after
             # acceptance; the active path is therefore a single launch/layer.
             launch_mode="verify",
-            **{"num_stages": self._replayssm_verify_num_stages, **_OPT_GDN_RSSM_CFG},
+            **launch_cfg,
             conv=conv,
             norm_quant=nq,
         )
