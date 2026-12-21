@@ -1044,6 +1044,7 @@ def sparse_gqa_decode_splitk_triton(
     seq_lens,
     scale,
     num_splits: Optional[int] = None,
+    config: Optional[tuple] = None,
 ):
     """Sparse GQA decode / verify over KV-pool slots, split over the selection.
 
@@ -1066,7 +1067,7 @@ def sparse_gqa_decode_splitk_triton(
         _dump_decode_selection(
             q, k_cache, req_to_token, indices, row_req_pool_indices, seq_lens, scale
         )
-    if _sparse_verify_enabled() and num_splits is None and topk % 4 == 3:
+    if _sparse_verify_enabled() and num_splits is None and config is None and topk % 4 == 3:
         return sparse_gqa_verify_decode_triton(
             q,
             k_cache,
@@ -1077,10 +1078,16 @@ def sparse_gqa_decode_splitk_triton(
             seq_lens,
             scale,
         )
-    block_n = 64
+    # (key tile, target programs, num_warps, num_stages)
+    block_n, target_programs, num_warps, num_stages = config or (
+        64,
+        _DECODE_SPLIT_TARGET_PROGRAMS,
+        4,
+        1,
+    )
     num_tiles = triton.cdiv(topk, block_n)
     if num_splits is None:
-        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
+        num_splits = triton.cdiv(target_programs, rows * num_kv_heads)
     num_splits = max(1, min(num_splits, num_tiles))
     tiles_per_split = triton.cdiv(num_tiles, num_splits)
     num_splits = triton.cdiv(num_tiles, tiles_per_split)
@@ -1122,8 +1129,8 @@ def sparse_gqa_decode_splitk_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SPLIT_LEN=tiles_per_split * block_n,
-        num_warps=4,
-        num_stages=1,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     _sparse_gqa_decode_combine[(rows, num_q_heads)](
         part_out,
