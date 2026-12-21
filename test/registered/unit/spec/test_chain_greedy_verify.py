@@ -261,6 +261,41 @@ class TestChainGreedyVerify(CustomTestCase):
             real=False,
         )
 
+    def test_publishes_committed_lengths_and_relay_dtype_bonus(self):
+        gen = torch.Generator(device=DEVICE).manual_seed(5)
+        logits, tree, seq_lens = _case(
+            gen,
+            bs=3,
+            width=4,
+            vocab=12000,
+            dtype=torch.float32,
+            levels=4,
+            accept=[0, 3, 1],
+            seq_base=700,
+        )
+        want = _stock(
+            logits, tree, seq_lens, track_interval=0, sim_len=None, real=False
+        )
+        for rows_dtype in (torch.int64, torch.int32):
+            relay = torch.full((32,), -7, dtype=torch.int64, device=DEVICE)
+            rows = torch.tensor([9, 2, 30], dtype=rows_dtype, device=DEVICE)
+            out = chain_greedy_verify(
+                logits,
+                *tree,
+                seq_lens,
+                bonus_dtype=torch.int64,
+                publish_lens=relay,
+                req_pool_indices=rows,
+            )
+            self.assertTrue(torch.equal(out.new_seq_lens, want["new_seq_lens"]))
+            self.assertTrue(torch.equal(relay[rows.long()], want["new_seq_lens"]))
+            untouched = torch.ones(32, dtype=torch.bool, device=DEVICE)
+            untouched[rows.long()] = False
+            self.assertTrue(bool((relay[untouched] == -7).all()))
+            self.assertEqual(out.bonus.dtype, torch.int64)
+            self.assertTrue(torch.equal(out.bonus, want["bonus"].long()))
+            self.assertTrue(torch.equal(out.predict, want["predict"]))
+
     def test_declines_other_operands(self):
         gen = torch.Generator(device=DEVICE).manual_seed(4)
         logits, tree, seq_lens = _case(

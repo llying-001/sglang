@@ -670,6 +670,7 @@ def run_eagle_verify(
     post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
+    future_relay=None,
 ) -> GenerationBatchResult:
     """Shared verify step: target-verify forward, sampling, acceptance bookkeeping.
 
@@ -838,6 +839,7 @@ def run_eagle_verify(
                 else 0
             ),
             simulated_acc_len_rng=simulated_acc_len_rng,
+            future_relay=future_relay,
         )
     if fused is not None:
         accept = TreeAccept(

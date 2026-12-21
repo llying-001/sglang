@@ -1739,6 +1739,34 @@ class EAGLEWorkerV2(BaseSpecWorker):
             and envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
         ):
             self._init_post_verify_graphs()
+        self._init_future_relay()
+
+    # The FutureMap's committed-length / bonus buffers, when the fused chain
+    # verify scatters the lengths itself (SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY).
+    _future_relay = None
+
+    def _init_future_relay(self) -> None:
+        """Offer relay buffers to the FutureMap, which is built after the workers:
+        the fused chain verify's second launch then publishes the committed
+        lengths, and FutureMap.publish skips its scatter for that tensor."""
+        if (
+            self._future_relay is not None
+            or not envs.SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY.get()
+            or self.topk != 1
+            or self._draft_worker is None
+            or torch.device(self.device).type != "cuda"
+        ):
+            return
+        from sglang.srt.managers.overlap_utils import (
+            FutureRelayBuffers,
+            offer_future_relay_buffers,
+        )
+
+        self._future_relay = FutureRelayBuffers(
+            req_pool_size=self.req_to_token_pool.req_to_token.shape[0],
+            device=self.device,
+        )
+        offer_future_relay_buffers(self._future_relay)
 
     def _init_post_verify_graphs(self) -> None:
         # A key is captured at its first rounds, which attention-DP ranks do not reach
@@ -2383,4 +2411,5 @@ class EAGLEWorkerV2(BaseSpecWorker):
             post_verify_graphs=self._post_verify_graphs,
             simulated_acc_len_rng=self._simulated_acc_len_rng,
             sparse_bonus_argmax=max_top_k is not None,
+            future_relay=self._future_relay,
         )
