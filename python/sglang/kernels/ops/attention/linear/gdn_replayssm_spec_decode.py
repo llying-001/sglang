@@ -40,6 +40,7 @@ mask, so this kernel is valid only for linear draft chains
 from __future__ import annotations
 
 import functools
+import math
 
 import torch
 import triton
@@ -188,6 +189,56 @@ def _conv_store_window(
 
 
 @triton.jit
+def _norm_quant_store(
+    x,  # [BS, V] fp32, one value head of the output, rounded to the output dtype
+    nq_z,
+    stride_nqz_t,
+    nq_w,
+    nq_q,
+    stride_nqq_t,
+    nq_s,
+    nq_eps,
+    tok,  # [BS] token rows (clamped)
+    mask_s,
+    i_hv,
+    o_v,
+    V: tl.constexpr,
+    NQ_SIGMOID: tl.constexpr,
+    NQ_BOUND: tl.constexpr,  # sqrt(V)
+):
+    # Gated RMSNorm with the arithmetic of _layer_norm_fwd_1pass_kernel (norm before
+    # gate), then FP8 with a static scale: an RMS norm over V elements bounds
+    # |x * rstd| by sqrt(V) and the gate is <= 1, so |y| <= sqrt(V) * max|w| for
+    # every token and the scale sqrt(V) * max|w| / 448 never clips. FP8 keeps its
+    # relative precision at any scale; only elements below 2^-6 of the scale
+    # (about 3e-5 of the bound) go subnormal.
+    var = tl.sum(x * x, axis=1) / V
+    rstd = tl.rsqrt(var + nq_eps)
+    w = tl.load(nq_w + o_v).to(tl.float32)
+    y = x * rstd[:, None]
+    y = y * w[None, :]
+    z = tl.load(
+        nq_z + tok[:, None] * stride_nqz_t + i_hv * V + o_v[None, :],
+        mask=mask_s[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    if NQ_SIGMOID:
+        y *= tl.sigmoid(z)
+    else:
+        y *= z * tl.sigmoid(z)
+    y = y.to(nq_z.dtype.element_ty).to(tl.float32)
+    y_s = tl.maximum(NQ_BOUND * tl.max(tl.abs(w)), 1e-10) / 448.0
+    y_q = tl.clamp(y * (1.0 / y_s), -448.0, 448.0).to(nq_q.dtype.element_ty)
+    tl.store(
+        nq_q + tok[:, None] * stride_nqq_t + i_hv * V + o_v[None, :],
+        y_q,
+        mask=mask_s[:, None],
+    )
+    if i_hv == 0:
+        tl.store(nq_s + tok, y_s + tl.zeros_like(var), mask=mask_s)
+
+
+@triton.jit
 def gdn_replayssm_spec_circular_kernel(
     q,  # [total_tokens, H, K]
     k,  # [total_tokens, H, K]
@@ -278,6 +329,19 @@ def gdn_replayssm_spec_circular_kernel(
     CONV_FUSED: tl.constexpr = False,
     CONV_HAS_BIAS: tl.constexpr = False,
     CONV_SILU: tl.constexpr = True,
+    # NORM_QUANT (BV == V): instead of `o`, store the gated RMSNorm of the output
+    # (per head, gate act(z)) as FP8 `nq_q` with the static per-token scale `nq_s`
+    # (see _norm_quant_store), the input of the per-token FP8 out_proj GEMM.
+    nq_z=None,
+    nq_w=None,
+    nq_q=None,
+    nq_s=None,
+    nq_eps=1e-6,
+    stride_nqz_t: tl.constexpr = 0,
+    stride_nqq_t: tl.constexpr = 0,
+    NORM_QUANT: tl.constexpr = False,
+    NQ_SIGMOID: tl.constexpr = True,
+    NQ_BOUND: tl.constexpr = 1.0,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -367,12 +431,19 @@ def gdn_replayssm_spec_circular_kernel(
             return
     else:
         if state_idx <= NULL_BLOCK_ID:
-            full_mask = (o_s < spec_len)[:, None] & mask_v[None, :]
-            tl.store(
-                p_o,
-                tl.zeros([BS, BV], dtype=tl.float32).to(p_o.dtype.element_ty),
-                mask=full_mask,
-            )
+            if NORM_QUANT:
+                _norm_quant_store(
+                    tl.zeros([BS, BV], dtype=tl.float32),
+                    nq_z, stride_nqz_t, nq_w, nq_q, stride_nqq_t, nq_s, nq_eps,
+                    bos + o_s_safe, mask_s, i_hv, o_v, V, NQ_SIGMOID, NQ_BOUND,
+                )  # fmt: skip
+            else:
+                full_mask = (o_s < spec_len)[:, None] & mask_v[None, :]
+                tl.store(
+                    p_o,
+                    tl.zeros([BS, BV], dtype=tl.float32).to(p_o.dtype.element_ty),
+                    mask=full_mask,
+                )
             return
         b_is_flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL) != 0
         if b_is_flush:
@@ -687,7 +758,15 @@ def gdn_replayssm_spec_circular_kernel(
         DF = tl.where((o_s >= j)[None, :], tl.fma(Dj[:, None], Fj[None, :], DF), DF)
     O_tile = expG_s[None, :] * hw_q + DF
 
-    tl.store(p_o, tl.trans(O_tile).to(p_o.dtype.element_ty), mask=out_mask)
+    if NORM_QUANT:
+        tl.static_assert(BV == V, "the norm takes the whole value head")
+        _norm_quant_store(
+            tl.trans(O_tile).to(p_o.dtype.element_ty).to(tl.float32),
+            nq_z, stride_nqz_t, nq_w, nq_q, stride_nqq_t, nq_s, nq_eps,
+            bos + o_s_safe, mask_s, i_hv, o_v, V, NQ_SIGMOID, NQ_BOUND,
+        )  # fmt: skip
+    else:
+        tl.store(p_o, tl.trans(O_tile).to(p_o.dtype.element_ty), mask=out_mask)
 
     # ------------------------------------------------------------------
     # write speculative d / raw-v / g / beta at circular positions (phys_spec).
@@ -1443,6 +1522,7 @@ def _launch_gdn_spec(
     null_block_id,
     dot_precision,
     conv=None,
+    norm_quant=None,
 ):
     num_slots, HV, V, K = checkpoint_state.shape
     H = k.shape[1]
@@ -1451,6 +1531,13 @@ def _launch_gdn_spec(
     if conv is not None:
         conv_kwargs = _conv_fused_kwargs(conv, H, HV, K, V)
         nk = 1
+    if norm_quant is not None:
+        conv_kwargs.update(_norm_quant_kwargs(norm_quant, HV, V))
+        block_v = V
+        # With whole value heads, K in one tile is faster up to 16 requests and
+        # much slower at 24 (MI455X, cold state).
+        if B <= 16:
+            nk = 1
     assert max_cache_len & (max_cache_len - 1) == 0, (
         "circular cache requires power-of-two max_cache_len"
     )
@@ -1585,6 +1672,32 @@ def _conv_fused_kwargs(conv: dict, H: int, HV: int, K: int, V: int) -> dict:
     )
 
 
+def _norm_quant_kwargs(norm_quant: dict, HV: int, V: int) -> dict:
+    """Kernel arguments of the fused gated RMSNorm + FP8 quant: `norm_quant` holds
+    z [T, HV * V] (or [T, HV, V]) gate, weight [V], eps, activation ("sigmoid" or
+    "swish"/"silu"), and the outputs q [T, HV * V] FP8 and scale [T, 1] fp32."""
+    z, weight, q, s = norm_quant["z"], norm_quant["weight"], norm_quant["q"], norm_quant["scale"]
+    z = z.flatten(-2) if z.ndim == 3 else z
+    assert z.shape[1] == HV * V and z.stride(1) == 1
+    assert weight.shape == (V,) and weight.stride(0) == 1
+    assert q.shape == (z.shape[0], HV * V) and q.stride(1) == 1
+    assert s.shape == (z.shape[0], 1) and s.is_contiguous()
+    activation = norm_quant.get("activation", "sigmoid")
+    assert activation in ("sigmoid", "swish", "silu"), activation
+    return dict(
+        nq_z=z,
+        nq_w=weight,
+        nq_q=q,
+        nq_s=s,
+        nq_eps=norm_quant["eps"],
+        stride_nqz_t=z.stride(0),
+        stride_nqq_t=q.stride(0),
+        NORM_QUANT=True,
+        NQ_SIGMOID=activation == "sigmoid",
+        NQ_BOUND=math.sqrt(V),
+    )
+
+
 def _launch_gdn_exact_fold(
     checkpoint_state,
     rawv_cache,
@@ -1691,6 +1804,9 @@ def gdn_replayssm_spec_decode(
     # Fused Conv1D (see _conv_fused_kwargs): q/k/v are then the pre-conv views,
     # used for shapes only. Verify launch only.
     conv: dict | None = None,
+    # Fused gated RMSNorm + FP8 quant of the output (see _norm_quant_kwargs): `out`
+    # is then not written. Verify launch only; block_v becomes V.
+    norm_quant: dict | None = None,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
 
@@ -1722,6 +1838,7 @@ def gdn_replayssm_spec_decode(
     if is_flush.dtype != torch.int8:
         is_flush = is_flush.to(torch.int8)
     assert conv is None or launch_mode == "verify", "fused Conv1D is verify-only"
+    assert norm_quant is None or launch_mode == "verify", "fused norm is verify-only"
 
     if launch_mode in ("both", "flush"):
         if rawv_cache is None or rawk_cache is None or beta_cache is None:
@@ -1780,6 +1897,7 @@ def gdn_replayssm_spec_decode(
             null_block_id,
             dot_precision,
             conv=conv,
+            norm_quant=norm_quant,
         )
     if launch_mode in ("both", "flush"):
         _launch_gdn_spec(
