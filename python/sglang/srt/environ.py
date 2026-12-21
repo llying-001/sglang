@@ -385,7 +385,7 @@ class Envs:
     # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, SGLANG_OPT_SPEC_RELAY_IN_PLACE,
     # SGLANG_OPT_SMALL_FIELD_COPY_ROCM, SGLANG_OPT_TRITON_FAST_LAUNCH,
     # SGLANG_OPT_FUSED_REPLAY_METADATA, SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT,
-    # SGLANG_OPT_SPEC_JOIN_RESULT_D2H.
+    # SGLANG_OPT_SPEC_JOIN_RESULT_D2H, SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2125,6 +2125,14 @@ class Envs:
     # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores eagle_sample +
     # prepare_verify_commit_outputs.
     SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY = EnvBool(_amd_spec_step_default)
+    # Three per-step launches that only rewrite or re-read bytes already in place: the
+    # verify graph's checkpoint-id restage when the ids tensor, batch and stream are
+    # the last staging's (under SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS), the gather
+    # of the committed lengths an unchanged batch just published (under
+    # SGLANG_OPT_SPEC_RELAY_IN_PLACE), and the zero fill of the draft-extend argmax's
+    # discarded scratch. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores
+    # the launches.
+    SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS = EnvBool(_amd_spec_step_default)
     # A mamba / GDN graph replay's metadata refill (state slots, request rows and
     # units, mamba-track slots, query_start_loc) in the one launch that already
     # fills the state slots, instead of five more copies

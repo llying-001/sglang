@@ -37,6 +37,13 @@ def _future_map(relay_bypass: bool) -> FutureMap:
     return fm
 
 
+def setUpModule():
+    # SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS, on for the tests
+    patcher = mock.patch.object(overlap_utils, "_SKIP_REDUNDANT_REFILLS", True)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class TestFutureMapInPlaceLens(CustomTestCase):
     def test_unchanged_rows_take_the_published_tensor(self):
         fm = _future_map(True)
@@ -87,6 +94,14 @@ class TestFutureMapInPlaceLens(CustomTestCase):
         lens = torch.tensor([11, 12])
         fm.publish(idx, lens)
         got = fm._published_seq_lens(idx)
+        self.assertIsNot(got, lens)
+        self.assertEqual(got.tolist(), [11, 12])
+
+        # relay bypass without SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS
+        with mock.patch.object(overlap_utils, "_SKIP_REDUNDANT_REFILLS", False):
+            fm = _future_map(True)
+            fm.publish(idx, lens)
+            got = fm._published_seq_lens(idx)
         self.assertIsNot(got, lens)
         self.assertEqual(got.tolist(), [11, 12])
 
