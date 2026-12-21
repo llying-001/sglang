@@ -123,6 +123,143 @@ def _hip_radix_topk(
     return indices
 
 
+@triton.jit
+def _hist_pick(hist, need, NB: tl.constexpr):
+    """Largest bin b with sum(hist[b:]) >= need, and sum(hist[b+1:])."""
+    bins = tl.arange(0, NB)
+    suffix = tl.sum(hist, 0) - tl.cumsum(hist, 0) + hist
+    b = tl.sum((suffix >= need).to(tl.int32), 0) - 1
+    return b, tl.sum(tl.where(bins == b, suffix - hist, 0), 0)
+
+
+@triton.jit
+def _radix_digit(
+    cbase, lbase, n_cand, prefix, prefix_mask, need,
+    SHIFT: tl.constexpr, DMASK: tl.constexpr, CBLOCK: tl.constexpr,
+):  # fmt: skip
+    """One radix digit over the candidates whose higher digits equal ``prefix``:
+    pick the digit of the ``need``-th largest and narrow the prefix to it."""
+    dh = tl.zeros([256], tl.int32)
+    for off in range(0, n_cand, CBLOCK):
+        j = off + tl.arange(0, CBLOCK)
+        m = j < n_cand
+        ci = tl.load(cbase + j, mask=m, other=0)
+        key = tl.maximum(tl.load(lbase + ci, mask=m, other=0.0).to(tl.int32, bitcast=True), 0)
+        ok = m & ((key & prefix_mask) == prefix)
+        dh += tl.histogram((key >> SHIFT) & DMASK, 256, mask=ok)
+    db, dabove = _hist_pick(dh, need, 256)
+    return prefix | (db << SHIFT), prefix_mask | (DMASK << SHIFT), need - dabove
+
+
+@triton.jit
+def _qsa_topk_hist_kernel(
+    logits,
+    lengths,
+    hist,
+    out,
+    cand,
+    stride_l,
+    stride_c,
+    K: tl.constexpr,
+    NB: tl.constexpr,
+    SHIFT: tl.constexpr,
+    BASE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CBLOCK: tl.constexpr,
+):
+    """Exact top-K of one decode row from its coarse score histogram (built by
+    `triton_qsa_mqa_decode_hist`): one pass writes the scores above the
+    threshold bin in index order and compacts the bin's scores; four 8-bit radix
+    passes over those candidates find the K-th score, and ties go to the smallest
+    indices. Clears the row's histogram."""
+    row = tl.program_id(0)
+    n = tl.load(lengths + row)
+    obase = out + row.to(tl.int64) * K
+    bins = tl.arange(0, NB)
+    if n <= K:
+        o = tl.arange(0, K)
+        tl.store(obase + o, tl.where(o < n, o, -1))
+        return
+    hrow = hist + row.to(tl.int64) * NB
+    h = tl.load(hrow + bins)
+    tl.store(hrow + bins, tl.zeros([NB], tl.int32))
+    b1, above = _hist_pick(h, K, NB)
+    lbase = logits + row.to(tl.int64) * stride_l
+    cbase = cand + row.to(tl.int64) * stride_c
+    sel_pos = 0
+    n_cand = 0
+    for off in range(0, n, BLOCK):
+        idx = off + tl.arange(0, BLOCK)
+        m = idx < n
+        key = tl.maximum(tl.load(lbase + idx, mask=m, other=0.0).to(tl.int32, bitcast=True), 0)
+        b = tl.minimum(tl.maximum((key >> SHIFT) - BASE, 0), NB - 1)
+        sel = m & (b > b1)
+        cnd = m & (b == b1)
+        tl.store(obase + sel_pos + tl.cumsum(sel.to(tl.int32), 0) - 1, idx, mask=sel)
+        tl.store(cbase + n_cand + tl.cumsum(cnd.to(tl.int32), 0) - 1, idx, mask=cnd)
+        sel_pos += tl.sum(sel.to(tl.int32), 0)
+        n_cand += tl.sum(cnd.to(tl.int32), 0)
+    tl.debug_barrier()
+    # Radix select of `need` candidates over the full key: bits 30..23, 22..15,
+    # 14..7, 6..0.
+    need = K - above
+    prefix, prefix_mask, need = _radix_digit(cbase, lbase, n_cand, 0, 0, need, 23, 255, CBLOCK)
+    prefix, prefix_mask, need = _radix_digit(cbase, lbase, n_cand, prefix, prefix_mask, need, 15, 255, CBLOCK)
+    prefix, prefix_mask, need = _radix_digit(cbase, lbase, n_cand, prefix, prefix_mask, need, 7, 255, CBLOCK)
+    prefix, prefix_mask, need = _radix_digit(cbase, lbase, n_cand, prefix, prefix_mask, need, 0, 127, CBLOCK)
+    # prefix is now the K-th score's key; `need` of the candidates equal to it go in.
+    pos = sel_pos
+    taken = 0
+    for off in range(0, n_cand, CBLOCK):
+        j = off + tl.arange(0, CBLOCK)
+        m = j < n_cand
+        ci = tl.load(cbase + j, mask=m, other=0)
+        key = tl.maximum(tl.load(lbase + ci, mask=m, other=0.0).to(tl.int32, bitcast=True), 0)
+        tie = m & (key == prefix)
+        rank = taken + tl.cumsum(tie.to(tl.int32), 0)
+        take = m & ((key > prefix) | (tie & (rank <= need)))
+        tl.store(obase + pos + tl.cumsum(take.to(tl.int32), 0) - 1, ci, mask=take)
+        pos += tl.sum(take.to(tl.int32), 0)
+        taken += tl.sum(tie.to(tl.int32), 0)
+
+
+def qsa_decode_topk_hist(
+    logits: torch.Tensor, lengths: torch.Tensor, hist: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """`qsa_decode_topk` from logits scored by `triton_qsa_mqa_decode_hist`
+    (``hist`` holds their coarse histograms; cleared here). Same index set as the
+    radix kernel: valid indices first in index order of their group, ties to
+    the smallest indices, rows of length <= topk written as 0..length-1."""
+    from sglang.kernels.ops.attention.qsa_mqa import (
+        SCORE_HIST_BASE,
+        SCORE_HIST_BINS,
+        SCORE_HIST_SHIFT,
+    )
+
+    rows, width = logits.shape
+    out = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
+    if rows == 0:
+        return out
+    cand = torch.empty((rows, width), dtype=torch.int32, device=logits.device)
+    _qsa_topk_hist_kernel[(rows,)](
+        logits,
+        lengths.to(torch.int32).contiguous(),
+        hist,
+        out,
+        cand,
+        logits.stride(0),
+        cand.stride(0),
+        K=topk,
+        NB=SCORE_HIST_BINS,
+        SHIFT=SCORE_HIST_SHIFT,
+        BASE=SCORE_HIST_BASE,
+        BLOCK=4096,
+        CBLOCK=1024,
+        num_warps=16,
+    )
+    return out
+
+
 def qsa_decode_topk(
     logits: torch.Tensor, lengths: torch.Tensor, topk: int
 ) -> torch.Tensor:

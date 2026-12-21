@@ -192,6 +192,175 @@ def _qsa_mqa_decode_kernel(
         )
 
 
+# Coarse score histogram shared by the decode scoring and `qsa_decode_topk_hist`:
+# 256 bins of 1/8 octave over [2^-16, 2^16) of the (non-negative) scores' fp32
+# bits; lower scores fall in bin 0, higher ones in bin 255.
+SCORE_HIST_BINS = 256
+SCORE_HIST_SHIFT = 20
+SCORE_HIST_BASE = (127 - 16) << 3
+
+
+@triton.jit
+def _score_bin(key, SHIFT: tl.constexpr, BASE: tl.constexpr, NB: tl.constexpr):
+    return tl.minimum(tl.maximum((key >> SHIFT) - BASE, 0), NB - 1)
+
+
+@triton.jit
+def _qsa_mqa_decode_hist_kernel(
+    Q,
+    KCache,
+    PageTable,
+    ContextLens,
+    Logits,
+    Hist,
+    batch,
+    stride_q_row,
+    stride_q_head,
+    stride_k_page,
+    stride_k_token,
+    stride_page_table,
+    stride_logits,
+    score_scale,
+    min_scored_len,
+    HEADS: tl.constexpr,
+    PADDED_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    GROUP_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NB: tl.constexpr,
+    SHIFT: tl.constexpr,
+    BASE: tl.constexpr,
+):
+    """`_qsa_mqa_decode_kernel` that also adds each scored row's score histogram
+    (per-program, then one atomic per non-empty bin) into ``Hist[row, NB]``."""
+    row_base = tl.program_id(0) * GROUP_ROWS
+    key_base = tl.program_id(1) * BLOCK_N
+    table_row = tl.minimum(row_base + GROUP_ROWS - 1, batch - 1)
+    context_len = tl.load(ContextLens + table_row)
+    if context_len > min_scored_len and key_base < context_len:
+        offs_n = key_base + tl.arange(0, BLOCK_N)
+        key_valid = offs_n < context_len
+        pages = tl.load(
+            PageTable
+            + table_row.to(tl.int64) * stride_page_table
+            + offs_n // PAGE_SIZE,
+            mask=key_valid,
+            other=0,
+        )
+        offs_d = tl.arange(0, HEAD_DIM)
+        k = tl.load(
+            KCache
+            + pages[:, None].to(tl.int64) * stride_k_page
+            + (offs_n % PAGE_SIZE)[:, None] * stride_k_token
+            + offs_d[None, :],
+            mask=key_valid[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        offs_j = tl.arange(0, GROUP_ROWS * PADDED_HEADS)
+        q_row = row_base + offs_j // PADDED_HEADS
+        q_head = offs_j % PADDED_HEADS
+        q = tl.load(
+            Q
+            + q_row[:, None].to(tl.int64) * stride_q_row
+            + q_head[:, None] * stride_q_head
+            + offs_d[None, :],
+            mask=((q_head < HEADS) & (q_row < batch))[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        reduced = _qsa_score_tile(q, k, GROUP_ROWS, PADDED_HEADS) / score_scale
+
+        rows = row_base + tl.arange(0, GROUP_ROWS)
+        row_lens = tl.load(ContextLens + rows, mask=rows < batch, other=0)
+        live = (
+            (rows < batch)[None, :]
+            & (row_lens > min_scored_len)[None, :]
+            & (offs_n[:, None] < row_lens[None, :])
+        )
+        tl.store(
+            Logits + rows[None, :].to(tl.int64) * stride_logits + offs_n[:, None],
+            reduced,
+            mask=live,
+        )
+        key = tl.maximum(reduced.to(tl.int32, bitcast=True), 0)
+        bins = _score_bin(key, SHIFT, BASE, NB) + tl.arange(0, GROUP_ROWS)[None, :] * NB
+        h = tl.histogram(tl.reshape(bins, [BLOCK_N * GROUP_ROWS]), GROUP_ROWS * NB, mask=tl.reshape(live, [BLOCK_N * GROUP_ROWS]))
+        hb = tl.arange(0, GROUP_ROWS * NB)
+        h_rows = row_base + hb // NB
+        tl.atomic_add(
+            Hist + h_rows.to(tl.int64) * NB + hb % NB,
+            h,
+            mask=(h > 0) & (h_rows < batch),
+            sem="relaxed",
+            scope="gpu",
+        )
+
+
+def triton_qsa_mqa_decode_hist(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_model_len: int,
+    hist: torch.Tensor,
+    score_scale: Optional[float] = None,
+    *,
+    min_scored_len: int = 0,
+    rows_per_request: int = 1,
+    num_query_heads: Optional[int] = None,
+) -> torch.Tensor:
+    """`triton_qsa_mqa_decode` (with ``min_scored_len`` > 0) that also adds the
+    rows' coarse score histograms into ``hist`` [>= rows, SCORE_HIST_BINS] int32
+    (zero on entry; `qsa_decode_topk_hist` reads and clears it)."""
+    _check_operands(q, k_cache)
+    rows, query_heads, head_dim = q.shape
+    page_size = k_cache.shape[1]
+    logits = torch.empty((rows, max_model_len), dtype=torch.float32, device=q.device)
+    if not rows or not max_model_len or not page_table.shape[1]:
+        return logits
+    heads = query_heads if num_query_heads is None else min(num_query_heads, query_heads)
+    group_rows = (
+        rows_per_request
+        if rows_per_request > 1
+        and rows % rows_per_request == 0
+        and rows_per_request & (rows_per_request - 1) == 0
+        else 1
+    )
+    padded_heads = max(triton.next_power_of_2(heads), 16 // group_rows)
+    page_table = page_table.to(device=q.device, dtype=torch.int32)
+    if page_table.stride(1) != 1:
+        page_table = page_table.contiguous()
+    grid = (rows // group_rows, triton.cdiv(max_model_len, _DECODE_BLOCK_N))
+    _qsa_mqa_decode_hist_kernel[grid](
+        q,
+        k_cache,
+        page_table,
+        context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
+        logits,
+        hist,
+        rows,
+        q.stride(0),
+        q.stride(1),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        page_table.stride(0),
+        logits.stride(0),
+        float(score_scale or math.sqrt(head_dim)),
+        int(min_scored_len),
+        HEADS=heads,
+        PADDED_HEADS=padded_heads,
+        HEAD_DIM=head_dim,
+        PAGE_SIZE=page_size,
+        GROUP_ROWS=group_rows,
+        BLOCK_N=_DECODE_BLOCK_N,
+        NB=SCORE_HIST_BINS,
+        SHIFT=SCORE_HIST_SHIFT,
+        BASE=SCORE_HIST_BASE,
+        num_warps=4,
+    )
+    return logits
+
+
 # (BLOCK_M query rows at four heads, BLOCK_N keys, num_warps) of the prefill
 # kernel; fastest on MI455X (gfx1250) for 640-2560 rows over 12K-50K keys.
 _PREFILL_CONFIG = (32, 128, 4)
@@ -384,7 +553,11 @@ def triton_qsa_mqa_decode(
 
 
 __all__ = [
+    "SCORE_HIST_BASE",
+    "SCORE_HIST_BINS",
+    "SCORE_HIST_SHIFT",
     "triton_qsa_mqa_decode",
+    "triton_qsa_mqa_decode_hist",
     "triton_qsa_mqa_prefill",
     "triton_qsa_mqa_prefill_relative",
 ]
