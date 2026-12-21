@@ -40,8 +40,7 @@ from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 # Pointer-table columns of one copy task.
 _SRC, _DST, _ELEM, _S_L, _S_R, _S_S, _S_D, _S_W, _D_L, _D_R = range(10)
 _START, _LAST_AXIS, _LAYERS, _BLOCKS, _SRC_ROWS, _SRC_STEPS, _DST_ROWS = range(10, 17)
-# Wide enough for the replay row: programs per request, slot counts, 19 strides.
-_META_COLS = 24
+_META_COLS = 17
 _MAX_TASKS = 8
 # Elements a copy program moves per iteration, and iterations per program: small
 # entries (conv windows, PLE state) keep one block per program like the stock
@@ -180,9 +179,47 @@ def _copy_entry(
             )
 
 
+@triton.jit
+def _replay_to_step(
+    ssm_ptr,
+    u_ptr,
+    k_ptr,
+    g_ptr,
+    h,
+    step,
+    g_off,
+    u_off,
+    k_off,
+    o_v,
+    o_k,
+    mv,
+    mk,
+    cg_t,
+    cu_t,
+    ck_t,
+    cu_v,
+    ck_k,
+    STEPS: tl.constexpr,
+    USE_PTX: tl.constexpr,
+):
+    # _recon_kernel's loop: every step's tuple is loaded whatever ``step`` is (the
+    # loads do not wait on the state), and the steps past it leave ``h`` alone.
+    for t in tl.static_range(STEPS):
+        g = tl.load(g_ptr + g_off + t * cg_t).to(tl.float32)
+        u = tl.load(u_ptr + u_off + t * cu_t + o_v * cu_v, mask=mv, other=0.0).to(
+            tl.float32
+        )
+        k = tl.load(k_ptr + k_off + t * ck_t + o_k * ck_k, mask=mk, other=0.0).to(
+            tl.float32
+        )
+        updated = _decay_rank1_update(h, tl.exp(g), k[None, :], u[:, None], USE_PTX)
+        h = tl.where(t <= step, updated, h)
+    return h
+
+
 @triton.jit(do_not_specialize=["num_req"])
 def _fused_verify_commit_kernel(
-    meta_ptr,  # int64 [NUM_TASKS + 2, META_COLS]: tasks, end row, replay row
+    meta_ptr,  # int64 [NUM_TASKS + 1, META_COLS]: tasks, end row
     dst_idx_ptr,  # [R] persistent slot of each request
     step_ptr,  # [R] accepted step, < 0: nothing to commit
     trk_idx_ptr,  # [R] track slot (unread without HAS_TRACK)
@@ -194,6 +231,28 @@ def _fused_verify_commit_kernel(
     u_ptr,
     k_ptr,
     g_ptr,
+    recon_per_req,  # replay programs per request; they lead the grid
+    num_slots,
+    num_cache_slots,
+    s_l,
+    s_slot,
+    s_hv,
+    s_v,
+    s_k,
+    cu_l,
+    cu_slot,
+    cu_t,
+    cu_hv,
+    cu_v,
+    ck_l,
+    ck_slot,
+    ck_t,
+    ck_hv,
+    ck_k,
+    cg_l,
+    cg_slot,
+    cg_t,
+    cg_hv,
     V: tl.constexpr,
     K: tl.constexpr,
     HV: tl.constexpr,
@@ -217,31 +276,7 @@ def _fused_verify_commit_kernel(
     pid = tl.program_id(0).to(tl.int64)
 
     if HAS_RECON:
-        # The replay's programs lead the grid: its scalars are the table's last row.
-        rrow = meta_ptr + (NUM_TASKS + 1) * META_COLS
-        recon_programs = tl.load(rrow + 0) * num_req
-        if pid < recon_programs:
-            num_slots = tl.load(rrow + 1)
-            num_cache_slots = tl.load(rrow + 2)
-            s_l = tl.load(rrow + 3)
-            s_slot = tl.load(rrow + 4)
-            s_hv = tl.load(rrow + 5)
-            s_v = tl.load(rrow + 6)
-            s_k = tl.load(rrow + 7)
-            cu_l = tl.load(rrow + 8)
-            cu_slot = tl.load(rrow + 9)
-            cu_t = tl.load(rrow + 10)
-            cu_hv = tl.load(rrow + 11)
-            cu_v = tl.load(rrow + 12)
-            ck_l = tl.load(rrow + 13)
-            ck_slot = tl.load(rrow + 14)
-            ck_t = tl.load(rrow + 15)
-            ck_hv = tl.load(rrow + 16)
-            ck_k = tl.load(rrow + 17)
-            cg_l = tl.load(rrow + 18)
-            cg_slot = tl.load(rrow + 19)
-            cg_t = tl.load(rrow + 20)
-            cg_hv = tl.load(rrow + 21)
+        if pid < recon_per_req * num_req:
             tiles = HV * NVB
             per_layer = num_req * tiles
             pid_l = pid // per_layer
@@ -280,61 +315,70 @@ def _fused_verify_commit_kernel(
                 m = mv[:, None] & mk[None, :]
                 hv_v_k = hv * s_hv + o_v[:, None] * s_v + o_k[None, :] * s_k
                 s_off = pid_l * s_l + pool * s_slot + hv_v_k
-                h = tl.load(ssm_ptr + s_off, mask=m, other=0.0).to(tl.float32)
-                # Both destinations take a prefix of one chain: after the update
-                # of step t the state is the stock replay's for step index t
-                # (and the last one for any step past the block, as there). The
-                # chain stops at the last step a destination takes: the replay is
-                # compute bound (two fp32 ops per state element and step).
-                main_at = tl.minimum(step, STEPS - 1)
-                trk_at = tl.minimum(trk_step, STEPS - 1)
-                last_at = tl.where(do_main, main_at, trk_at)
-                if do_trk:
-                    last_at = tl.maximum(last_at, trk_at)
-                t_off = pid_l * s_l + trk * s_slot + hv_v_k
-                for t in range(last_at + 1):
-                    g = tl.load(
-                        g_ptr + pid_l * cg_l + cache * cg_slot + t * cg_t + hv * cg_hv
-                    ).to(tl.float32)
-                    u = tl.load(
-                        u_ptr
-                        + pid_l * cu_l
-                        + cache * cu_slot
-                        + t * cu_t
-                        + hv * cu_hv
-                        + o_v * cu_v,
-                        mask=mv,
-                        other=0.0,
-                    ).to(tl.float32)
-                    k = tl.load(
-                        k_ptr
-                        + pid_l * ck_l
-                        + cache * ck_slot
-                        + t * ck_t
-                        + hv * ck_hv
-                        + o_k * ck_k,
-                        mask=mk,
-                        other=0.0,
-                    ).to(tl.float32)
-                    h = _decay_rank1_update(
-                        h, tl.exp(g), k[None, :], u[:, None], USE_PTX
+                g_off = pid_l * cg_l + cache * cg_slot + hv * cg_hv
+                u_off = pid_l * cu_l + cache * cu_slot + hv * cu_hv
+                k_off = pid_l * ck_l + cache * ck_slot + hv * ck_hv
+                # Both replays start from the pre-verify state, read once; the
+                # track replay runs on the rare step that crosses an interval.
+                h0 = tl.load(ssm_ptr + s_off, mask=m, other=0.0).to(tl.float32)
+                if do_main:
+                    h = _replay_to_step(
+                        ssm_ptr,
+                        u_ptr,
+                        k_ptr,
+                        g_ptr,
+                        h0,
+                        step,
+                        g_off,
+                        u_off,
+                        k_off,
+                        o_v,
+                        o_k,
+                        mv,
+                        mk,
+                        cg_t,
+                        cu_t,
+                        ck_t,
+                        cu_v,
+                        ck_k,
+                        STEPS,
+                        USE_PTX,
                     )
-                    # The source slot is only stored at the chain's end or after
-                    # the track store of the same state, never before a read.
-                    if do_trk & (t == trk_at):
+                    tl.store(ssm_ptr + s_off, h.to(ssm_ptr.dtype.element_ty), mask=m)
+                if HAS_TRACK:
+                    if do_trk:
+                        h = _replay_to_step(
+                            ssm_ptr,
+                            u_ptr,
+                            k_ptr,
+                            g_ptr,
+                            h0,
+                            trk_step,
+                            g_off,
+                            u_off,
+                            k_off,
+                            o_v,
+                            o_k,
+                            mv,
+                            mk,
+                            cg_t,
+                            cu_t,
+                            ck_t,
+                            cu_v,
+                            ck_k,
+                            STEPS,
+                            USE_PTX,
+                        )
+                        t_off = pid_l * s_l + trk * s_slot + hv_v_k
                         tl.store(
                             ssm_ptr + t_off, h.to(ssm_ptr.dtype.element_ty), mask=m
-                        )
-                    if do_main & (t == main_at):
-                        tl.store(
-                            ssm_ptr + s_off, h.to(ssm_ptr.dtype.element_ty), mask=m
                         )
             return
 
     # A request's programs of one task are contiguous; the table holds the
     # per-request start of each task behind the replay's programs.
     if HAS_RECON:
-        copy_pid = pid - tl.load(meta_ptr + (NUM_TASKS + 1) * META_COLS) * num_req
+        copy_pid = pid - recon_per_req * num_req
     else:
         copy_pid = pid
     for t in tl.static_range(NUM_TASKS):
@@ -536,6 +580,7 @@ class VerifyCommitPlan:
         "copy_per_req",
         "recon_per_req",
         "recon",
+        "recon_scalars",
         "consts",
         "warps",
         "device",
@@ -579,6 +624,8 @@ class VerifyCommitPlan:
             u,
             k,
             g,
+            self.recon_per_req,
+            *self.recon_scalars,
             V,
             K,
             HV,
@@ -650,7 +697,8 @@ def build_verify_commit_plan(
     plan.consts = (1, 1, 1, 1, 1, 1, 1, use_ptx)
     plan.warps = 4
     plan.device = device
-    rrow = [0] * _META_COLS
+    # slot counts and the strides of ssm, u, k, g (unread without a replay)
+    plan.recon_scalars = (0,) * 21
     if recon is not None:
         ssm, u, k, g = recon
         if (
@@ -684,9 +732,14 @@ def build_verify_commit_plan(
             use_ptx,
         )
         plan.warps = warps
-        rrow[:3] = [plan.recon_per_req, ssm.shape[1], u.shape[1]]
-        rrow[3:22] = [*ssm.stride(), *u.stride(), *k.stride(), *g.stride()]
-    rows.append(rrow)
+        plan.recon_scalars = (
+            ssm.shape[1],
+            u.shape[1],
+            *ssm.stride(),
+            *u.stride(),
+            *k.stride(),
+            *g.stride(),
+        )
     plan.meta = make_ptr_table(rows, device=device)
     return plan
 
