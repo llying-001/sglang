@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fast_launch import fast_launch
+
 _DRAFT_TOPK1_BLOCK = 8192
 
 
@@ -120,7 +122,9 @@ def draft_topk1_postprocess(
         (bs, num_splits), dtype=torch.int32, device=next_token_logits.device
     )
 
-    _draft_topk1_partial_argmax_kernel[(bs, num_splits)](
+    fast_launch(
+        _draft_topk1_partial_argmax_kernel,
+        (bs, num_splits),
         next_token_logits,
         partial_vals,
         partial_indices,
@@ -133,7 +137,9 @@ def draft_topk1_postprocess(
     # Dummy operand for the disabled draft-token slot: the pointer must be
     # valid even though the kernel never dereferences it (gated off by
     # WRITE_DRAFT_TOKEN).
-    _draft_topk1_finalize_kernel[(bs,)](
+    fast_launch(
+        _draft_topk1_finalize_kernel,
+        (bs,),
         partial_vals,
         partial_indices,
         topk_p,

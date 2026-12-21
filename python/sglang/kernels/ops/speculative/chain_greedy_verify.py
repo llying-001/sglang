@@ -28,6 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fast_launch import fast_launch
 from sglang.srt.utils import next_power_of_2
 
 _ARGMAX_BLOCK = 8192
@@ -330,7 +331,9 @@ def chain_greedy_verify(
     select = torch.empty((bs,), dtype=torch.int64, device=device)
     ids = torch.empty((rows,), dtype=torch.int64, device=device)
 
-    _row_argmax_partial_kernel[(rows, num_splits)](
+    fast_launch(
+        _row_argmax_partial_kernel,
+        (rows, num_splits),
         logits,
         partial_vals,
         partial_indices,
@@ -352,7 +355,9 @@ def chain_greedy_verify(
             and publish_lens.dim() == 1
             and publish_lens.is_contiguous()
         ), "the committed lengths' relay needs contiguous 1-D request rows"
-    _chain_greedy_finish_kernel[(bs,)](
+    fast_launch(
+        _chain_greedy_finish_kernel,
+        (bs,),
         partial_vals,
         partial_indices,
         candidates,
