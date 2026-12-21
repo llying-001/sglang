@@ -29,9 +29,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.fast_launch import fast_launch
+from sglang.srt.environ import envs
 from sglang.srt.utils import next_power_of_2
 
 _ARGMAX_BLOCK = 8192
+_JOIN_RESULT = envs.SGLANG_OPT_SPEC_JOIN_RESULT_D2H.get()
 # The finish kernel keeps a request's partial maxima in registers.
 _MAX_WIDTH = 16
 _MAX_SPLITS = 256
@@ -314,9 +316,15 @@ def chain_greedy_verify(
     device = logits.device
     num_splits = triton.cdiv(vocab, _ARGMAX_BLOCK)
     partial_vals, partial_indices = _partial_scratch(rows, num_splits, device)
-    predict = torch.empty((rows,), dtype=torch.int32, device=device)
+    if _JOIN_RESULT:
+        # The two results the scheduler reads on the host, back to back in one
+        # allocation: GenerationBatchResult.copy_to_cpu copies them as one tensor.
+        result = torch.empty((rows + bs,), dtype=torch.int32, device=device)
+        predict, accept_lens = result[:rows], result[rows:]
+    else:
+        predict = torch.empty((rows,), dtype=torch.int32, device=device)
+        accept_lens = torch.empty((bs,), dtype=torch.int32, device=device)
     accept_index = torch.empty((bs, width), dtype=torch.int32, device=device)
-    accept_lens = torch.empty((bs,), dtype=torch.int32, device=device)
     new_seq_lens = torch.empty(
         (bs,), dtype=torch.promote_types(seq_lens.dtype, torch.int32), device=device
     )
