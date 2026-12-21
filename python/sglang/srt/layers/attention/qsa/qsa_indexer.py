@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -46,6 +47,20 @@ _is_npu = is_npu()
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+
+
+def _decode_rows_per_request(
+    forward_batch, is_target_verify: bool, is_draft_extend: bool, indexer_metadata
+) -> int:
+    """Consecutive rows of one request that may share compressed-key reads."""
+    if not indexer_metadata.is_cuda_graph:
+        return 1
+    if is_target_verify:
+        return int(forward_batch.spec_info.draft_token_num)
+    # Draft extend fills num_tokens_per_req rows per request, as VERIFY does.
+    if is_draft_extend and os.environ.get("SGLANG_QWEN38_OPT_QSA_INDEXER", "0") == "1":
+        return int(getattr(forward_batch.spec_info, "num_tokens_per_req", 1) or 1)
+    return 1
 
 
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
@@ -842,10 +857,8 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
-                rows_per_request=(
-                    int(forward_batch.spec_info.draft_token_num)
-                    if is_target_verify and indexer_metadata.is_cuda_graph
-                    else 1
+                rows_per_request=_decode_rows_per_request(
+                    forward_batch, is_target_verify, is_draft_extend, indexer_metadata
                 ),
             )
 
