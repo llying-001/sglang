@@ -194,10 +194,12 @@ _MTP_FUSED_MAX_ROWS = 384
 def _mtp_fused_norm_linear_config(num_rows: int):
     # (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, num_warps, num_stages), MI455X sweep with
     # cold weights (tasks/bench/c_gdn/mtp_linear.py --sweep-only).
-    if num_rows <= 32:
+    if num_rows <= 16:
         return 16, 64, 128, 4, 4, 2
+    if num_rows <= 32:
+        return 32, 64, 128, 4, 8, 3
     if num_rows <= 96:
-        return 16, 64, 128, 2, 4, 2
+        return 32, 64, 128, 4, 4, 2
     if num_rows <= 192:
         return 64, 64, 128, 4, 4, 2
     return 64, 64, 128, 2, 4, 2
