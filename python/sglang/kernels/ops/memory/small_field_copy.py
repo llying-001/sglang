@@ -149,8 +149,12 @@ class SmallFieldCopyPlan:
         return _run_host_desc(dsts[0], self._desc)
 
 
-# The kernel is CUDA C++; ROCm builds keep the caller's stock copy.
-_CUDA_BUILD = torch.version.cuda is not None
+# The kernel is CUDA C++. It also builds with hipcc (SmallFieldCopyPlan is tested on
+# ROCm), but ROCm callers of cached_small_field_copy keep their stock copy unless
+# SGLANG_OPT_SMALL_FIELD_COPY_ROCM is on (the gfx1250 speculative-step preset).
+_CUDA_BUILD = torch.version.cuda is not None or (
+    torch.version.hip is not None and envs.SGLANG_OPT_SMALL_FIELD_COPY_ROCM.get()
+)
 _KERNEL_OK: Optional[bool] = None
 _PLANS: OrderedDict = OrderedDict()
 _MAX_PLANS = 256
