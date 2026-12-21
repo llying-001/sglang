@@ -1124,6 +1124,7 @@ class MambaAttnBackendBase(AttentionBackend):
             and self.replayssm_write_pos_list is None
             and not self.verify_scratch_rows_list
             and req_pool_indices.dtype == torch.int64
+            and req_pool_indices.is_cuda
             and req_pool_indices.shape[0] >= bs
             and self.query_start_loc_list[bs - 1].shape[0] == bs + 1
         ):
@@ -1135,6 +1136,7 @@ class MambaAttnBackendBase(AttentionBackend):
             and self._state_ids.read_v2p is None
             and self.mamba_track_indices_buf is not None
             and mamba_track_indices.dtype == self.mamba_track_indices_buf.dtype
+            and mamba_track_indices.device == self.mamba_track_indices_buf.device
             and mamba_track_indices.shape[0] >= bs
         ):
             return None
