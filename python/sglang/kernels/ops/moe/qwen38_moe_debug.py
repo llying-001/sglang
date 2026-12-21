@@ -7,8 +7,8 @@ M, U]. The ops are recorded into the graph, so every replay adds one count witho
 host sync. A daemon thread saves it every 60 s to <dir>/ustats_<pid>.pt. Padded graph
 rows are included: the GEMMs process them too.
 
-SGLANG_QWEN38_OPT_MOE_DUMP=<dir>: once per process, at the first eager (prefill) call
-of layers 0 and 24 with at least 64 rows, saves the block's input rows, router and
+SGLANG_QWEN38_OPT_MOE_DUMP=<dir>: once per process, at the third eager (prefill) call
+of layers 0 and 24 with at least 64 rows (SGLANG_QWEN38_OPT_MOE_DUMP_SKIP), saves the block's input rows, router and
 shared-gate weights, the routing it produced and every argument of the aiter
 fused_moe call to <dir>/moe_dump_l<layer>.pt, for unit tests and microbenchmarks.
 """
@@ -140,8 +140,16 @@ def _install_fused_moe_wrapper():
     afm.fused_moe = wrapper
 
 
+_DUMP_SKIP = int(os.environ.get("SGLANG_QWEN38_OPT_MOE_DUMP_SKIP", "2"))
+_dump_seen = {}
+
+
 def wants_dump(block, hidden_states: torch.Tensor) -> bool:
-    return (
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        is_in_breakable_cuda_graph,
+    )
+
+    if not (
         bool(DUMP_DIR)
         and not block.is_nextn
         and block.layer_id in _DUMP_LAYERS
@@ -149,7 +157,13 @@ def wants_dump(block, hidden_states: torch.Tensor) -> bool:
         and hidden_states.shape[0] >= 64
         and not torch.cuda.is_current_stream_capturing()
         and not _capturing_decode_graph()
-    )
+        and not is_in_breakable_cuda_graph()
+    ):
+        return False
+    # Skip the first eligible calls: startup warmups may run dummy rows.
+    seen = _dump_seen.get(block.layer_id, 0)
+    _dump_seen[block.layer_id] = seen + 1
+    return seen >= _DUMP_SKIP
 
 
 def run_experts_with_dump(block, hidden_states, router_logits, topk_output):
