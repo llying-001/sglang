@@ -814,6 +814,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output
         ):
             topk_output = self._append_shared_to_topk_output(topk_output, hidden_states)
+        from sglang.kernels.ops.moe import qwen38_moe_debug as moe_debug
+
+        if moe_debug.ENABLED and getattr(topk_output, "topk_ids", None) is not None:
+            if moe_debug.USTATS_DIR:
+                moe_debug.record_moe_ustats(
+                    (self.is_nextn, self.layer_id), topk_output.topk_ids
+                )
+            if moe_debug.wants_dump(self, hidden_states):
+                return moe_debug.run_experts_with_dump(
+                    self, hidden_states, router_logits, topk_output
+                )
         return self.experts(hidden_states, topk_output)
 
     def _gate_shared_output_out_of_place(
