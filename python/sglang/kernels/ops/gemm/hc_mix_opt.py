@@ -409,7 +409,7 @@ def _hcx_up_kernel(
 # Tuned on MI455 (gfx1250) at K=10240, R=320, HS=2560 with cold weights.
 _CFG = dict(
     DOWN_IMPL="gluon",
-    UP_IMPL="triton",
+    UP_IMPL="gluon",
     RC=64,
     G_UP_WARPS=4,
     BK=256,
@@ -418,12 +418,15 @@ _CFG = dict(
     BLOCK_N=16,
     DOWN_BLOCK_M=16,
     DOWN_WARPS=8,
-    UP_REDUCE_MAX_ROWS=16,
+    UP_REDUCE_MAX_ROWS=8,
     RED_BLOCK_M=16,
     RED_BLOCK_R=64,
     RED_WARPS=4,
     BLOCK_J=16,
     UP_BLOCK_M=16,
+    # Above LARGE_ROWS the up kernel takes 32-row blocks (fewer programs re-reading w_up).
+    UP_BLOCK_M_LARGE=32,
+    LARGE_ROWS=64,
     UP_WARPS=4,
 )
 
@@ -606,7 +609,7 @@ def hc_mix_opt(
             BLOCK_R=red_br,
             num_warps=c["RED_WARPS"],
         )
-    up_bm = c["UP_BLOCK_M"]
+    up_bm = c["UP_BLOCK_M_LARGE"] if m > c["LARGE_ROWS"] else c["UP_BLOCK_M"]
     up_grid = (hs // c["BLOCK_J"], triton.cdiv(m, up_bm))
     if c["UP_IMPL"] == "gluon":
         from sglang.kernels.ops.gemm.hc_mix_gluon import launch_up
