@@ -249,6 +249,8 @@ def prepare_for_draft_extend(
         ]
         batch.extend_lens = [num_window_tokens] * bs
     batch.extend_num_tokens = extend_num_tokens
+    # every branch above gives each request num_window_tokens rows
+    draft_extend_input.uniform_extend_len = num_window_tokens
     capture_mode = (
         CaptureHiddenMode.NULL
         if draft_model_runner.spec_algorithm.is_standalone()
