@@ -1279,6 +1279,12 @@ def _draw_simulated_acc_len(max_len: int, generator: Optional[torch.Generator]) 
     return draw.acc_len(generator)
 
 
+def fused_chain_verify_enabled() -> bool:
+    """SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY as read at import: callers skip the fused
+    accept, and everything they would compute for it, when it is off."""
+    return _FUSED_CHAIN_VERIFY
+
+
 def fused_chain_greedy_verify(
     verify_input: EagleVerifyInput,
     batch: ScheduleBatch,
