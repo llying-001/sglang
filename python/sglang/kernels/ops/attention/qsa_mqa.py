@@ -314,6 +314,7 @@ def triton_qsa_mqa_decode(
     min_scored_len: int = 0,
     rows_per_request: int = 1,
     num_query_heads: Optional[int] = None,
+    config: Optional[tuple] = None,
 ) -> torch.Tensor:
     """fp32 [rows, max_model_len] paged decode logits, -inf past each row's
     context length. With ``min_scored_len`` > 0, rows whose context length is at
@@ -350,7 +351,12 @@ def triton_qsa_mqa_decode(
     page_table = page_table.to(device=q.device, dtype=torch.int32)
     if page_table.stride(1) != 1:
         page_table = page_table.contiguous()
-    grid = (rows // group_rows, triton.cdiv(max_model_len, _DECODE_BLOCK_N))
+    # (keys per program, num_warps, num_stages); None keeps the backend default.
+    block_n, num_warps, num_stages = config or (_DECODE_BLOCK_N, 4, None)
+    launch_opts = {"num_warps": num_warps}
+    if num_stages is not None:
+        launch_opts["num_stages"] = num_stages
+    grid = (rows // group_rows, triton.cdiv(max_model_len, block_n))
     _qsa_mqa_decode_kernel[grid](
         q,
         k_cache,
@@ -371,8 +377,8 @@ def triton_qsa_mqa_decode(
         HEAD_DIM=head_dim,
         PAGE_SIZE=page_size,
         GROUP_ROWS=group_rows,
-        BLOCK_N=_DECODE_BLOCK_N,
-        num_warps=4,
+        BLOCK_N=block_n,
+        **launch_opts,
     )
     return logits
 
