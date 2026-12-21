@@ -34,6 +34,7 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
     fused_chain_greedy_verify,
+    fused_chain_verify_enabled,
 )
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
@@ -827,7 +828,12 @@ def run_eagle_verify(
 
     # A greedy top-k-1 chain: the accept and its commit outputs in two launches.
     fused = None
-    if topk == 1 and not clears_c128:
+    if (
+        topk == 1
+        and not clears_c128
+        and fused_chain_verify_enabled()
+        and not batch.forward_mode.is_idle()
+    ):
         fused = fused_chain_greedy_verify(
             verify_input,
             batch,
