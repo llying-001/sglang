@@ -1,3 +1,4 @@
+import os
 import time
 from typing import Optional, Tuple, Union
 
@@ -83,6 +84,19 @@ from sglang.srt.utils.log_utils import rank0_log
 _is_hip = is_hip()
 # Target verify computes the Conv1D inside the ReplaySSM kernel (no separate conv launch).
 _OPT_GDN_CONV_FOLD = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_CONV_FOLD")
+# Target-verify ReplaySSM launch config, e.g. "nk=1" or "block_v=128,num_warps=1,nk=1"
+# (keys: block_v, num_warps, nk, num_stages); unset keeps the kernel defaults.
+_OPT_GDN_RSSM_CFG = {
+    key.strip(): int(value)
+    for key, value in (
+        item.split("=")
+        for item in os.environ.get("SGLANG_QWEN38_OPT_GDN_RSSM_CFG", "").split(",")
+        if item.strip()
+    )
+}
+assert set(_OPT_GDN_RSSM_CFG) <= {"block_v", "num_warps", "nk", "num_stages"}, (
+    f"SGLANG_QWEN38_OPT_GDN_RSSM_CFG: unknown key in {_OPT_GDN_RSSM_CFG}"
+)
 # Up to this many requests the Triton ReplaySSM verify is faster than the CUDA one (GB300).
 _REPLAYSSM_VERIFY_TRITON_MAX_BATCH = 8
 _use_aiter = use_aiter()
@@ -2314,7 +2328,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # Capacity folds are committed once across every GDN layer after
             # acceptance; the active path is therefore a single launch/layer.
             launch_mode="verify",
-            num_stages=self._replayssm_verify_num_stages,
+            **{"num_stages": self._replayssm_verify_num_stages, **_OPT_GDN_RSSM_CFG},
             conv=conv,
         )
         # Match the recurrent target_verify output shape (== value.shape).
