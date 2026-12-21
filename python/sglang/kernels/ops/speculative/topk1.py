@@ -5,8 +5,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.fast_launch import fast_launch
+from sglang.srt.environ import envs
 
 _DRAFT_TOPK1_BLOCK = 8192
+_SKIP_SCRATCH_FILL = envs.SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS.get()
 
 
 @triton.jit

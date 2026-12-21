@@ -276,6 +276,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """
 
     _restage_skip = False
+    _skip_same_checkpoint_ids = False
     _staged_inputs = None
     # (ids, version, n, bs, stream) of the last _stage_verify_checkpoint_ids.
     _staged_checkpoint_ids = None
@@ -660,6 +661,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: a pre-planned replay skips copying input_ids and
         # positions again when the full load_batch copied them (_restage_is_redundant)
         self._restage_skip = envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS.get()
+        self._skip_same_checkpoint_ids = (
+            self._restage_skip and envs.SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS.get()
+        )
         self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
         self._staged_inputs: Optional[tuple] = None
         # The DSpark draft runner's prep has no host-fed plan, so the guard above does
@@ -2049,7 +2053,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         assert n <= bs <= self._verify_checkpoint_ids.shape[0], (
             f"checkpoint ids do not fit the replay: {n=} {bs=}"
         )
-        if self._restage_skip:
+        if self._skip_same_checkpoint_ids:
+            # SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS, under
             # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: the verify hands over the
             # same unwritten ids tensor while its inputs are unchanged
             # (VerifyTrackIndices), and only this method writes the buffer.
