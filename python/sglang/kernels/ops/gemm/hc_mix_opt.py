@@ -33,7 +33,9 @@ import torch
 import triton
 import triton.language as tl
 
-MAX_ROWS = 256
+# Up to here the split-K down kernel beats the old path (47 vs 60 us per stage at 350 rows);
+# from 512 rows on the old path's BLAS GEMMs win (52 vs 61 us).
+MAX_ROWS = 384
 # Up to here the combine is deferred into the next stage's mix (with COMBINE_NORM). Past it
 # the deferred down kernel's LDS (137 KB) leaves two programs per WGP and its grid needs a
 # second wave, which costs more than the separate inject kernel (19.4 vs 18.0 us at 64 rows).

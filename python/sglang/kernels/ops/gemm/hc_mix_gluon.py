@@ -16,6 +16,16 @@ from triton.experimental.gluon import language as ttgl
 from triton.experimental.gluon.language.amd import cdna5
 
 
+LOG2E = ttgl.constexpr(1.4426950408889634)
+
+
+@gluon.jit
+def _sigmoid(x):
+    # exp2 and an approximate reciprocal (~1 fp32 ulp): the exact division costs a
+    # div_scale / div_fmas / div_fixup sequence per element.
+    return ttgl.fdiv(1.0, 1.0 + ttgl.exp2(-x * LOG2E), ieee_rounding=False)
+
+
 @gluon.jit
 def _hcg_down_kernel(
     h_ptr,
@@ -148,7 +158,7 @@ def _hcg_down_kernel(
     acc = ttgl.zeros([BLOCK_M, BLOCK_N], ttgl.float32, ACC)
     ss = ttgl.zeros([MR], ttgl.float32, ROWS)
     if PENDING:
-        gate = 2.0 / (1.0 + ttgl.exp(-gp * inv_hc))
+        gate = 2.0 * _sigmoid(gp * inv_hc)
     if MR < BLOCK_M:
         # Few rows: the normalized A operands of every chunk go to one zero-padded LDS tile
         # first, then all the WMMAs run (two barriers per program instead of two per chunk).
@@ -363,7 +373,7 @@ def _hcg_up_kernel(
         for i in ttgl.static_range(NR):
             p = p_buf.index(i).load(layout=BLK_P)
             a = ttgl.sum(p * scale[:, :, None], axis=0) * inv_hc
-            t_all.index(i).slice(0, MR).store((a / (1.0 + ttgl.exp(-a))).to(dt))
+            t_all.index(i).slice(0, MR).store((a * _sigmoid(a)).to(dt))
     else:
         t_2d = t_buf.reshape([NR_P2 * BLOCK_M, RC])
     for i in ttgl.static_range(NR):
@@ -376,7 +386,7 @@ def _hcg_up_kernel(
 
     # Gate in the [row, branch, column] domain of the residual tile.
     g_buf = ttgl.allocate_shared_memory(ttgl.float32, [BLOCK_M, HJ], G_SMEM)
-    g_buf.store(1.0 / (1.0 + ttgl.exp(-acc)))
+    g_buf.store(_sigmoid(acc))
     gate = g_buf.reshape([BLOCK_M, HC, BLOCK_J]).load(layout=BLK_E)
     xx = x_buf.load(layout=BLK_E).to(ttgl.float32)
     xn = (xx * rstd_mc[:, :, None] * (1.0 + nw.to(ttgl.float32))[None, :, :]).to(dt).to(ttgl.float32)
@@ -398,15 +408,22 @@ def _hcg_up_kernel(
             ttgl.store(g_ptr + gm[:, None] * HC + gc[None, :], g, mask=((gm < num_rows) & (pid == 0))[:, None])
 
 
-def up_layouts(block_m: int, block_j: int, hc: int, rc: int, s: int, spb_p2: int, nr_p2: int, num_warps: int):
+def up_layouts(
+    block_m: int, block_j: int, hc: int, rc: int, s: int, spb_p2: int, nr_p2: int, num_warps: int, mr: int = 16
+):
     t_smem_2d = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     w_smem = ttgl.PaddedSharedLayout.with_identity_for([[rc, 8]], [nr_p2, hc, block_j, rc], [3, 2, 1, 0])
     t_smem = ttgl.PaddedSharedLayout.with_identity_for([[rc, 8]], [nr_p2, block_m, rc], [2, 1, 0])
     p_smem = ttgl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
     x_smem = ttgl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
     g_smem = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    # Partials [S, rows, RC]: all splits of an element in one thread, so the split sum is local.
-    blk_p = ttgl.BlockedLayout([s, 1, 4], [1, 2, 16], [1, num_warps, 1], [2, 1, 0])
+    if mr <= 2:
+        # One or two rows: lanes along the columns, warps along columns or rows (no copies
+        # of the tile across warps).
+        blk_p = ttgl.BlockedLayout([s, 1, 1], [1, 1, 32], [1, mr, num_warps // mr], [2, 1, 0])
+    else:
+        # Partials [S, rows, RC]: all splits of an element in one thread, so the split sum is local.
+        blk_p = ttgl.BlockedLayout([s, 1, 4], [1, 2, 16], [1, num_warps, 1], [2, 1, 0])
     blk_e = ttgl.BlockedLayout([1, 1, 4], [4, 2, 4], [num_warps, 1, 1], [2, 1, 0])
     blk_s = ttgl.BlockedLayout([1, 1, spb_p2], [8, 4, 1], [num_warps, 1, 1], [2, 1, 0])
     # [BLOCK_M, HC * BLOCK_J] output: warps along N.
@@ -446,7 +463,8 @@ def launch_up(
 ):
     nr_p2 = triton.next_power_of_2(r // rc)
     spb_p2 = triton.next_power_of_2(spb)
-    layouts = up_layouts(block_m, block_j, hc, rc, s, spb_p2, nr_p2, num_warps)
+    mr = min(block_m, triton.next_power_of_2(m)) if reduce else block_m
+    layouts = up_layouts(block_m, block_j, hc, rc, s, spb_p2, nr_p2, num_warps, mr)
     w_smem, t_smem, t_smem_2d, p_smem, x_smem, g_smem, blk_p, blk_e, blk_s, acc = layouts
     _hcg_up_kernel[grid](
         part,
@@ -475,7 +493,7 @@ def launch_up(
         G_COL=g_col,
         REDUCE=reduce,
         BLOCK_M=block_m,
-        MR=min(block_m, triton.next_power_of_2(m)) if reduce else block_m,
+        MR=mr,
         BLOCK_J=block_j,
         RC=rc,
         NR_P2=nr_p2,
