@@ -5,6 +5,9 @@ SGLANG_QWEN38_OPT_MOE_SORT    read by aiter: fused route+psum sorting for E = 51
 SGLANG_QWEN38_OPT_MOE_SMALLM  read by aiter: small-M expert GEMM tiles
 SGLANG_QWEN38_OPT_MOE_PRESORT the router also builds aiter's route layout (needs ROUTER and
                               SORT); experimental, slower than aiter's sort kernel above M = 1
+SGLANG_QWEN38_OPT_MOE_PSUMFOLD the router claims the route slots and aiter's quant kernel
+                              derives the expert starts (no sort launch; needs ROUTER and SORT;
+                              takes precedence over PRESORT)
 """
 
 import os
@@ -18,3 +21,4 @@ ROUTER = _on("SGLANG_QWEN38_OPT_MOE_ROUTER")
 SORT = _on("SGLANG_QWEN38_OPT_MOE_SORT")
 SMALLM = _on("SGLANG_QWEN38_OPT_MOE_SMALLM")
 PRESORT = _on("SGLANG_QWEN38_OPT_MOE_PRESORT")
+PSUMFOLD = _on("SGLANG_QWEN38_OPT_MOE_PSUMFOLD")

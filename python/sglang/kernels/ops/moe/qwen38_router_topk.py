@@ -82,6 +82,7 @@ def _router_topk_kernel(
     ETM: gl.constexpr = 16,
     SORT_LAYOUT: gl.constexpr = None,
     SLOT_LAYOUT: gl.constexpr = None,
+    MASKED: gl.constexpr = False,
 ):
     pid = gl.program_id(axis=0)
     nprog = gl.num_programs(axis=0)
@@ -233,6 +234,12 @@ def _router_topk_kernel(
             zero = (wrow[:, None] * 0 + wcol[None, :] * 0).to(gl.int64)
             lead = (wcol[None, :] == 0) & (wrow[:, None] >= 0)
             total = (nprog * NUM_WARPS).to(gl.int64)
+            if MASKED:
+                # Program 0 zeroes the per-expert counters before it arrives; every slot
+                # claim comes after the barrier.
+                if pid == 0:
+                    ev = gl.arange(0, 1024, layout=SORT_LAYOUT)
+                    gl.store(cnt_ptr + ev, gl.zeros_like(ev))
             old = gl.atomic_add(
                 ctr_ptr + zero, zero + 1, mask=lead, sem="acq_rel", scope="gpu"
             )
@@ -305,13 +312,18 @@ def _router_topk_kernel(
             msk_l = gl.convert_layout(omask.to(gl.int32), SLOT_LAYOUT) != 0
             gl.store(ids_ptr + ptr_l, ids_l, mask=msk_l)
             gl.store(wts_ptr + ptr_l, gl.convert_layout(out_w, SLOT_LAYOUT), mask=msk_l)
-            if SORT:
+            if SORT or MASKED:
                 # Each route claims its slot inside its expert, as aiter's route phase does.
                 one = gl.full([NUM_WARPS, 16], 1, gl.int32, layout=SLOT_LAYOUT)
                 slot = gl.atomic_add(
                     cnt_ptr + ids_l, one, mask=msk_l, sem="relaxed", scope="gpu"
                 )
-                gl.store(rslot_ptr + ptr_l, slot, mask=msk_l)
+                if MASKED:
+                    # aiter's masked route row; its quant kernel turns it into the
+                    # contiguous one from the counts.
+                    gl.store(rows_ptr + ptr_l, slot + ids_l * M, mask=msk_l)
+                else:
+                    gl.store(rslot_ptr + ptr_l, slot, mask=msk_l)
         if SORT:
             # The last warp to finish its rows builds the contiguous layout (aiter's
             # fused route + psum + remap outputs); the others are done. Its own monotonic
@@ -435,6 +447,23 @@ def routing_for_block(block, hidden_states: torch.Tensor):
         counter = block._qwen38_router_counter = new_counter(hidden_states.device)
         block._qwen38_router_counts = new_expert_counts(hidden_states.device)
     m = hidden_states.shape[0]
+    align = _psumfold_align(m)
+    if align is not None:
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import register_qwen38_presort
+
+        wts, ids, _, (rows, counts) = qwen38_router_topk(
+            hidden_states,
+            gw,
+            sw,
+            block._shared_expert_scale(),
+            counter,
+            masked=dict(counts=block._qwen38_router_counts),
+        )
+        register_qwen38_presort(
+            dict(kind="masked", topk_ids=ids, rows=rows, counts=counts, route_max_m=m,
+                 align=align, experts=N_ROUTED + 1)
+        )
+        return StandardTopKOutput(topk_weights=wts, topk_ids=ids, router_logits=None)
     presort = _presort_tiles(m)
     if presort is None:
         wts, ids, _ = qwen38_router_topk(
@@ -480,6 +509,30 @@ def _presort_tiles(m: int):
     ):
         return None
     return agm.qwen38_presort_tiles(m, dtypes.fp8)
+
+
+@functools.lru_cache(maxsize=None)
+def _psumfold_align(m: int):
+    """Row alignment of aiter's fused route path at m rows when the router can hand it
+    masked rows + counts (SGLANG_QWEN38_OPT_MOE_PSUMFOLD and SORT on, aiter with the quant
+    kernel's tp_psum prefix, m * 11 within the fused route path's limit); else None."""
+    from sglang.kernels.ops.moe import qwen38_moe_flags
+
+    if not qwen38_moe_flags.PSUMFOLD:
+        return None
+    try:
+        import aiter.ops.flydsl.grouped_moe_gfx1250 as agm
+        import aiter.ops.flydsl.moe_kernels as amk
+        from aiter import dtypes
+    except ImportError:
+        return None
+    if not (
+        hasattr(amk, "_routeks_tp_psum_args")
+        and agm._FUSED_ROUTE_PSUM_WIDE
+        and m * (TOPK + 1) <= agm._FUSED_ROUTE_PSUM_MAX_NUMEL
+    ):
+        return None
+    return agm.qwen38_presort_tiles(m, dtypes.fp8)[0]
 
 
 def clear_presort():
@@ -531,10 +584,12 @@ def new_expert_counts(device) -> torch.Tensor:
 
 def qwen38_router_topk(
     x, gate_weight, shared_weight, shared_scale, counter, fused=True, poll_timeout_ns=0,
-    sort=None,
+    sort=None, masked=None,
 ):
     """``sort`` = dict(counts, align, etm): also build aiter's contiguous route layout and
-    return it as a 4th value (rows, psum, tile_map)."""
+    return it as a 4th value (rows, psum, tile_map). ``masked`` = dict(counts): instead
+    claim each route's slot in its expert and return (masked rows slot + expert * M,
+    per-expert counts, all 1024 entries) as a 4th value."""
     """Return (topk_weights FP32 [M, 11], topk_ids int32 [M, 11]); see the module doc.
 
     ``fused=False`` runs the same code as two launches (GEMM, then routing), for tests.
@@ -545,7 +600,19 @@ def qwen38_router_topk(
     numel = m * (TOPK + 1)
     ids = torch.empty(_padded(numel), dtype=torch.int32, device=x.device)
     wts = torch.empty((m, TOPK + 1), dtype=torch.float32, device=x.device)
-    if sort is not None:
+    slot_layout = gl.BlockedLayout([1, 1], [1, 32], [cfg["NUM_WARPS"], 1], [1, 0])
+    if masked is not None:
+        assert sort is None and fused
+        mrows = torch.empty(_padded(numel), dtype=torch.int32, device=x.device)
+        sort_args = (masked["counts"], ids, ids, mrows, ids, ids, 0)
+        sort_kw = dict(
+            MASKED=True,
+            SORT_LAYOUT=gl.BlockedLayout(
+                [1024 // (32 * cfg["NUM_WARPS"])], [32], [cfg["NUM_WARPS"]], [0]
+            ),
+            SLOT_LAYOUT=slot_layout,
+        )
+    elif sort is not None:
         sb = sort_buffers(m, x.device, sort["align"], sort["etm"])
         rslot = torch.empty(_padded(numel), dtype=torch.int32, device=x.device)
         starts = torch.empty(1024, dtype=torch.int32, device=x.device)
@@ -585,6 +652,8 @@ def qwen38_router_topk(
         _router_topk_kernel[(grid,)](*args, DO_GEMM=True, DO_ROUTE=False, **slot_kw, **common)
         _router_topk_kernel[(grid,)](*args, DO_GEMM=False, DO_ROUTE=True, **slot_kw, **common)
     ids = ids[:numel].view(m, TOPK + 1)
+    if masked is not None:
+        return wts, ids, logits, (mrows[:numel], masked["counts"])
     if sort is not None:
         rows = sb["rows"][:numel]
         return wts, ids, logits, (rows, sb["psum"][: N_ROUTED + 1], sb["tile_map"])
