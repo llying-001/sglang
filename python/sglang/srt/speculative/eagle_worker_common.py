@@ -33,6 +33,7 @@ from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     eagle_prepare_for_verify,
     eagle_sample,
+    fused_chain_greedy_verify,
 )
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
@@ -821,19 +822,43 @@ def run_eagle_verify(
             prepared_draft_extend_inputs=extend,
         )
 
-    accept = accept_draft_tree(
-        batch,
-        logits,
-        sampling_info,
-        watermark=verify.watermark is not None,
-        verify_input=verify_input,
-        logits_output=logits_output,
-        speculative_runtime_hooks=speculative_runtime_hooks,
-        post_verify_graphs=post_verify_graphs,
-        uno_target_max_top_k=uno_target_max_top_k,
-        simulated_acc_len_rng=simulated_acc_len_rng,
-        sparse_bonus_argmax=sparse_bonus_argmax,
-    )
+    # A greedy top-k-1 chain: the accept and its commit outputs in two launches.
+    fused = None
+    if topk == 1 and not clears_c128:
+        fused = fused_chain_greedy_verify(
+            verify_input,
+            batch,
+            logits_output,
+            logits,
+            sampling_info,
+            watermark=verify.watermark is not None,
+            mamba_track_interval=(
+                mamba_track_grid(batch.tree_cache.page_size)
+                if batch.mamba_track_indices is not None
+                else 0
+            ),
+            simulated_acc_len_rng=simulated_acc_len_rng,
+        )
+    if fused is not None:
+        accept = TreeAccept(
+            tokens=fused.predict,
+            accept_lens=fused.accept_lens,
+            accept_index=fused.accept_index,
+        )
+    else:
+        accept = accept_draft_tree(
+            batch,
+            logits,
+            sampling_info,
+            watermark=verify.watermark is not None,
+            verify_input=verify_input,
+            logits_output=logits_output,
+            speculative_runtime_hooks=speculative_runtime_hooks,
+            post_verify_graphs=post_verify_graphs,
+            uno_target_max_top_k=uno_target_max_top_k,
+            simulated_acc_len_rng=simulated_acc_len_rng,
+            sparse_bonus_argmax=sparse_bonus_argmax,
+        )
     accept = verify.commit(accept, logits_output=logits_output)
     predict, accept_lens, accept_index = (
         accept.tokens,
@@ -842,7 +867,12 @@ def run_eagle_verify(
     )
     fused_commit_outputs = predict.is_cuda and not batch.forward_mode.is_idle()
     prepared_commit_steps = prepared_draft_inputs = None
-    if fused_commit_outputs and topk == 1:
+    if fused is not None:
+        # verify.commit left the accept as it was (no custom logit processor)
+        new_seq_lens, bonus_tokens = fused.new_seq_lens, fused.bonus
+        prepared_commit_steps = fused.commit_steps
+        prepared_draft_inputs = fused.draft_extend_inputs
+    elif fused_commit_outputs and topk == 1:
         track_interval = (
             mamba_track_grid(batch.tree_cache.page_size)
             if batch.mamba_track_indices is not None
