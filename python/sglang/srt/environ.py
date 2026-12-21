@@ -30,6 +30,21 @@ def _default_hip() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _default_gfx1250() -> bool:
+    """Lazy gfx1250 (MI4xx) detection for platform-conditional env defaults, as
+    `sglang.srt.utils.is_gfx1250_supported`; False wherever no ROCm device can be
+    queried."""
+    if not _default_hip():
+        return False
+    try:
+        import torch
+
+        return "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
+    except Exception:
+        return False
+
+
 _NON_UTF8_PREFIX = "base64:"
 
 
@@ -306,6 +321,15 @@ def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     )
 
 
+def _amd_spec_step_default() -> bool:
+    return envs.SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION.get()
+
+
+def _with_amd_spec_step(preset: Callable[[], bool]) -> Callable[[], bool]:
+    """Also enable this default under the gfx1250 speculative-step preset."""
+    return lambda: preset() or _amd_spec_step_default()
+
+
 def _with_amd_k31(nv_preset: EnvBool) -> Callable[[], bool]:
     """Also enable this default under the Kimi K3.1 runtime preset on HIP."""
     return lambda: (
@@ -354,6 +378,13 @@ class Envs:
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
+    # Speculative-step overhead optimizations outside the model forwards (verify
+    # prep, accept, state commit, relay), all bit-identical to the paths they replace.
+    # Verified on gfx1250 (MI455X), so on by default there only; 0 restores every old
+    # path at once, and explicitly set children win: SGLANG_OPT_SPEC_FUSED_VERIFY_COMMIT,
+    # SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY, SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS,
+    # SGLANG_OPT_SPEC_RELAY_IN_PLACE.
+    SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
     # Model configuration, discovery, and weight loading
@@ -2085,6 +2116,16 @@ class Envs:
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
     # SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.
     SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD = EnvBool(_nv_mega_default)
+    # The verify's recurrent-state commit (GDN SSM tuple replay or snapshot scatter,
+    # conv windows, PLE short-conv state and n-gram context; accept set and mamba-track
+    # set) as one launch instead of one per buffer and index set
+    # (kernels/ops/mamba/verify_commit_fused.py); writes the same bytes. Follows
+    # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the per-buffer launches.
+    SGLANG_OPT_SPEC_FUSED_VERIFY_COMMIT = EnvBool(_amd_spec_step_default)
+    # Debug: every fused speculative-step path that has a stock counterpart also runs
+    # the stock one on the same inputs and raises on the first difference (device
+    # syncs every step; not for serving).
+    SGLANG_SPEC_STEP_CHECK = EnvBool(False)
     # A topk-1 chain against TRT-LLM MHA, which masks the draft window itself, is built
     # with build_chain_tree instead of a full-context tree mask.
     SGLANG_OPT_TRTLLM_MHA_CHAIN_VERIFY = EnvBool(_nv_mega_default)
