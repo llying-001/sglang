@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fast_launch import fast_launch
+
 
 @triton.jit
 def _qsa_graph_layout_kernel(
@@ -179,7 +181,9 @@ def launch_graph_metadata(
     row_prefix_lens = indexer.graph_prefix_lengths
 
     if mode == 2:
-        _qsa_graph_layout_kernel[(bs + 1,)](
+        fast_launch(
+            _qsa_graph_layout_kernel,
+            (bs + 1,),
             seq_lens,
             req_pool_indices,
             (
@@ -195,7 +199,9 @@ def launch_graph_metadata(
             num_padding,
             num_warps=1,
         )
-    _qsa_graph_row_metadata_kernel[(num_rows, triton.cdiv(max_pages, 128))](
+    fast_launch(
+        _qsa_graph_row_metadata_kernel,
+        (num_rows, triton.cdiv(max_pages, 128)),
         row_seq_lens,
         row_req_pool,
         indexer.graph_compressed_lengths,
@@ -297,7 +303,9 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
     buffers, req_to_token, row_stride, max_pages, ratio, ring, full_page = args
     if bs == 0:
         return
-    _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
+    fast_launch(
+        _qsa_draft_graph_metadata_kernel,
+        (bs, triton.cdiv(max_pages, 128), len(buffers)),
         buffers,
         seq_lens,
         req_pool_indices,

@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fast_launch import fast_launch
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -107,7 +108,9 @@ def assign_draft_cache_locs_contiguous_func(
         )
         return
     bs = seq_lens.shape[0]
-    assign_draft_cache_locs_contiguous[(bs,)](
+    fast_launch(
+        assign_draft_cache_locs_contiguous,
+        (bs,),
         req_pool_indices,
         req_to_token,
         seq_lens,

@@ -2,6 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fast_launch import fast_launch
 from sglang.srt.utils import is_cpu, next_power_of_2
 
 _is_cpu = is_cpu()
@@ -477,9 +478,9 @@ def prepare_draft_extend_layout(seq_lens, num_draft_tokens, with_mrope):
         else None
     )
     if bs:
-        _prepare_draft_extend_lengths_kernel[
-            (triton.cdiv(bs * num_draft_tokens, 128),)
-        ](
+        fast_launch(
+            _prepare_draft_extend_lengths_kernel,
+            (triton.cdiv(bs * num_draft_tokens, 128),),
             seq_lens,
             prefix,
             extend,
@@ -588,7 +589,9 @@ def build_chain_tree(
     if req_to_token is not None:
         assert req_pool_indices is not None and req_pool_indices.numel() == bs
     if bs:
-        _build_chain_tree_kernel[(triton.cdiv(bs * width * width, 128),)](
+        fast_launch(
+            _build_chain_tree_kernel,
+            (triton.cdiv(bs * width * width, 128),),
             bonus_tokens,
             draft_tokens,
             seq_lens,

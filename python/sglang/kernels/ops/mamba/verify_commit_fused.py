@@ -35,6 +35,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fast_launch import fast_launch
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 
 # Pointer-table columns of one copy task.
@@ -612,7 +613,9 @@ class VerifyCommitPlan:
         meta = self.meta
         ssm, u, k, g = self.recon if has_recon else (meta, meta, meta, meta)
         V, K, HV, steps, bv, bk, nvb, ptx = self.consts
-        _fused_verify_commit_kernel[(total,)](
+        fast_launch(
+            _fused_verify_commit_kernel,
+            (total,),
             meta,
             state_indices,
             step_indices,
