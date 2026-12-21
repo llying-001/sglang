@@ -315,7 +315,11 @@ class TestSmallFieldCopy(CustomTestCase):
         self.assertTrue(plan([d0, d1], [s0, s1]))
         self.assertTrue(torch.equal(d0, s0.long()))
 
-    @unittest.skipIf(torch.version.cuda is None, "cached_small_field_copy is CUDA-only")
+    @unittest.skipUnless(
+        small_field_copy_module.small_field_copy_available(),
+        "cached_small_field_copy is off on this build (ROCm: "
+        "SGLANG_OPT_SMALL_FIELD_COPY_ROCM)",
+    )
     def test_cached_plans_follow_each_call(self):
         """cached_small_field_copy keeps one plan per destination layout: new sources,
         a source with another stride, and a destination reallocated at the same
