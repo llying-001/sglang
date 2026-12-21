@@ -384,7 +384,7 @@ class Envs:
     # path at once, and explicitly set children win: SGLANG_OPT_SPEC_FUSED_VERIFY_COMMIT,
     # SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY, SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS,
     # SGLANG_OPT_SPEC_RELAY_IN_PLACE, SGLANG_OPT_SMALL_FIELD_COPY_ROCM,
-    # SGLANG_OPT_TRITON_FAST_LAUNCH.
+    # SGLANG_OPT_TRITON_FAST_LAUNCH, SGLANG_OPT_FUSED_REPLAY_METADATA.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2130,6 +2130,12 @@ class Envs:
     # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores eagle_sample +
     # prepare_verify_commit_outputs.
     SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY = EnvBool(_amd_spec_step_default)
+    # A mamba / GDN graph replay's metadata refill (state slots, request rows and
+    # units, mamba-track slots, query_start_loc) in the one launch that already
+    # fills the state slots, instead of five more copies
+    # (fused_replay_metadata); the same values. Follows
+    # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the copies.
+    SGLANG_OPT_FUSED_REPLAY_METADATA = EnvBool(_amd_spec_step_default)
     # ROCm: the CUDA graph runners stage their small per-step inputs (ids, positions,
     # lengths, cache locs, ...) through the cached one-launch small-field copy, as on
     # CUDA, instead of the Triton small copy, whose per-call host checks and launch
