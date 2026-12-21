@@ -2122,6 +2122,13 @@ class Envs:
     # (kernels/ops/mamba/verify_commit_fused.py); writes the same bytes. Follows
     # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the per-buffer launches.
     SGLANG_OPT_SPEC_FUSED_VERIFY_COMMIT = EnvBool(_amd_spec_step_default)
+    # A greedy top-k-1 chain verify (argmax, tree accept, the SGLANG_SIMULATE_ACC_LEN
+    # injection and the commit outputs) in two launches instead of 8-13
+    # (kernels/ops/speculative/chain_greedy_verify.py); the same values, with
+    # torch.argmax's tie and NaN choice. Follows
+    # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores eagle_sample +
+    # prepare_verify_commit_outputs.
+    SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY = EnvBool(_amd_spec_step_default)
     # Debug: every fused speculative-step path that has a stock counterpart also runs
     # the stock one on the same inputs and raises on the first difference (device
     # syncs every step; not for serving).

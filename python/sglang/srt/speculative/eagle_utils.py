@@ -73,6 +73,9 @@ _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
+# SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY: a greedy chain verify with its commit outputs
+# in two launches (fused_chain_greedy_verify).
+_FUSED_CHAIN_VERIFY = envs.SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY.get()
 
 LocalKeysFn = Callable[[Any], Optional[torch.Tensor]]
 
@@ -1254,6 +1257,209 @@ def _tree_accept(
     if accept_lens is None:
         accept_lens = num_correct_drafts + 1
     return predict, accept_lens, accept_index
+
+
+_sim_acc_len_draws: dict = {}
+
+
+def _draw_simulated_acc_len(max_len: int, generator: Optional[torch.Generator]) -> int:
+    """sample_simulated_acc_len's draw (the same values from the same generator
+    state) without its per-call host allocations."""
+    from sglang.srt.speculative.spec_utils import (
+        SIMULATE_ACC_LEN,
+        SIMULATE_ACC_METHOD,
+        SimulatedAccLenDraw,
+    )
+
+    draw = _sim_acc_len_draws.get(max_len)
+    if draw is None:
+        draw = _sim_acc_len_draws[max_len] = SimulatedAccLenDraw(
+            SIMULATE_ACC_LEN, SIMULATE_ACC_METHOD, max_len
+        )
+    return draw.acc_len(generator)
+
+
+def fused_chain_greedy_verify(
+    verify_input: EagleVerifyInput,
+    batch: ScheduleBatch,
+    logits_output: LogitsProcessorOutput,
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    *,
+    watermark: bool,
+    mamba_track_interval: int,
+    simulated_acc_len_rng: Optional[torch.Generator] = None,
+):
+    """``eagle_sample`` and ``prepare_verify_commit_outputs`` of a greedy top-k-1
+    chain in two launches (SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY), or None for a
+    verify the fused kernels do not reproduce: the caller then runs both.
+
+    Only where the stock path would take its greedy branch on the full logits
+    and nothing past it can change the accept: no vocab shard, no watermark, no
+    custom logit processor (its commit may cut the accept), one TP rank (ROCm
+    broadcasts a greedy accept to the others).
+    """
+    if not _FUSED_CHAIN_VERIFY or batch.forward_mode.is_idle() or watermark:
+        return None
+    from sglang.kernels.ops.speculative.chain_greedy_verify import (
+        chain_greedy_verify,
+        chain_greedy_verify_applies,
+    )
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.speculative.spec_utils import (
+        SIMULATE_ACC_LEN,
+        SIMULATE_ACC_TOKEN_MODE,
+    )
+
+    facts = sampling_info.facts
+    if (
+        verify_input.tree_topk != 1
+        or verify_input.draft_token_num != verify_input.max_tree_depth
+        or logits_output.next_token_logits_layout is not None
+        or facts.custom_logit_processor
+        or not _verify_uses_greedy(
+            is_all_greedy=facts.all_greedy,
+            is_cpu=_is_cpu,
+            is_hip=_is_hip,
+            is_xpu=_is_xpu,
+            use_rejection_sampling=get_spec().speculative_use_rejection_sampling,
+        )
+        or (
+            SIMULATE_ACC_LEN > 0
+            and SIMULATE_ACC_TOKEN_MODE not in ("fixed", "real-draft-token")
+        )
+    ):
+        return None
+    tp_group = (
+        get_parallel().attn_tp_group
+        if is_dp_attention_enabled()
+        else get_parallel().tp_group
+    )
+    if tp_group.world_size > 1:
+        return None
+    bs = len(batch.seq_lens)
+    width = verify_input.draft_token_num
+    candidates = verify_input.draft_token.reshape(bs, width)
+    if not chain_greedy_verify_applies(
+        logits,
+        candidates,
+        verify_input.retrieve_index,
+        verify_input.retrieve_next_token,
+        verify_input.retrieve_next_sibling,
+        batch.seq_lens,
+    ):
+        return None
+    simulated_acc_len = None
+    rng_state = None
+    if SIMULATE_ACC_LEN > 0:
+        if _SPEC_STEP_CHECK:
+            rng_state = (
+                torch.get_rng_state()
+                if simulated_acc_len_rng is None
+                else simulated_acc_len_rng.get_state()
+            )
+        simulated_acc_len = _draw_simulated_acc_len(width, simulated_acc_len_rng)
+    fused = chain_greedy_verify(
+        logits,
+        candidates,
+        verify_input.retrieve_index,
+        verify_input.retrieve_next_token,
+        verify_input.retrieve_next_sibling,
+        batch.seq_lens,
+        mamba_track_interval=mamba_track_interval,
+        simulated_acc_len=simulated_acc_len,
+        real_draft_tokens=SIMULATE_ACC_TOKEN_MODE == "real-draft-token",
+    )
+    if _SPEC_STEP_CHECK:
+        if rng_state is not None:
+            # the stock path draws the same injected length again
+            if simulated_acc_len_rng is None:
+                torch.set_rng_state(rng_state)
+            else:
+                simulated_acc_len_rng.set_state(rng_state)
+        _check_fused_chain_verify(
+            fused,
+            verify_input,
+            batch,
+            logits_output,
+            logits,
+            sampling_info,
+            mamba_track_interval=mamba_track_interval,
+            simulated_acc_len_rng=simulated_acc_len_rng,
+        )
+    return fused
+
+
+_SPEC_STEP_CHECK = envs.SGLANG_SPEC_STEP_CHECK.get()
+_fused_chain_verify_checks = 0
+
+
+def _check_fused_chain_verify(
+    fused,
+    verify_input,
+    batch,
+    logits_output,
+    logits,
+    sampling_info,
+    *,
+    mamba_track_interval: int,
+    simulated_acc_len_rng,
+) -> None:
+    """SGLANG_SPEC_STEP_CHECK: the stock eager accept and commit outputs on the same
+    inputs must equal the fused ones."""
+    from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
+
+    global _fused_chain_verify_checks
+    predict, accept_lens, accept_index = eagle_sample(
+        verify_input,
+        batch,
+        logits_output,
+        logits,
+        sampling_info,
+        watermark=False,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+    )
+    new_seq_lens, bonus, steps, draft_inputs = prepare_verify_commit_outputs(
+        predict,
+        accept_index,
+        accept_lens,
+        batch.seq_lens,
+        num_draft_tokens=verify_input.draft_token_num,
+        mamba_track_interval=mamba_track_interval,
+    )
+    pairs = {
+        "predict": (predict, fused.predict),
+        "accept_lens": (accept_lens, fused.accept_lens),
+        "accept_index": (accept_index, fused.accept_index),
+        "new_seq_lens": (new_seq_lens, fused.new_seq_lens),
+        "bonus": (bonus, fused.bonus),
+        "last_steps": (steps[0], fused.commit_steps[0]),
+        "track_steps": (steps[1], fused.commit_steps[1]),
+        "correct": (draft_inputs[0], fused.draft_extend_inputs[0]),
+        "select": (draft_inputs[1], fused.draft_extend_inputs[1]),
+        "ids": (draft_inputs[2], fused.draft_extend_inputs[2]),
+    }
+    for name, (want, got) in pairs.items():
+        if want is None and got is None:
+            continue
+        if (
+            want is None
+            or got is None
+            or want.dtype != got.dtype
+            or want.shape != got.shape
+            or not torch.equal(want, got)
+        ):
+            raise RuntimeError(
+                f"SGLANG_SPEC_STEP_CHECK: the fused chain verify differs from the "
+                f"stock accept in {name}: stock {want}, fused {got}"
+            )
+    _fused_chain_verify_checks += 1
+    if _fused_chain_verify_checks in (1, 100, 1000, 10000):
+        logger.info(
+            "SGLANG_SPEC_STEP_CHECK: %d fused chain verifies matched the stock accept",
+            _fused_chain_verify_checks,
+        )
 
 
 def _chain_accept_applies(
