@@ -1289,10 +1289,16 @@ def fused_chain_greedy_verify(
     watermark: bool,
     mamba_track_interval: int,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
+    future_relay=None,
 ):
     """``eagle_sample`` and ``prepare_verify_commit_outputs`` of a greedy top-k-1
     chain in two launches (SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY), or None for a
     verify the fused kernels do not reproduce: the caller then runs both.
+
+    ``future_relay``: the FutureMap's adopted relay buffers
+    (overlap_utils.FutureRelayBuffers); the second launch then also scatters the
+    committed lengths, and FutureMap.publish of the returned ``new_seq_lens``
+    skips its own scatter.
 
     Only where the stock path would take its greedy branch on the full logits
     and nothing past it can change the accept: no vocab shard, no watermark, no
@@ -1360,6 +1366,17 @@ def fused_chain_greedy_verify(
                 else simulated_acc_len_rng.get_state()
             )
         simulated_acc_len = _draw_simulated_acc_len(width, simulated_acc_len_rng)
+    rows = batch.req_pool_indices
+    publish_lens = None
+    if (
+        future_relay is not None
+        and future_relay.adopted
+        and rows.dim() == 1
+        and rows.is_contiguous()
+        and rows.dtype in (torch.int32, torch.int64)
+        and rows.shape[0] >= bs
+    ):
+        publish_lens = future_relay.new_seq_lens
     fused = chain_greedy_verify(
         logits,
         candidates,
@@ -1370,7 +1387,18 @@ def fused_chain_greedy_verify(
         mamba_track_interval=mamba_track_interval,
         simulated_acc_len=simulated_acc_len,
         real_draft_tokens=SIMULATE_ACC_TOKEN_MODE == "real-draft-token",
+        # The relay keeps bonus tokens in its own dtype; every later reader casts
+        # to it (FutureMap._stash, _resolve_spec_extras).
+        bonus_dtype=(
+            future_relay.output_tokens.dtype
+            if publish_lens is not None
+            else torch.int32
+        ),
+        publish_lens=publish_lens,
+        req_pool_indices=rows,
     )
+    if publish_lens is not None:
+        future_relay.published_seq_lens = fused.new_seq_lens
     if _SPEC_STEP_CHECK:
         if rng_state is not None:
             # the stock path draws the same injected length again
@@ -1433,7 +1461,8 @@ def _check_fused_chain_verify(
         "accept_lens": (accept_lens, fused.accept_lens),
         "accept_index": (accept_index, fused.accept_index),
         "new_seq_lens": (new_seq_lens, fused.new_seq_lens),
-        "bonus": (bonus, fused.bonus),
+        # the relay dtype when the lengths are published in the launch
+        "bonus": (bonus.to(fused.bonus.dtype), fused.bonus),
         "last_steps": (steps[0], fused.commit_steps[0]),
         "track_steps": (steps[1], fused.commit_steps[1]),
         "correct": (draft_inputs[0], fused.draft_extend_inputs[0]),
