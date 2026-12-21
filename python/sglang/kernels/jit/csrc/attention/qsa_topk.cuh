@@ -4,13 +4,15 @@
 // each row, ties at the 512th score broken toward the smallest indices, written in
 // ascending index order with -1 padding; rows of length <= 512 write 0..length-1.
 //
-// Every block owns kChunk elements of a row. All blocks of a row take the same
-// strided sample of it and choose a bound with ~kTargetCandidates scores at or
+// Pass 1: every block owns kChunk elements of a row. All blocks of a row take the
+// same strided sample of it and choose a bound with ~kTargetCandidates scores at or
 // above it; each block writes its chunk's scores at or above the bound, in index
-// order, to its own segment. The last block of the row (a self-resetting counter)
-// selects from the concatenated segments, which hold every score at or above the
-// bound and therefore the whole answer whenever they number >= 512. With fewer
-// than 512 or more than kCapacity candidates it selects from the whole row.
+// order, to its own segment. Pass 2: one block per row selects from the concatenated
+// segments, which hold every score at or above the bound and therefore the whole
+// answer whenever they number >= 512; with fewer than 512 or more than kCapacity
+// candidates it selects from the whole row. Two launches, not a last-block handoff:
+// on gfx1250 the agent-scope fence such a handoff needs costs every block far more
+// than a second launch.
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/type.cuh>
@@ -47,7 +49,6 @@ struct Params {
   int32_t* tokens;
   const int32_t* positions;
   const int32_t* seq_lens;
-  int32_t* counters;
   int32_t* seg_counts;
   int32_t* seg_index;
   int64_t logits_stride;
@@ -62,7 +63,6 @@ struct Shared {
   uint32_t prefix;
   int32_t remaining;
   int32_t greater;
-  int32_t is_last;
   int32_t seg_offset[kMaxBlocks + 1];
   uint32_t keys[kCapacity];
   int32_t index[kCapacity];
@@ -249,32 +249,42 @@ SGL_DEVICE int32_t tail_token(int t, int position, int seq_len) {
   return t < visible - start && token < seq_len ? token : -1;
 }
 
+// Writes rows of length <= kTopK completely (0..n-1, or their expansion).
+template <bool kExpand>
+SGL_DEVICE void write_short_row(const Params& p, int row, int n, int32_t* out) {
+  if constexpr (kExpand) {
+    const int seq_len = p.seq_lens[row];
+    const int position = p.positions[row];
+    const int valid = max(n, 0) * kRatio;
+    for (int c = threadIdx.x; c < kTokenWidth; c += kThreads) {
+      int32_t v = -1;
+      if (c < valid) {
+        v = c < seq_len ? c : -1;
+      } else if (c < valid + kRatio - 1) {
+        v = tail_token(c - valid, position, seq_len);
+      }
+      out[c] = v;
+    }
+  } else {
+    for (int i = threadIdx.x; i < kTopK; i += kThreads) out[i] = i < n ? i : -1;
+  }
+}
+
+template <bool kExpand>
+SGL_DEVICE int32_t* row_output(const Params& p, int row) {
+  return kExpand ? p.tokens + static_cast<int64_t>(row) * kTokenWidth : p.out + static_cast<int64_t>(row) * kTopK;
+}
+
+// Pass 1, grid (max_blocks, rows): each block writes its chunk's scores at or above
+// the row's sampled bound to its segment, in index order. Short rows are finished here.
 template <bool kWaveSelect, bool kExpand>
-__global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Params p) {
+__global__ void __launch_bounds__(kThreads) topk512_filter_kernel(const Params p) {
   __shared__ Shared s;
   const int row = blockIdx.y;
   const int b = blockIdx.x;
   const int n = p.lengths[row];
-  int32_t* out = kExpand ? p.tokens + static_cast<int64_t>(row) * kTokenWidth : p.out + static_cast<int64_t>(row) * kTopK;
   if (n <= kTopK) {
-    if (b == 0) {
-      if constexpr (kExpand) {
-        const int seq_len = p.seq_lens[row];
-        const int position = p.positions[row];
-        const int valid = max(n, 0) * kRatio;
-        for (int c = threadIdx.x; c < kTokenWidth; c += kThreads) {
-          int32_t v = -1;
-          if (c < valid) {
-            v = c < seq_len ? c : -1;
-          } else if (c < valid + kRatio - 1) {
-            v = tail_token(c - valid, position, seq_len);
-          }
-          out[c] = v;
-        }
-      } else {
-        for (int i = threadIdx.x; i < kTopK; i += kThreads) out[i] = i < n ? i : -1;
-      }
-    }
+    if (b == 0) write_short_row<kExpand>(p, row, n, row_output<kExpand>(p, row));
     return;
   }
   const int nblocks = (n + kChunk - 1) / kChunk;
@@ -325,17 +335,20 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
     if (base + j < n && key[j] >= bound) seg[off++] = base + j;
   }
   if (threadIdx.x == 0) p.seg_counts[row * p.max_blocks + b] = total;
-  __threadfence();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    const int prev =
-        __hip_atomic_fetch_add(p.counters + row, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-    s.is_last = prev == nblocks - 1;
-  }
-  __syncthreads();
-  if (!s.is_last) return;
-  __threadfence();
+}
 
+// Pass 2, one block per row: the exact selection among the row's candidates (or the
+// whole row when the bound gave fewer than kTopK or more than kCapacity), emitted in
+// index order.
+template <bool kWaveSelect, bool kExpand>
+__global__ void __launch_bounds__(kThreads) topk512_select_kernel(const Params p) {
+  __shared__ Shared s;
+  const int row = blockIdx.x;
+  const int n = p.lengths[row];
+  if (n <= kTopK) return;
+  const int nblocks = (n + kChunk - 1) / kChunk;
+  const float* x = p.logits + static_cast<int64_t>(row) * p.logits_stride;
+  int32_t* out = row_output<kExpand>(p, row);
   {
     const int c = threadIdx.x < nblocks ? p.seg_counts[row * p.max_blocks + threadIdx.x] : 0;
     int all;
@@ -344,8 +357,6 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
   }
   __syncthreads();
   const int candidates = s.seg_offset[nblocks];
-  uint32_t kth;
-  int greater;
   const int seq_len = kExpand ? p.seq_lens[row] : 0;
   auto emit = [&](int pos, int idx) {
     if constexpr (kExpand) {
@@ -358,6 +369,8 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
       out[pos] = idx;
     }
   };
+  uint32_t kth;
+  int greater;
   if (candidates >= kTopK && candidates <= kCapacity) {
     const int32_t* segs = p.seg_index + static_cast<int64_t>(row) * p.max_blocks * kChunk;
     int idx[kCapPerThread];
@@ -407,7 +420,6 @@ __global__ void __launch_bounds__(kThreads) topk512_multiblock_kernel(const Para
       out[kTopK * kRatio + threadIdx.x] = tail_token(threadIdx.x, p.positions[row], seq_len);
     }
   }
-  if (threadIdx.x == 0) p.counters[row] = 0;
 }
 
 }  // namespace qsa_topk
@@ -417,7 +429,6 @@ namespace qsa_topk {
 inline void launch(
     tvm::ffi::TensorView logits,
     tvm::ffi::TensorView lengths,
-    tvm::ffi::TensorView counters,
     tvm::ffi::TensorView seg_counts,
     tvm::ffi::TensorView seg_index,
     int64_t variant,
@@ -430,8 +441,6 @@ inline void launch(
   device.set_options<kDLGPU>();
   TensorMatcher({rows, width}).with_strides({-1, 1}).with_dtype<fp32_t>().with_device(device).verify(logits);
   TensorMatcher({rows}).with_dtype<int32_t>().with_device(device).verify(lengths);
-  auto counter_rows = SymbolicSize{"counter_rows"};
-  TensorMatcher({counter_rows}).with_dtype<int32_t>().with_device(device).verify(counters);
   auto max_blocks = SymbolicSize{"max_blocks"};
   TensorMatcher({rows, max_blocks}).with_dtype<int32_t>().with_device(device).verify(seg_counts);
   auto seg_width = SymbolicSize{"seg_width"};
@@ -443,22 +452,23 @@ inline void launch(
   CHECK_HOST(blocks <= kMaxBlocks && blocks * kChunk >= width.unwrap())
       << "qsa_topk512_multiblock: row width " << width.unwrap() << " needs <= " << kMaxBlocks << " blocks";
   CHECK_HOST(seg_width.unwrap() == blocks * kChunk) << "qsa_topk512_multiblock: segment width";
-  CHECK_HOST(counter_rows.unwrap() >= num_rows) << "qsa_topk512_multiblock: counters";
 
   params.logits = static_cast<const float*>(logits.data_ptr());
   params.lengths = static_cast<const int32_t*>(lengths.data_ptr());
-  params.counters = static_cast<int32_t*>(counters.data_ptr());
   params.seg_counts = static_cast<int32_t*>(seg_counts.data_ptr());
   params.seg_index = static_cast<int32_t*>(seg_index.data_ptr());
   params.logits_stride = logits.stride(0);
   params.max_blocks = static_cast<int32_t>(blocks);
   const bool wave = variant != 2;
-  const auto kernel = expand ? (wave ? topk512_multiblock_kernel<true, true> : topk512_multiblock_kernel<false, true>)
-                             : (wave ? topk512_multiblock_kernel<true, false> : topk512_multiblock_kernel<false, false>);
+  const auto filter = expand ? (wave ? topk512_filter_kernel<true, true> : topk512_filter_kernel<false, true>)
+                             : (wave ? topk512_filter_kernel<true, false> : topk512_filter_kernel<false, false>);
+  const auto select = expand ? (wave ? topk512_select_kernel<true, true> : topk512_select_kernel<false, true>)
+                             : (wave ? topk512_select_kernel<true, false> : topk512_select_kernel<false, false>);
   LaunchKernel(
       dim3(static_cast<uint32_t>(blocks), static_cast<uint32_t>(num_rows)),
       dim3(kThreads),
-      device.unwrap())(kernel, params);
+      device.unwrap())(filter, params);
+  LaunchKernel(dim3(static_cast<uint32_t>(num_rows)), dim3(kThreads), device.unwrap())(select, params);
 }
 
 }  // namespace qsa_topk
@@ -468,7 +478,6 @@ void qsa_topk512_multiblock(
     tvm::ffi::TensorView logits,
     tvm::ffi::TensorView lengths,
     tvm::ffi::TensorView out,
-    tvm::ffi::TensorView counters,
     tvm::ffi::TensorView seg_counts,
     tvm::ffi::TensorView seg_index,
     int64_t variant) {
@@ -480,7 +489,7 @@ void qsa_topk512_multiblock(
   TensorMatcher({rows, kTopK}).with_dtype<int32_t>().with_device(device).verify(out);
   Params params{};
   params.out = static_cast<int32_t*>(out.data_ptr());
-  launch(logits, lengths, counters, seg_counts, seg_index, variant, params, false);
+  launch(logits, lengths, seg_counts, seg_index, variant, params, false);
 }
 
 // The same selection written as expand_qsa_block_indices writes it: [rows, 2051]
@@ -492,7 +501,6 @@ void qsa_topk512_expand_multiblock(
     tvm::ffi::TensorView positions,
     tvm::ffi::TensorView seq_lens,
     tvm::ffi::TensorView tokens,
-    tvm::ffi::TensorView counters,
     tvm::ffi::TensorView seg_counts,
     tvm::ffi::TensorView seg_index,
     int64_t variant) {
@@ -508,7 +516,7 @@ void qsa_topk512_expand_multiblock(
   params.tokens = static_cast<int32_t*>(tokens.data_ptr());
   params.positions = static_cast<const int32_t*>(positions.data_ptr());
   params.seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr());
-  launch(logits, lengths, counters, seg_counts, seg_index, variant, params, true);
+  launch(logits, lengths, seg_counts, seg_index, variant, params, true);
 }
 
 }  // namespace sglang

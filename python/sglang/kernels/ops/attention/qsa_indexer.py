@@ -287,25 +287,16 @@ def _jit_qsa_topk_module() -> Module:
 QSA_TOPK_CHUNK = 2048
 QSA_TOPK_MAX_WIDTH = 64 * QSA_TOPK_CHUNK
 QSA_TOPK_MAX_ROWS = 1 << 16
-# Per-row arrival counters, zero between launches (each row's last block resets
-# its own). One buffer per (device, stream): captured graphs keep its pointer, so it
-# is sized once and never reallocated.
-_topk_counters: dict = {}
 
 
 def _topk_workspace(logits: torch.Tensor):
     rows, width = logits.shape
-    key = (logits.device, torch.cuda.current_stream(logits.device).cuda_stream)
-    counters = _topk_counters.get(key)
-    if counters is None:
-        counters = torch.zeros(QSA_TOPK_MAX_ROWS, dtype=torch.int32, device=logits.device)
-        _topk_counters[key] = counters
     blocks = -(-width // QSA_TOPK_CHUNK)
     seg_counts = torch.empty((rows, blocks), dtype=torch.int32, device=logits.device)
     seg_index = torch.empty(
         (rows, blocks * QSA_TOPK_CHUNK), dtype=torch.int32, device=logits.device
     )
-    return counters, seg_counts, seg_index
+    return seg_counts, seg_index
 
 
 def qsa_topk512_expand_multiblock(
@@ -321,14 +312,13 @@ def qsa_topk512_expand_multiblock(
     out = torch.empty((rows, 2051), dtype=torch.int32, device=logits.device)
     if rows == 0:
         return out
-    counters, seg_counts, seg_index = _topk_workspace(logits)
+    seg_counts, seg_index = _topk_workspace(logits)
     _jit_qsa_topk_module().topk512_expand(
         logits,
         lengths[:rows],
         query_positions[:rows].to(torch.int32),
         sequence_lengths[:rows].to(torch.int32),
         out,
-        counters,
         seg_counts,
         seg_index,
         variant,
@@ -347,8 +337,8 @@ def qsa_topk512_multiblock(
     out = torch.empty((rows, 512), dtype=torch.int32, device=logits.device)
     if rows == 0:
         return out
-    counters, seg_counts, seg_index = _topk_workspace(logits)
+    seg_counts, seg_index = _topk_workspace(logits)
     _jit_qsa_topk_module().topk512(
-        logits, lengths[:rows], out, counters, seg_counts, seg_index, variant
+        logits, lengths[:rows], out, seg_counts, seg_index, variant
     )
     return out
