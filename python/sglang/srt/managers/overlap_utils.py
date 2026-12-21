@@ -410,6 +410,11 @@ class FutureMap:
         # before publish_ready: a gather behind that event reads them.
         self._bonus_before_publish = False
         self._logged_fused_relay_gather = False
+        # (future_indices, its version, new_seq_lens, its version, publish count)
+        # of the last publish: an unchanged batch takes those lengths as they are
+        # instead of gathering them back (relay_bypass).
+        self._last_publish: Optional[tuple] = None
+        self._num_publishes = 0
         if (
             _offered_relay is not None
             and _offered_relay.new_seq_lens.shape[0] == self.req_pool_size
@@ -780,7 +785,7 @@ class FutureMap:
                     "launch (first step)."
                 )
         else:
-            batch.seq_lens = self.new_seq_lens_buf[fi]
+            batch.seq_lens = self._published_seq_lens(fi)
 
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
@@ -816,6 +821,21 @@ class FutureMap:
             # mirror is not poisoned.
             _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
 
+    def _published_seq_lens(self, fi: torch.Tensor) -> torch.Tensor:
+        """``new_seq_lens_buf[fi]``. When these very rows were the last publish,
+        from a tensor of the buffer's dtype, and nothing was published since, that
+        tensor holds what the gather would return (relay_bypass)."""
+        last = self._last_publish
+        if (
+            last is not None
+            and last[0] is fi
+            and last[4] == self._num_publishes
+            and fi._version == last[1]
+            and last[2]._version == last[3]
+        ):
+            return last[2]
+        return self.new_seq_lens_buf[fi]
+
     def publish(
         self,
         future_indices: torch.Tensor,
@@ -825,6 +845,25 @@ class FutureMap:
         indices = future_indices
         if indices.shape[0] == 0:
             return  # DP idle
+        self._num_publishes += 1
+        # Tensor versions catch an in-place write to either before the next resolve
+        # (inference tensors keep none, so they always gather).
+        self._last_publish = (
+            (
+                indices,
+                indices._version,
+                new_seq_lens,
+                new_seq_lens._version,
+                self._num_publishes,
+            )
+            if self.relay_bypass
+            and not indices.is_inference()
+            and not new_seq_lens.is_inference()
+            and new_seq_lens.dtype == self.new_seq_lens_buf.dtype
+            and new_seq_lens.shape == indices.shape
+            and new_seq_lens.device == self.new_seq_lens_buf.device
+            else None
+        )
         relay = self._relay
         if relay is not None and new_seq_lens is relay.published_seq_lens:
             relay.published_seq_lens = None

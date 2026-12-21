@@ -92,6 +92,9 @@ def _chain_greedy_finish_kernel(
     correct,
     select,
     ids,
+    # the committed lengths' relay: publish_lens[req_pool_indices[b]] (PUBLISH)
+    publish_lens,
+    req_pool_indices,
     BS,
     sim_len,
     SEQ_STRIDE: tl.constexpr,
@@ -102,6 +105,7 @@ def _chain_greedy_finish_kernel(
     SIMULATE: tl.constexpr,
     REAL_DRAFT_TOKENS: tl.constexpr,
     TRACK_INTERVAL: tl.constexpr,
+    PUBLISH: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
     base = b * WIDTH
@@ -198,7 +202,31 @@ def _chain_greedy_finish_kernel(
         tl.store(track_steps + b, tl.where(crossing, track, -1))
     token = tl.sum(tl.where(cols == idx - base, pred, 0), axis=0)
     tl.store(new_seq_lens + b, (length + accepted).to(new_seq_lens.dtype.element_ty))
+    if PUBLISH:
+        # FutureMap.publish's scatter of the committed lengths
+        row = tl.load(req_pool_indices + b).to(tl.int64)
+        tl.store(
+            publish_lens + row, (length + accepted).to(publish_lens.dtype.element_ty)
+        )
     tl.store(bonus + b, token.to(tl.int32).to(bonus.dtype.element_ty))
+
+
+_scratch: dict = {}
+
+
+def _partial_scratch(rows: int, num_splits: int, device) -> tuple:
+    """The first launch's (max, index) pairs, which only the second launch of the
+    same call reads: one buffer pair per shape instead of two allocations a call."""
+    key = (rows, num_splits, device)
+    scratch = _scratch.get(key)
+    if scratch is None:
+        if len(_scratch) >= 64:
+            _scratch.clear()
+        scratch = _scratch[key] = (
+            torch.empty((rows, num_splits), dtype=torch.float32, device=device),
+            torch.empty((rows, num_splits), dtype=torch.int32, device=device),
+        )
+    return scratch
 
 
 class ChainGreedyVerify(NamedTuple):
@@ -269,19 +297,22 @@ def chain_greedy_verify(
     simulated_acc_len: Optional[int] = None,
     real_draft_tokens: bool = False,
     bonus_dtype=torch.int32,
+    publish_lens: Optional[torch.Tensor] = None,
+    req_pool_indices: Optional[torch.Tensor] = None,
 ) -> ChainGreedyVerify:
     """Greedy chain verify of ``logits`` (operands as
     ``chain_greedy_verify_applies``) with the commit outputs.
 
     ``simulated_acc_len``: the injected acceptance length (SGLANG_SIMULATE_ACC_LEN)
     drawn on the host, None when off; ``real_draft_tokens``: its token mode.
+    ``publish_lens``: a per-request-row buffer that also receives the committed
+    lengths, at ``req_pool_indices`` (1-D contiguous integers, one per request).
     """
     bs, width = candidates.shape
     rows, vocab = logits.shape
     device = logits.device
     num_splits = triton.cdiv(vocab, _ARGMAX_BLOCK)
-    partial_vals = torch.empty((rows, num_splits), dtype=torch.float32, device=device)
-    partial_indices = torch.empty((rows, num_splits), dtype=torch.int32, device=device)
+    partial_vals, partial_indices = _partial_scratch(rows, num_splits, device)
     predict = torch.empty((rows,), dtype=torch.int32, device=device)
     accept_index = torch.empty((bs, width), dtype=torch.int32, device=device)
     accept_lens = torch.empty((bs,), dtype=torch.int32, device=device)
@@ -310,6 +341,17 @@ def chain_greedy_verify(
         num_warps=8,
     )
     simulate = simulated_acc_len is not None
+    publish = publish_lens is not None
+    if publish:
+        assert (
+            req_pool_indices is not None
+            and req_pool_indices.dim() == 1
+            and req_pool_indices.is_contiguous()
+            and req_pool_indices.shape[0] >= bs
+            and req_pool_indices.dtype in (torch.int32, torch.int64)
+            and publish_lens.dim() == 1
+            and publish_lens.is_contiguous()
+        ), "the committed lengths' relay needs contiguous 1-D request rows"
     _chain_greedy_finish_kernel[(bs,)](
         partial_vals,
         partial_indices,
@@ -328,6 +370,8 @@ def chain_greedy_verify(
         correct,
         select,
         ids,
+        publish_lens if publish else new_seq_lens,
+        req_pool_indices if publish else seq_lens,
         bs,
         int(simulated_acc_len) if simulate else 0,
         SEQ_STRIDE=seq_lens.stride(0),
@@ -338,6 +382,7 @@ def chain_greedy_verify(
         SIMULATE=simulate,
         REAL_DRAFT_TOKENS=bool(real_draft_tokens),
         TRACK_INTERVAL=int(mamba_track_interval),
+        PUBLISH=publish,
         num_warps=1,
     )
     return ChainGreedyVerify(
