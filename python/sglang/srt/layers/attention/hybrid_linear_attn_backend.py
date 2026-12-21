@@ -9,6 +9,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
+    fused_replay_metadata,
     fused_replay_state_indices,
 )
 from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
@@ -82,6 +83,9 @@ _REPLAY_USE_PTX = torch.version.hip is None
 # SGLANG_OPT_SPEC_FUSED_VERIFY_COMMIT: the verify commit's buffers in one launch.
 _FUSED_VERIFY_COMMIT = envs.SGLANG_OPT_SPEC_FUSED_VERIFY_COMMIT.get()
 _SPEC_STEP_CHECK = envs.SGLANG_SPEC_STEP_CHECK.get()
+# SGLANG_OPT_FUSED_REPLAY_METADATA: a graph replay's request rows, units, track
+# slots and query_start_loc filled by the state-indices launch.
+_FUSED_REPLAY_METADATA = envs.SGLANG_OPT_FUSED_REPLAY_METADATA.get()
 # (state rows per program, warps) of the fused tuple replay, tuned on MI455X at the
 # Qwen4-Exp sizes; any tiling writes the same bytes (each state element runs its
 # own chain).
@@ -1016,6 +1020,7 @@ class MambaAttnBackendBase(AttentionBackend):
             dtype=torch.int32,
             device=self.device,
         )
+        self._verify_graph_tokens = draft_token_num
 
     def init_cpu_graph_state(self, max_bs: int, max_num_tokens: int):
         assert max_num_tokens % max_bs == 0, (
@@ -1106,6 +1111,102 @@ class MambaAttnBackendBase(AttentionBackend):
                 verify_scratch_rows=verify_scratch_rows,
             )
 
+    _fused_replay_metadata_checks = 0
+
+    def _fused_replay_metadata_tokens(
+        self,
+        bs: int,
+        req_pool_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+        spec_info: Optional[SpecInput],
+        mamba_track_indices: Optional[torch.Tensor],
+        ragged_verify_layout: Optional[RaggedVerifyLayout],
+    ) -> Optional[int]:
+        """Tokens per request of a replay whose whole metadata refill one launch
+        can do (`fused_replay_metadata`), None for the reference chain: any
+        layout, id space or buffer type the launch does not reproduce."""
+        if not (
+            _FUSED_REPLAY_METADATA
+            and self._fused_state_indices_ok
+            and self.replayssm_write_pos_list is None
+            and not self.verify_scratch_rows_list
+            and req_pool_indices.dtype == torch.int64
+            and req_pool_indices.shape[0] >= bs
+            and self.query_start_loc_list[bs - 1].shape[0] == bs + 1
+        ):
+            return None
+        if self.request_units_list and self._request_ids.write is not None:
+            return None
+        if mamba_track_indices is not None and not (
+            self._state_ids.write is None
+            and self._state_ids.read_v2p is None
+            and self.mamba_track_indices_buf is not None
+            and mamba_track_indices.dtype == self.mamba_track_indices_buf.dtype
+            and mamba_track_indices.shape[0] >= bs
+        ):
+            return None
+        if forward_mode.is_decode_or_idle():
+            return 1
+        if forward_mode.is_target_verify() and ragged_verify_layout is None:
+            # The reference takes the live rows' spacing from the cached arange
+            # and the padded rows' from the verify input: fused when they agree.
+            tokens = getattr(self, "_verify_graph_tokens", None)
+            if spec_info is not None and spec_info.draft_token_num == tokens:
+                return tokens
+        return None
+
+    def _check_fused_replay_metadata(
+        self,
+        bs: int,
+        req_pool_indices: torch.Tensor,
+        num_padding: int,
+        tokens_per_request: int,
+        mamba_track_indices: Optional[torch.Tensor],
+    ) -> None:
+        """SGLANG_SPEC_STEP_CHECK: the buffers `fused_replay_metadata` filled
+        against the reference chain's values. Syncs; a debugging aid."""
+        valid = bs - num_padding
+        req = req_pool_indices[:bs]
+        want_state = self._translate_mamba_indices(
+            self.req_to_token_pool.get_mamba_indices(req)
+        ).to(torch.int32)
+        want_state[valid:] = -1
+        want_qsl = (
+            torch.arange(bs + 1, device=self.device).clamp(max=valid)
+            * tokens_per_request
+        ).to(torch.int32)
+        pairs = [
+            ("state indices", self.state_indices_list[bs - 1][:bs], want_state),
+            ("query_start_loc", self.query_start_loc_list[bs - 1], want_qsl),
+        ]
+        if self.request_rows_list:
+            pairs.append(("request rows", self.request_rows_list[bs - 1], req))
+        if self.request_units_list:
+            want_units = req.to(torch.int32)
+            want_units[valid:] = -1
+            pairs.append(("request units", self.request_units_list[bs - 1], want_units))
+        if mamba_track_indices is not None:
+            pairs.append(
+                (
+                    "track slots",
+                    self.mamba_track_indices_buf[:bs],
+                    self._translate_mamba_indices(mamba_track_indices[:bs]),
+                )
+            )
+        for name, got, want in pairs:
+            if got.dtype != want.dtype or not torch.equal(got, want):
+                raise RuntimeError(
+                    f"SGLANG_SPEC_STEP_CHECK: fused replay metadata differs in "
+                    f"{name}: {got.tolist()} != {want.tolist()}"
+                )
+        MambaAttnBackendBase._fused_replay_metadata_checks += 1
+        if MambaAttnBackendBase._fused_replay_metadata_checks in (1, 100, 1000, 10000):
+            logger.info(
+                "SGLANG_SPEC_STEP_CHECK: %d fused replay metadata refills matched "
+                "the reference chain",
+                MambaAttnBackendBase._fused_replay_metadata_checks,
+            )
+
     def _replay_metadata(
         self,
         bs: int,
@@ -1126,7 +1227,50 @@ class MambaAttnBackendBase(AttentionBackend):
                     seq_lens_cpu == self._graph_seq_len_fill_value
                 )
         num_padding = int(num_padding)
-        if self._fused_state_indices_ok and self.replayssm_write_pos_list is None:
+        tokens_per_request = self._fused_replay_metadata_tokens(
+            bs,
+            req_pool_indices,
+            forward_mode,
+            spec_info,
+            mamba_track_indices,
+            ragged_verify_layout,
+        )
+        fused_metadata = tokens_per_request is not None
+        if fused_metadata:
+            # SGLANG_OPT_FUSED_REPLAY_METADATA: the launch below also fills the
+            # track slots, query_start_loc and the request source, which the
+            # reference chain refills with one or two ops each further down.
+            track_buf = None
+            if mamba_track_indices is not None:
+                track_buf = self.mamba_track_indices_buf[:bs]
+            request_rows = request_units = verify_scratch_rows = None
+            if self.request_rows_list:
+                request_rows = self.request_rows_list[bs - 1]
+            if self.request_units_list:
+                request_units = self.request_units_list[bs - 1]
+            mamba_indices = fused_replay_metadata(
+                req_pool_indices=req_pool_indices,
+                mamba_index_mapping=self.req_to_token_pool.req_index_to_mamba_index_mapping,
+                out_state_indices=self.state_indices_list[bs - 1],
+                valid_bs=bs - num_padding,
+                total_bs=bs,
+                query_start_loc=self.query_start_loc_list[bs - 1],
+                tokens_per_request=tokens_per_request,
+                v2p=self._state_ids.read_v2p,
+                request_rows=request_rows,
+                request_units=request_units,
+                track_indices=mamba_track_indices,
+                out_track_indices=self.mamba_track_indices_buf,
+            )
+            if _SPEC_STEP_CHECK:
+                self._check_fused_replay_metadata(
+                    bs,
+                    req_pool_indices,
+                    num_padding,
+                    tokens_per_request,
+                    mamba_track_indices,
+                )
+        elif self._fused_state_indices_ok and self.replayssm_write_pos_list is None:
             # Single-launch fast path: mapping gather + padding sentinel + store
             # into the static buffer, plus zeroing padded req_pool_indices rows —
             # bit-identical to the reference chain below.
@@ -1162,8 +1306,9 @@ class MambaAttnBackendBase(AttentionBackend):
         # track-save reads it, leaving the handed-in InputBuffer slot read-only.
         # Hand out only the refreshed [:bs] prefix — Mamba2's track-save slices
         # [-num_decodes:], which on the full max_bs buffer binds the stale tail.
-        track_buf = None
-        if mamba_track_indices is not None:
+        if not fused_metadata:
+            track_buf = None
+        if mamba_track_indices is not None and not fused_metadata:
             assert len(mamba_track_indices) >= bs, (
                 f"{len(mamba_track_indices)=} < {bs=}"
             )
@@ -1234,7 +1379,9 @@ class MambaAttnBackendBase(AttentionBackend):
                         new_vals[inv] = next_for_valid.to(write_pos_buf.dtype)
                         write_pos_buf[uniq_slots] = new_vals
         is_target_verify = forward_mode.is_target_verify()
-        if forward_mode.is_decode_or_idle():
+        if fused_metadata:
+            pass
+        elif forward_mode.is_decode_or_idle():
             if num_padding == 0:
                 self.query_start_loc_list[bs - 1].copy_(
                     self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
@@ -1272,9 +1419,10 @@ class MambaAttnBackendBase(AttentionBackend):
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
         qsl_buf = self.query_start_loc_list[bs - 1]
-        request_rows, request_units, verify_scratch_rows = self._fill_request_source(
-            bs, req_pool_indices, num_padding
-        )
+        if not fused_metadata:
+            request_rows, request_units, verify_scratch_rows = (
+                self._fill_request_source(bs, req_pool_indices, num_padding)
+            )
 
         if is_target_verify and self.topk > 1:
             if (
