@@ -2096,7 +2096,7 @@ class Envs:
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(_nv_mega_default)
     # Let an unchanged top-k-1 EAGLE round read the previous round's top-1 and hidden
     # rows where the draft-extend graph left them instead of relaying copies.
-    SGLANG_OPT_SPEC_RELAY_IN_PLACE = EnvBool(_nv_mega_default)
+    SGLANG_OPT_SPEC_RELAY_IN_PLACE = EnvBool(_with_amd_spec_step(_nv_mega_default))
     # Once the scheduler's event loop starts, serve EnvField reads from a memo
     # (freeze_env_reads). Opt-in: torch.compile traces EnvField.get, so a function
     # compiled before the freeze and called outside graph replay recompiles once at
@@ -2109,7 +2109,7 @@ class Envs:
     # inputs are unchanged, and skip the replay-time input_ids / positions copies that the
     # same-stream pre-planned load_batch already made.
     SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS = EnvBool(
-        _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION)
+        _with_amd_spec_step(_with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION))
     )
     # The post-verify graphs' per-round input load as one small_field_copy launch that also
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
