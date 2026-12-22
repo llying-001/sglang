@@ -1,6 +1,7 @@
 """Fused FP8 KV write of MHATokenToKVPool.set_kv_buffer (SGLANG_ENABLE_FUSED_FP8_KV_STORE):
 the cache bytes must equal the unfused path (K / V cast with .to(fp8) + store_cache),
-including store_cache's skip of the reserved CUDA-graph padding slot 0."""
+including store_cache's skip of the reserved CUDA-graph padding slot 0, for values inside the
+FP8 range; finite values beyond it saturate (the unfused cast gives NaN)."""
 
 import pytest
 import torch
@@ -90,3 +91,15 @@ def test_applies_only_to_plain_fp8_rows() -> None:
     pool = _Pool()
     pool.use_hnd = True
     assert not mp._fp8_store_kv_applies(pool, k, v)
+
+
+def test_out_of_range_values_saturate() -> None:
+    # Finite values beyond the FP8 range saturate to +-448 (the unfused .to(fp8) gives NaN).
+    vals = torch.tensor([300.0, 448.0, 449.0, 500.0, 1e4, -500.0, -1e4], device="cuda")
+    n = vals.numel()
+    k = torch.zeros(n, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
+    k[:, 0, 0] = vals.bfloat16()
+    kf, _ = _fused(k, k.clone(), torch.arange(1, n + 1, device="cuda"))
+    got = kf.view(FP8)[1 : n + 1, 0, 0].float()
+    expect = vals.bfloat16().float().clamp(-448.0, 448.0).to(FP8).float()
+    assert torch.equal(got, expect)

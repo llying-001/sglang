@@ -30,7 +30,8 @@ def _gemma_rms(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 def _weights(seed: int):
     g = torch.Generator(device="cuda").manual_seed(seed)
     ge = (torch.randn(H, device="cuda", generator=g) * 0.1).bfloat16()
-    gh = (torch.randn(H, device="cuda", generator=g) * 0.1).bfloat16()
+    # the hidden norm spans all HC streams of a token: its weight has HC * H entries
+    gh = (torch.randn(HC * H, device="cuda", generator=g) * 0.1).bfloat16()
     we = (torch.randn(H, H, device="cuda", generator=g) * H**-0.5).bfloat16()
     wh = (torch.randn(H, H, device="cuda", generator=g) * H**-0.5).bfloat16()
     return ge, gh, we, wh
@@ -45,12 +46,12 @@ def test_fused_input_proj_matches_reference(t: int) -> None:
     xh = torch.randn(t, HC * H, device="cuda", generator=g).bfloat16()
 
     ref_e = _gemma_rms(xe, ge) @ we.float().t()
-    ref_h = _gemma_rms(xh.view(t * HC, H), gh) @ wh.float().t()
+    ref_h = _gemma_rms(xh, gh).view(t * HC, H) @ wh.float().t()
     ref = (ref_h.view(t, HC, H) + ref_e[:, None, :]).view(t, HC * H)
 
     # the unfused bf16 path, for the error budget
     old_e = F.linear(_gemma_rms(xe, ge).bfloat16(), we)
-    old_h = F.linear(_gemma_rms(xh.view(t * HC, H), gh).bfloat16(), wh)
+    old_h = F.linear(_gemma_rms(xh, gh).bfloat16().view(t * HC, H), wh)
     old = (old_h.view(t, HC, H) + old_e[:, None, :]).view(t, HC * H)
 
     out = mtp_fused_norm_linear(xe, xh, ge, gh, we, wh, EPS, EPS, HC)
@@ -58,6 +59,14 @@ def test_fused_input_proj_matches_reference(t: int) -> None:
     err_new = ((out.float() - ref).abs().max() / scale).item()
     err_old = ((old.float() - ref).abs().max() / scale).item()
     assert err_new <= 1.25 * err_old + 1e-3, (err_new, err_old)
+
+
+def test_fused_input_proj_rejects_wrong_weight_shapes() -> None:
+    ge, gh, we, wh = _weights(0)
+    xe = torch.randn(4, H, device="cuda").bfloat16()
+    xh = torch.randn(4, HC * H, device="cuda").bfloat16()
+    with pytest.raises(AssertionError):
+        mtp_fused_norm_linear(xe, xh, ge, gh[:H], we, wh, EPS, EPS, HC)
 
 
 def test_fused_input_proj_shape_guard() -> None:
