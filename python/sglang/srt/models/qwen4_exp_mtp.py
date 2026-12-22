@@ -29,6 +29,32 @@ from sglang.srt.utils import get_bool_env_var, is_npu
 logger = logging.getLogger(__name__)
 
 _OPT_MTP_LINEAR = get_bool_env_var("SGLANG_QWEN38_OPT_MTP_LINEAR")
+# Token embedding of the draft as a row gather: aten index_select on the 248320 x 2560
+# table loops over the indices inside each thread (about 0.5 us per token).
+_OPT_MTP_EMBED = get_bool_env_var("SGLANG_QWEN38_OPT_MTP_EMBED")
+
+
+@triton.jit
+def _embed_rows_kernel(
+    ids_ptr, weight_ptr, out_ptr, stride_w, stride_out, H: tl.constexpr, BLOCK: tl.constexpr
+):
+    t = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < H
+    row = tl.load(ids_ptr + t).to(tl.int64)
+    vals = tl.load(weight_ptr + row * stride_w + cols, mask=mask)
+    tl.store(out_ptr + t.to(tl.int64) * stride_out + cols, vals, mask=mask)
+
+
+def _embed_rows(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    num, hidden = ids.numel(), weight.shape[1]
+    out = torch.empty((num, hidden), dtype=weight.dtype, device=weight.device)
+    if num:
+        block = 1024
+        _embed_rows_kernel[(num, triton.cdiv(hidden, block))](
+            ids, weight, out, weight.stride(0), out.stride(0), H=hidden, BLOCK=block
+        )
+    return out
 
 
 @triton.jit
@@ -391,7 +417,19 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 input_ids[last_indices]
             )
         if input_embeds is None:
-            input_embeds = self.model.embed_tokens(input_ids)
+            embed = self.model.embed_tokens
+            if (
+                _OPT_MTP_EMBED
+                and getattr(embed, "tp_size", 1) == 1
+                and type(getattr(embed, "quant_method", None)).__name__
+                == "UnquantizedEmbeddingMethod"
+                and input_ids.dim() == 1
+                and embed.weight.is_cuda
+                and embed.weight.stride(1) == 1
+            ):
+                input_embeds = _embed_rows(embed.weight, input_ids)
+            else:
+                input_embeds = embed(input_ids)
         return input_embeds
 
     def _set_hc_logits_hidden_states(
