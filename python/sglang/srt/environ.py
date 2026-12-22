@@ -1246,6 +1246,12 @@ class Envs:
     # once, with the next sublayer's per-branch norm fused, instead of the per-row
     # JIT combine plus a separate norm; ~1 bf16 ulp from unfused.
     SGLANG_ROCM_HC_PREFILL_COMBINE = EnvBool(False)
+    # gfx1250 HC prefill mix path, >= 3000 rows: the up projection as a persistent
+    # Gluon kernel that keeps its w_up slice in LDS (the Triton kernel re-reads it
+    # for every 64-row block) and emits the inject dots for
+    # SGLANG_ROCM_HC_PREFILL_COMBINE at no extra cost; ~1 bf16 ulp from the Triton
+    # kernel.
+    SGLANG_ROCM_HC_PREFILL_GLUON_UP = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.
