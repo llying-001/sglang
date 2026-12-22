@@ -468,9 +468,14 @@ def hc_mix_prefill_supported(
 
 
 _MIX_UP_INJ = 2
+# The Gluon up kernel splits rows over ~256 / (hs / 64) programs per column block;
+# MI455X: slower than the Triton kernel at 2048 rows, faster from 3001.
+_GLUON_UP_MIN_ROWS = 3000
 
 
-def _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs, inject_weight=None):
+def _hc_mix_up_gfx1250(
+    lowrank_act, w_up, x, out, hc, hs, inject_weight=None, gluon_up=False
+):
     rows, lowrank = lowrank_act.shape
     block_m, block_j = 64, 64
     parts = None
@@ -478,6 +483,14 @@ def _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs, inject_weight=None):
         parts = torch.empty(
             (hs // block_j, rows, hc), dtype=torch.float32, device=x.device
         )
+    if gluon_up and rows >= _GLUON_UP_MIN_ROWS:
+        from sglang.kernels.ops.gemm import hc_mix_gluon
+
+        if hc_mix_gluon.up_prefill_supported(lowrank_act, w_up, x, hc, hs):
+            hc_mix_gluon.launch_up_prefill(
+                lowrank_act, w_up, x, out, hc, hs, inject_weight, parts
+            )
+            return parts
     _hc_mix_up_branches_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
         lowrank_act,
         w_up,
@@ -521,26 +534,35 @@ def hc_mix_prefill_inject(
     inject_weight: torch.Tensor,
     hc: int,
     hs: int,
+    gluon_up: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``hc_mix_prefill`` (gfx1250) plus the combine's inject dots per 64-column
     block of the up kernel, [hs // 64, rows, hc] fp32, for ``hc_combine_parts``."""
     lowrank_act = F.silu(F.linear(x, w_down).mul_(1.0 / hc))
     out = torch.empty((x.shape[0], hs), dtype=x.dtype, device=x.device)
-    parts = _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs, inject_weight)
+    parts = _hc_mix_up_gfx1250(
+        lowrank_act, w_up, x, out, hc, hs, inject_weight, gluon_up
+    )
     return out, parts
 
 
 def hc_mix_prefill(
-    x: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor, hc: int, hs: int
+    x: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    hc: int,
+    hs: int,
+    gluon_up: bool = False,
 ) -> torch.Tensor:
-    """``GatedResidual._mix_compute`` for prefill-sized row counts."""
+    """``GatedResidual._mix_compute`` for prefill-sized row counts. ``gluon_up``:
+    on gfx1250, the persistent Gluon up kernel where it applies."""
     lowrank_act = F.silu(F.linear(x, w_down).mul_(1.0 / hc))
     rows = x.shape[0]
     lowrank = w_down.shape[0]
     out = torch.empty((rows, hs), dtype=x.dtype, device=x.device)
     if _is_gfx1250():
         # 274 vs 343 us for torch.compile at 16384 rows (K=10240, R=320) on MI455.
-        _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs)
+        _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs, gluon_up=gluon_up)
         return out
     block_m, block_j = 64, 64
     _hc_mix_up_kernel[(triton.cdiv(rows, block_m), hs // block_j)](

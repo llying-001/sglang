@@ -791,6 +791,7 @@ class GatedResidual(nn.Module):
                 self.hidden_size,
             )
         ):
+            gluon_up = envs.SGLANG_ROCM_HC_PREFILL_GLUON_UP.get()
             if (
                 self._use_combine
                 and envs.SGLANG_ROCM_HC_PREFILL_COMBINE.get()
@@ -808,6 +809,7 @@ class GatedResidual(nn.Module):
                     self.block_inject_weight.weight,
                     self.hc_count,
                     self.hidden_size,
+                    gluon_up,
                 )
                 mixed_input = mixed_input.to(self.params_dtype)
             else:
@@ -817,6 +819,7 @@ class GatedResidual(nn.Module):
                     self.input_mix_weight_up.weight,
                     self.hc_count,
                     self.hidden_size,
+                    gluon_up,
                 ).to(self.params_dtype)
         else:
             mixed_input = self._mix_compute(
