@@ -648,10 +648,11 @@ def fused_state_pairs_scatter_with_mask(
             and _entry_contiguous(src, 3)
         ):
             return False
+    # Track rows read the source-row table at their own request index.
+    if n2 and n2 != n1 and src_indices_raw is not None:
+        return False
     if n1 + n2 == 0:
         return True
-    if n1 and n2 and n2 != n1 and src_indices_raw is not None:
-        return False
 
     BLOCK_SIZE = 1024
     args, elems = [], []
@@ -988,7 +989,8 @@ def fused_conv_window_sets_scatter(
         and dst_indices_raw.shape[0] == n1
         and (not n2 or dst_indices2_raw.shape[0] == n2)
         and (src_indices_raw is None or src_indices_raw.shape[0] == n1)
-        and not (n1 and n2 and n2 != n1 and src_indices_raw is not None)
+        # Track rows read the source-row table at their own request index.
+        and not (n2 and n2 != n1 and src_indices_raw is not None)
         and dst.is_cuda
         and src.device == dst.device
         and all(t.device == dst.device for t in indices)

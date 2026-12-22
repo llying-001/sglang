@@ -166,6 +166,15 @@ def test_fallback_without_launch():
             track_steps[:2],
             src,
         ),  # track len != rows with src rows
+        (
+            conv,
+            window,
+            rows[:0],
+            steps[:0],
+            track_rows,
+            track_steps,
+            src[:0],
+        ),  # track rows but no commit rows, with src rows
         (conv, window, rows, steps, None, None, src[:2]),  # src rows length
         (
             conv.transpose(2, 3),
