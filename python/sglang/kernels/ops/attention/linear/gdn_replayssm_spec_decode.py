@@ -47,6 +47,7 @@ import triton.language as tl
 
 from sglang.kernels.numerics import mul_rn_f32
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
 
 _IS_GFX95 = is_gfx95_supported()
@@ -73,8 +74,31 @@ def _sm_count(device_index: int) -> int:
 
 @functools.lru_cache(maxsize=8)
 def _bitwise_checked_arch(device_index: int) -> bool:
-    # Checked bit for bit against the stock commit on SM 10.x only; tl.dot lowers per arch.
+    # Checked bit for bit against the stock commit on SM 10.x and gfx1250 only; tl.dot
+    # lowers per arch.
+    if torch.version.hip is not None:
+        props = torch.cuda.get_device_properties(device_index)
+        return props.gcnArchName.split(":")[0] == "gfx1250"
     return torch.cuda.get_device_capability(device_index)[0] == 10
+
+
+_HIP: tl.constexpr = tl.constexpr(torch.version.hip is not None)
+
+
+@triton.jit
+def _mul_rn(x, y):
+    # numerics.mul_rn_f32 is PTX; on AMD the same uncontracted, round-to-nearest multiply.
+    if _HIP:
+        return tl.inline_asm_elementwise(
+            asm="v_mul_f32 $0, $1, $2",
+            constraints="=v,v,v",
+            args=[x, y],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        return mul_rn_f32(x, y)
 
 
 def _use_tiled_commit(
@@ -89,7 +113,7 @@ def _use_tiled_commit(
         # FP32 state keeps the stock commit (the tiled fold differs there by an ULP).
         checkpoint_state.dtype in (torch.bfloat16, torch.float16)
         and d_cache.is_cuda
-        and torch.version.hip is None
+        and (torch.version.hip is None or envs.SGLANG_ROCM_GDN_TILED_COMMIT.get())
         and _bitwise_checked_arch(d_cache.device.index)
         # The stock no-track fold is an FMA only through Triton's FP fusion.
         and triton.knobs.language.default_fp_fusion
@@ -932,7 +956,7 @@ def _compact_commit_tile(
     # contracts the fold's product/add.
     if SEPARATE_MUL:
         combined = (
-            mul_rn_f32(
+            _mul_rn(
                 old_state.to(tl.float32),
                 tl.zeros_like(active_delta) + tl.exp(active_total),
             )
