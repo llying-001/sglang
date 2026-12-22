@@ -1,7 +1,6 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
 import functools
-import os
 from typing import Optional
 
 import torch
@@ -12,6 +11,7 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -690,7 +690,7 @@ _RETUNED_DECODE_CONFIG = (32, 512, 4, 3)
 
 
 def _sparse_decode_retuned() -> bool:
-    return os.environ.get("SGLANG_QWEN38_OPT_SPARSE_DECODE", "0") == "1"
+    return envs.SGLANG_QWEN38_OPT_SPARSE_DECODE.get()
 
 
 _BLOCK_RATIO = 4
@@ -698,7 +698,7 @@ _BLOCK_RATIO = 4
 
 def qsa_block_rows_enabled() -> bool:
     return (
-        os.environ.get("SGLANG_QWEN38_OPT_SPARSE_BLOCKS", "0") == "1"
+        envs.SGLANG_QWEN38_OPT_SPARSE_BLOCKS.get()
         and _block_rows_reach_splitk()
     )
 
@@ -708,7 +708,6 @@ def _block_rows_reach_splitk() -> bool:
     # Block rows are understood only by sparse_gqa_decode_splitk_triton: the decode
     # the backend takes on HIP with SGLANG_QSA_HIP_SPLITK_DECODE, unless the fused
     # FlyDSL decode (gfx950) applies first.
-    from sglang.srt.environ import envs
     from sglang.srt.utils.device import is_gfx95_supported, is_hip
 
     return is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get() and not is_gfx95_supported()
@@ -1429,7 +1428,7 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
 
 
 def qsa_mtp_fused_enabled() -> bool:
-    return os.environ.get("SGLANG_QWEN38_OPT_QSA_INDEXER", "0") == "1"
+    return envs.SGLANG_QWEN38_OPT_QSA_INDEXER.get()
 
 
 @triton.jit

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -54,7 +54,7 @@ _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 
 
 def _prep_compress_enabled() -> bool:
-    return os.environ.get("SGLANG_QWEN38_OPT_QSA_INDEXER", "0") == "1"
+    return envs.SGLANG_QWEN38_OPT_QSA_INDEXER.get()
 
 
 
@@ -67,7 +67,7 @@ def _decode_rows_per_request(
     if is_target_verify:
         return int(forward_batch.spec_info.draft_token_num)
     # Draft extend fills num_tokens_per_req rows per request, as VERIFY does.
-    if is_draft_extend and os.environ.get("SGLANG_QWEN38_OPT_QSA_INDEXER", "0") == "1":
+    if is_draft_extend and _prep_compress_enabled():
         return int(getattr(forward_batch.spec_info, "num_tokens_per_req", 1) or 1)
     return 1
 
