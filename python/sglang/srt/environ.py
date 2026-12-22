@@ -1486,10 +1486,6 @@ class Envs:
     # (fla/chunk_delta_h.py) at the tile measured fastest there instead of the
     # SGLANG_GDN_CHUNK_H_* defaults (BV 32). Bitwise-equal output.
     SGLANG_ROCM_GDN_CHUNK_H_TUNED = EnvBool(False)
-    # GDN chunked prefill on gfx1250: an h-recurrence kernel that loads chunk
-    # t + 1's operands during step t (fla/chunk_delta_h.py, K = 128, scalar gate).
-    # Bitwise-equal output; takes precedence over SGLANG_ROCM_GDN_CHUNK_H_TUNED.
-    SGLANG_ROCM_GDN_CHUNK_H_PREFETCH = EnvBool(False)
     # GDN chunked prefill on gfx1250: the Triton extend with the h recurrence and
     # chunk_fwd_o merged into one kernel (layers/attention/linear/kernels/
     # gdn_gfx1250.py), so v_new and the per-chunk states h (unless radix tracking
