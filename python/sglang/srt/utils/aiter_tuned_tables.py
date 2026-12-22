@@ -52,7 +52,11 @@ class AiterTable(msgspec.Struct, frozen=True):
 
 
 # In-tree CSVs that apply only with their switch on: file name -> srt/environ.py switch.
-GATED_CSVS = {"qwen38_lm_head_decode.csv": "SGLANG_AITER_INTREE_LMHEAD_DECODE_ROWS"}
+GATED_CSVS = {
+    "qwen38_lm_head_decode.csv": "SGLANG_AITER_INTREE_LMHEAD_DECODE_ROWS",
+    "qwen38_prefill_buckets.csv": "SGLANG_AITER_INTREE_PREFILL_FP8_BUCKET_ROWS",
+    "qwen38_prefill_router.csv": "SGLANG_AITER_INTREE_PREFILL_ROUTER_ROWS",
+}
 
 
 def _csv_enabled(name: str) -> bool:
