@@ -422,6 +422,12 @@ class Envs:
     # into the output rows; drops 5 small kernels per row chunk (14 chunks per
     # layer at 16K). Same kernels on the same values: bit-identical.
     SGLANG_ROCM_QSA_PREFILL_TOPK_GLUE = EnvBool(False)
+    # QSA indexer prefill scoring with request-relative logits
+    # (triton_qsa_mqa_prefill_relative): 8 warps, one stage, and up to 8 key
+    # tiles per program (the q tile loaded once per program) while the grid
+    # keeps at least 7/4 programs per multiprocessor. Same per-tile math:
+    # bit-identical; about 1.6x on the scoring kernel at 16K on 96K.
+    SGLANG_ROCM_QSA_MQA_PREFILL_TILES = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

@@ -13,12 +13,15 @@ a CUDA graph.
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
+
+from sglang.srt.environ import envs
 
 
 @triton.jit
@@ -195,8 +198,20 @@ def _qsa_mqa_decode_kernel(
 # (BLOCK_M query rows at four heads, BLOCK_N keys, num_warps) of the prefill
 # kernel; fastest on MI455X (gfx1250) for 640-2560 rows over 12K-50K keys.
 _PREFILL_CONFIG = (32, 128, 4)
+# SGLANG_ROCM_QSA_MQA_PREFILL_TILES (relative scoring): the config, the most key
+# tiles per program, and the fewest programs per multiprocessor the doubling of
+# tiles per program keeps (measured on MI455X: 1152 rows x 224 tiles -> 8 tiles
+# per program, 256 x 224 -> 4, 64 x 224 and 1024 x 16 -> 1).
+_PREFILL_TILES_CONFIG = (32, 128, 8)
+_PREFILL_TILES_MAX = 8
+_PREFILL_TILES_MIN_PROGRAMS_PER_SM = 7 / 4
 # Keys per decode program.
 _DECODE_BLOCK_N = 64
+
+
+@functools.lru_cache(maxsize=None)
+def _num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 def _check_operands(q: torch.Tensor, k: torch.Tensor) -> None:
@@ -223,12 +238,27 @@ def _launch_prefill(
 ) -> None:
     rows, heads, head_dim = q.shape
     keys = k.shape[0]
-    block_m, block_n, num_warps = _PREFILL_CONFIG
+    tiles = relative and envs.SGLANG_ROCM_QSA_MQA_PREFILL_TILES.get()
+    block_m, block_n, num_warps = _PREFILL_TILES_CONFIG if tiles else _PREFILL_CONFIG
     block_m = max(1, block_m * 4 // max(heads, 1))
     if heads & (heads - 1) or block_m * heads < 16:
         raise ValueError(f"Triton QSA prefill needs power-of-two heads, got {heads}")
     columns = logits.shape[1]
-    grid = (triton.cdiv(rows, block_m), triton.cdiv(columns, block_n))
+    grid_m = triton.cdiv(rows, block_m)
+    column_tiles = triton.cdiv(columns, block_n)
+    per_program = 1
+    extra = {}
+    if tiles:
+        min_programs = _PREFILL_TILES_MIN_PROGRAMS_PER_SM * _num_sms(q.device.index)
+        while (
+            per_program < _PREFILL_TILES_MAX
+            and grid_m * triton.cdiv(column_tiles, 2 * per_program) >= min_programs
+        ):
+            per_program *= 2
+        extra["num_stages"] = 1
+    # The relative kernel strides its program over the key tiles; the other
+    # mode takes one tile per program.
+    grid = (grid_m, triton.cdiv(column_tiles, per_program))
     _qsa_mqa_prefill_kernel[grid](
         q.contiguous(),
         k[:, 0].contiguous(),
@@ -245,6 +275,7 @@ def _launch_prefill(
         BLOCK_N=block_n,
         RELATIVE=relative,
         num_warps=num_warps,
+        **extra,
     )
 
 
