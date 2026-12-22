@@ -82,7 +82,9 @@ def _sparse_prefill_tdm_kernel(
         kv_len = gl.load(kv_lens + batch)
         visible = query_relative + kv_len - (q_end - q_start) + 1
         row_topk = gl.minimum(topk, visible)
-        n_tiles = (row_topk + BLOCK_N - 1) // BLOCK_N
+        # int32 whatever the dtype of cu_q / kv_lens: buffer_load offsets
+        # derive from the tile index.
+        n_tiles = ((row_topk + BLOCK_N - 1) // BLOCK_N).to(gl.int32)
 
         offs_h = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, q_layout))
         offs_d = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, q_layout))
