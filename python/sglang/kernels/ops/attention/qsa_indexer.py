@@ -82,6 +82,22 @@ def _jit_qsa_indexer_fused_module(
     )
 
 
+@cache_once
+def _jit_qsa_indexer_fused_v2_module(
+    dtype: torch.dtype, out_dtype: torch.dtype, head_dim: int, is_neox_style: bool
+) -> Module:
+    """``qsa_index_prep_compress_v2_kernel``, one specialisation."""
+    args = make_cpp_args(
+        dtype, out_dtype, head_dim, is_neox_style, is_arch_support_pdl()
+    )
+    return load_jit(
+        "qsa_indexer_fused_v2",
+        *args,
+        cuda_files=["attention/qsa_indexer.cuh"],
+        cuda_wrappers=[("prep_compress", f"qsa_index_prep_compress<{args}, true>")],
+    )
+
+
 def qsa_index_q_prep_compress(
     qk: torch.Tensor,
     positions: torch.Tensor,
@@ -104,12 +120,14 @@ def qsa_index_q_prep_compress(
     compress_ratio: int,
     k_eps: float,
     rows_per_cta: int,
+    v2: bool = False,
 ) -> torch.Tensor:
     """``qsa_index_q_norm_rope_store`` followed by ``qsa_index_k_compress_store``
     in one launch, for graph decode rows where row t owns group t
     (``group_locs`` / ``write_locs`` have one entry per token). A CTA takes
     ``rows_per_cta`` consecutive rows: every row of a request, so a group never
-    reads a ring entry another CTA writes in the same launch."""
+    reads a ring entry another CTA writes in the same launch. ``v2`` compresses
+    on warps of its own without a block barrier (bit-identical outputs)."""
     num_tokens = qk.shape[0]
     head_dim = q_weight.shape[0]
     if positions.ndim == 1:
@@ -117,7 +135,9 @@ def qsa_index_q_prep_compress(
     q_out = torch.empty(
         (num_tokens, q_heads_padded, head_dim), dtype=out_dtype, device=qk.device
     )
-    module = _jit_qsa_indexer_fused_module(qk.dtype, out_dtype, head_dim, is_neox_style)
+    module = (_jit_qsa_indexer_fused_v2_module if v2 else _jit_qsa_indexer_fused_module)(
+        qk.dtype, out_dtype, head_dim, is_neox_style
+    )
     module.prep_compress(
         qk,
         q_out,

@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -505,6 +506,7 @@ class QSAIndexer(MultiPlatformOp):
             self.compress_ratio,
             self.k_layernorm.variance_epsilon,
             rows_per_cta,
+            v2=envs.SGLANG_ROCM_QSA_PREP_COMPRESS_V2.get(),
         )
         return q, None
 

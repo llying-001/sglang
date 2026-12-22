@@ -494,6 +494,152 @@ __global__ __launch_bounds__(512) void qsa_index_prep_compress_kernel(
 }
 
 /**
+ * \brief `qsa_index_prep_compress_kernel` with the compression on warps of its own.
+ *
+ * Warps [0, 4 * rows_per_cta) run the q prep and ring stores exactly as there. Warp
+ * 4 * rows_per_cta + j compresses group row0 + j concurrently, with no block barrier:
+ * a member slot that a row of this CTA stores in this launch is read from that row's
+ * raw K in `qk` (the bits the ring store writes), any other from the ring, which no
+ * CTA of this launch writes; the group-start RoPE coordinates likewise. All loads
+ * that do not depend on each other are issued up front, so the critical path is
+ * group_locs -> ring rows / coordinates -> cos/sin instead of the q prep followed
+ * by that chain. Same arithmetic in the same order: outputs are bit-identical.
+ */
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
+__global__ __launch_bounds__(640) void qsa_index_prep_compress_v2_kernel(
+    const QsaIndexPrepCompressParams __grid_constant__ params) {
+  using namespace device;
+  constexpr int kPerLane = kHeadDim / kWarpThreads;
+  using vec_t = AlignedVector<T, kPerLane>;
+  using out_vec_t = AlignedVector<TOut, kPerLane>;
+  const uint32_t warp_all = threadIdx.x / kWarpThreads;
+  const uint32_t lane = threadIdx.x % kWarpThreads;
+  const int32_t rows_per_cta = params.rows_per_cta;
+  const int32_t row0 = static_cast<int32_t>(blockIdx.x) * rows_per_cta;
+  __shared__ T smem_rows[20][kHeadDim];
+
+  device::PDLWaitPrimary<kUsePDL>();
+
+  const QsaIndexQPrepParams& qp = params.prep;
+  if (static_cast<int32_t>(warp_all) < 4 * rows_per_cta) {
+    const uint32_t warp = warp_all % 4;
+    const int32_t token = row0 + static_cast<int32_t>(warp_all / 4);
+    if (token < params.num_tokens) {
+      const int64_t qk_row = static_cast<int64_t>(token) * (qp.num_q_heads + 1) * kHeadDim;
+      const int64_t loc = qp.cache_loc[token];
+      int64_t pos[3];
+#pragma unroll
+      for (int a = 0; a < 3; ++a) {
+        const int64_t ax = a < qp.num_axes ? a : 0;
+        pos[a] = qp.positions[ax * qp.positions_stride + token];
+      }
+      for (int32_t h = static_cast<int32_t>(warp); h < qp.q_heads_padded; h += 4) {
+        TOut* out_row =
+            static_cast<TOut*>(qp.q_out) + (static_cast<int64_t>(token) * qp.q_heads_padded + h) * kHeadDim;
+        if (h < qp.num_q_heads) {
+          const T* x_row = static_cast<const T*>(qp.qk) + qk_row + h * kHeadDim;
+          qsa_gemma_norm_row<T, kHeadDim>(x_row, static_cast<const T*>(qp.weight), qp.eps, smem_rows[warp_all]);
+          qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
+              smem_rows[warp_all], out_row, qp.cos_sin_cache, qp.axis_map, pos, qp.rotary_dim);
+        } else {
+          out_vec_t zv;
+          zv.fill(DTypeTrait<TOut>::from(0.0f));
+          zv.store(out_row, lane);  // offset is in vector units
+        }
+      }
+      if (warp == 0) {
+        vec_t kv;
+        kv.load(static_cast<const T*>(qp.qk) + qk_row + qp.num_q_heads * kHeadDim, lane);
+        kv.store(static_cast<T*>(qp.key_state_buffer) + loc * kHeadDim, lane);
+      }
+      if (warp == 1 && lane < 3) {
+        qp.rope_position_buffer[loc * 3 + lane] = pos[lane];
+      }
+    }
+  } else {
+    const QsaIndexKCompressParams& cp = params.comp;
+    const int32_t j = static_cast<int32_t>(warp_all) - 4 * rows_per_cta;
+    const int32_t group = row0 + j;
+    if (j < rows_per_cta && group < cp.num_groups) {
+      // This CTA's ring stores of this launch: slot of row row0 + t (or -1).
+      int64_t own_loc[4];
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        own_loc[t] = (t < rows_per_cta && row0 + t < params.num_tokens) ? qp.cache_loc[row0 + t] : int64_t{-1};
+      }
+      const int32_t* locs = cp.group_locs + group * cp.compress_ratio;
+      const int32_t loc0 = locs[0];
+      const int64_t write_loc = cp.write_locs[group];
+      float mf[kPerLane];
+      float acc[kPerLane];
+      for (int32_t r = 0; r < cp.compress_ratio; ++r) {
+        const int32_t loc = locs[r];
+        const T* src = static_cast<const T*>(cp.key_state_buffer) + static_cast<int64_t>(loc) * kHeadDim;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          if (own_loc[t] == loc) {
+            src = static_cast<const T*>(qp.qk) + static_cast<int64_t>(row0 + t) * (qp.num_q_heads + 1) * kHeadDim +
+                  qp.num_q_heads * kHeadDim;
+            break;
+          }
+        }
+        vec_t v;
+        v.load(src, lane);
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+          const float f = static_cast<float>(v[i]);
+          acc[i] = (r == 0) ? f : acc[i] + f;
+        }
+      }
+      int64_t pos[3];
+      int32_t own0 = -1;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        if (own0 < 0 && own_loc[t] == loc0) own0 = t;
+      }
+#pragma unroll
+      for (int a = 0; a < 3; ++a) {
+        if (own0 >= 0) {
+          const int64_t ax = a < qp.num_axes ? a : 0;
+          pos[a] = qp.positions[ax * qp.positions_stride + row0 + own0];
+        } else {
+          pos[a] = cp.rope_position_buffer[static_cast<int64_t>(loc0) * 3 + a];
+        }
+      }
+      const float inv_ratio = 1.0f / static_cast<float>(cp.compress_ratio);
+#pragma unroll
+      for (int i = 0; i < kPerLane; ++i) {
+        const T m = DTypeTrait<T>::from(acc[i] * inv_ratio);
+        mf[i] = static_cast<float>(m);
+        smem_rows[16 + j][lane * kPerLane + i] = m;
+      }
+      __syncwarp();
+      float ss = 0.0f;
+      if (lane < kHeadDim / 8) {
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) {
+          const float f = static_cast<float>(smem_rows[16 + j][lane * 8 + jj]);
+          ss += f * f;
+        }
+      }
+      ss = warp::reduce_sum(ss);
+      const float nf = math::rsqrt(ss / kHeadDim + cp.eps);
+#pragma unroll
+      for (int i = 0; i < kPerLane; ++i) {
+        const float wf = static_cast<float>(static_cast<const T*>(cp.weight)[lane * kPerLane + i]);
+        smem_rows[16 + j][lane * kPerLane + i] = DTypeTrait<T>::from(mf[i] * nf * (1.0f + wf));
+      }
+      __syncwarp();
+      TOut* out_row = static_cast<TOut*>(cp.compressed_k_buffer) + write_loc * kHeadDim;
+      qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
+          smem_rows[16 + j], out_row, cp.cos_sin_cache, cp.axis_map, pos, cp.rotary_dim);
+    }
+  }
+
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
+/**
  * \brief Validate inputs and launch `qsa_index_q_prep_kernel` (one CTA per token).
  *
  * \tparam T         Input/ring element type: bf16_t | fp16_t.
@@ -626,11 +772,12 @@ void qsa_index_k_compress(
 }
 
 /**
- * \brief Validate inputs and launch `qsa_index_prep_compress_kernel`: the
- * arguments of `qsa_index_q_prep` and `qsa_index_k_compress` (same key-state
- * and RoPE-position buffers), one group per token, `rows_per_cta` <= 4.
+ * \brief Validate inputs and launch `qsa_index_prep_compress_kernel` (or, with
+ * kV2, `qsa_index_prep_compress_v2_kernel`): the arguments of `qsa_index_q_prep`
+ * and `qsa_index_k_compress` (same key-state and RoPE-position buffers), one
+ * group per token, `rows_per_cta` <= 4.
  */
-template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL, bool kV2 = false>
 void qsa_index_prep_compress(
     tvm::ffi::TensorView qk,
     tvm::ffi::TensorView q_out,
@@ -721,11 +868,19 @@ void qsa_index_prep_compress(
       .num_tokens = static_cast<int32_t>(num_tokens),
       .rows_per_cta = static_cast<int32_t>(rows_per_cta),
   };
-  LaunchKernel(
-      static_cast<uint32_t>(div_ceil(num_tokens, rows_per_cta)),
-      static_cast<uint32_t>(128 * rows_per_cta),
-      device.unwrap())
-      .enable_pdl(kUsePDL)(qsa_index_prep_compress_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
+  if constexpr (kV2) {
+    LaunchKernel(
+        static_cast<uint32_t>(div_ceil(num_tokens, rows_per_cta)),
+        static_cast<uint32_t>(160 * rows_per_cta),
+        device.unwrap())
+        .enable_pdl(kUsePDL)(qsa_index_prep_compress_v2_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
+  } else {
+    LaunchKernel(
+        static_cast<uint32_t>(div_ceil(num_tokens, rows_per_cta)),
+        static_cast<uint32_t>(128 * rows_per_cta),
+        device.unwrap())
+        .enable_pdl(kUsePDL)(qsa_index_prep_compress_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
+  }
 }
 
 }  // namespace sglang
