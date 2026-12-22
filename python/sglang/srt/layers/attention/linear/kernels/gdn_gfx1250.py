@@ -9,6 +9,9 @@ SGLANG_ROCM_GDN_PREFILL_FUSED_IO (with FUSED_O): q and k are l2-normalized and v
 read where the qkv split leaves them (no contiguous copies), the gates are computed
 inside the chunk-local cumsum, and o is written into the caller's output buffer.
 
+SGLANG_ROCM_GDN_PREFILL_GLUON_H_O (with FUSED_O): the h+o kernel is the Gluon one in
+gdn_gfx1250_gluon.py (not with a track snapshot, which only batch-invariant mode asks for).
+
 Decode and verify stay on the Triton kernels; batches the fused kernel does not
 cover take the stock Triton extend.
 """
@@ -216,6 +219,26 @@ def chunk_gated_delta_rule_fused_o(
     )
     del A
     A_qk = chunk_gated_qk(q, k, g, cu_seqlens, chunk_indices, CHUNK_SIZE)
+    if track_state is None and envs.SGLANG_ROCM_GDN_PREFILL_GLUON_H_O.get():
+        from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon
+
+        if gdn_gfx1250_gluon.gluon_h_o_supported(q, k, w, u, g, A_qk, initial_state, o):
+            return gdn_gfx1250_gluon.chunk_gated_delta_rule_fwd_h_o_gluon(
+                q=q,
+                k=k,
+                w=w,
+                u=u,
+                g=g,
+                A_qk=A_qk,
+                scale=k.shape[-1] ** -0.5,
+                initial_state=initial_state,
+                initial_state_indices=initial_state_indices,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                inplace_update=inplace_update,
+                save_h=save_h,
+                o=o,
+            )
     o, h = chunk_gated_delta_rule_fwd_h_o(
         q=q,
         k=k,

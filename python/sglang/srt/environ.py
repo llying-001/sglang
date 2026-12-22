@@ -1409,6 +1409,11 @@ class Envs:
     # gates inside the chunk-local cumsum, and writes o into the layer's output
     # buffer. Bitwise-equal output.
     SGLANG_ROCM_GDN_PREFILL_FUSED_IO = EnvBool(False)
+    # With SGLANG_ROCM_GDN_PREFILL_FUSED_O: the fused h+o step runs as a Gluon kernel
+    # (layers/attention/linear/kernels/gdn_gfx1250_gluon.py) that keeps the state in
+    # WMMA accumulators and streams the chunk tiles in with the tensor data mover.
+    # Bitwise-equal output.
+    SGLANG_ROCM_GDN_PREFILL_GLUON_H_O = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
