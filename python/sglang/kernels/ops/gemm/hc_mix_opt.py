@@ -37,7 +37,7 @@ import triton.language as tl
 # from 512 rows on the old path's BLAS GEMMs win (52 vs 61 us).
 MAX_ROWS = 384
 # Up to here the combine is deferred into the next stage's mix (with COMBINE_NORM). Past it
-# the deferred down kernel's LDS (137 KB) leaves two programs per WGP and its grid needs a
+# the deferred down kernel's LDS (129 KB) leaves two programs per WGP and its grid needs a
 # second wave, which costs more than the separate inject kernel (19.4 vs 18.0 us at 64 rows).
 DEFER_MAX_ROWS = 48
 
@@ -422,6 +422,11 @@ _CFG = dict(
     G_DOWN_WARPS=4,
     SPB=2,
     BLOCK_N=16,
+    # 32-wide N blocks halve the N blocks' re-reads of the residual tile (and the block output
+    # with the deferred combine); they lose at 1-3 rows and, with the deferred combine, at 33-48
+    # rows (171 KB of LDS per program: the grid needs a second wave).
+    BLOCK_N_WIDE=32,
+    WIDE_ROWS=((4, 32), (DEFER_MAX_ROWS + 1, MAX_ROWS)),
     DOWN_BLOCK_M=16,
     DOWN_WARPS=8,
     UP_REDUCE_MAX_ROWS=8,
@@ -489,7 +494,7 @@ def hc_mix_opt_supported(
                 inject_weight.shape == (hc, k)
                 and inject_weight.dtype == x.dtype
                 and inject_weight.is_contiguous()
-                and hc <= _CFG["BLOCK_N"]
+                and hc <= min(_CFG["BLOCK_N"], _CFG["BLOCK_N_WIDE"])
             )
         )
     )
@@ -524,7 +529,8 @@ def hc_mix_opt(
     s_p2 = triton.next_power_of_2(s)
     ka, kb = _split_pow2(hs // spb)
     ra, rb = _split_pow2(r)
-    block_n = c["BLOCK_N"]
+    wide = any(lo <= m <= hi for lo, hi in c["WIDE_ROWS"])
+    block_n = c["BLOCK_N_WIDE"] if wide else c["BLOCK_N"]
     nb_down = triton.cdiv(r, block_n)
     nb = nb_down + (1 if ni else 0)
     np_ = nb * block_n

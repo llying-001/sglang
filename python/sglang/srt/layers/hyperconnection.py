@@ -317,7 +317,7 @@ class GatedResidual(nn.Module):
             and self.config.hc_per_branch_norm
             and envs.SGLANG_ROCM_HC_MIX_TWOPASS_FUSED.get()
         )
-        # Up to 256 rows on gfx1250: norm + mix (+ inject logits) in hc_mix_opt, and
+        # Up to 384 rows on gfx1250: norm + mix (+ inject logits) in hc_mix_opt, and
         # with COMBINE_NORM each combine deferred into the next stage's mix.
         self._hcx_ok = (
             use_mix

@@ -202,22 +202,24 @@ def _hcg_down_kernel(
         xt = (xf * (1.0 + nw)).to(dt)
         if MR < BLOCK_M:
             a_all.index(i).slice(0, MR).store(xt)
+        elif i < NKA:
+            # A full tile: each thread overwrites the x elements it read, so the operand
+            # needs no extra LDS and all chunks are staged before the WMMAs.
+            x_2a.slice(i * MR, MR).store(xt)
         else:
-            # A full tile: no padding; the operand goes through LDS per chunk (less LDS
-            # per program, so more programs per WGP at many rows).
-            if i < NKA:
-                b = w_2a.slice(i * BLOCK_N, BLOCK_N).permute([1, 0]).load(layout=OPB)
-            else:
-                b = w_2b.slice((i - NKA) * BLOCK_N, BLOCK_N).permute([1, 0]).load(layout=OPB)
-            acc = cdna5.wmma(ttgl.convert_layout(xt, OPA), b, acc)
-    if MR < BLOCK_M:
-        for i in ttgl.static_range(NUM_K):
+            x_2b.slice((i - NKA) * MR, MR).store(xt)
+    for i in ttgl.static_range(NUM_K):
+        if MR < BLOCK_M:
             a = a_all.index(i).load(layout=OPA)
-            if i < NKA:
-                b = w_2a.slice(i * BLOCK_N, BLOCK_N).permute([1, 0]).load(layout=OPB)
-            else:
-                b = w_2b.slice((i - NKA) * BLOCK_N, BLOCK_N).permute([1, 0]).load(layout=OPB)
-            acc = cdna5.wmma(a, b, acc)
+        elif i < NKA:
+            a = x_2a.slice(i * MR, MR).load(layout=OPA)
+        else:
+            a = x_2b.slice((i - NKA) * MR, MR).load(layout=OPA)
+        if i < NKA:
+            b = w_2a.slice(i * BLOCK_N, BLOCK_N).permute([1, 0]).load(layout=OPB)
+        else:
+            b = w_2b.slice((i - NKA) * BLOCK_N, BLOCK_N).permute([1, 0]).load(layout=OPB)
+        acc = cdna5.wmma(a, b, acc)
 
     ACC_ROWS: ttgl.constexpr = ttgl.SliceLayout(1, ACC)
     ACC_COLS: ttgl.constexpr = ttgl.SliceLayout(0, ACC)
