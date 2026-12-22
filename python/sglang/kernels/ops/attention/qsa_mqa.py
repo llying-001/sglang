@@ -49,6 +49,7 @@ def _qsa_mqa_prefill_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     RELATIVE: tl.constexpr,
+    ALIGNED: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -73,6 +74,12 @@ def _qsa_mqa_prefill_kernel(
         # over the block's key range, which can exceed the logits width when the
         # block straddles requests.
         num_tiles = tl.cdiv(end_max - start_min, BLOCK_N)
+        if ALIGNED:
+            # Rows of one start share their columns; a key tile inside every row's
+            # window then stores whole tile rows (16-byte vectors with the logits
+            # stride a multiple of 16) under the row mask alone.
+            uniform = tl.max(tl.where(row_valid, starts, start_min), axis=0) == start_min
+            end_min = tl.min(tl.where(row_valid, ends, keys), axis=0)
         for tile in range(pid_n, num_tiles, tl.num_programs(1)):
             offs_n = start_min + tile * BLOCK_N + tl.arange(0, BLOCK_N)
             k = tl.load(
@@ -81,17 +88,30 @@ def _qsa_mqa_prefill_kernel(
                 other=0.0,
             ).to(tl.bfloat16)
             reduced = _qsa_score_tile(q, k, BLOCK_M, HEADS) / score_scale
-            columns = offs_n[:, None] - starts[None, :]
-            valid = (
-                row_valid[None, :]
-                & (offs_n[:, None] >= starts[None, :])
-                & (offs_n[:, None] < ends[None, :])
-            )
-            tl.store(
-                Logits + offs_m[None, :].to(tl.int64) * stride_logits + columns,
-                reduced,
-                mask=valid,
-            )
+            interior = False
+            if ALIGNED:
+                interior = uniform & (start_min + (tile + 1) * BLOCK_N <= end_min)
+            if interior:
+                tile_columns = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+                tl.store(
+                    Logits
+                    + offs_m[None, :].to(tl.int64) * stride_logits
+                    + tile_columns[:, None],
+                    reduced,
+                    mask=row_valid[None, :],
+                )
+            else:
+                columns = offs_n[:, None] - starts[None, :]
+                valid = (
+                    row_valid[None, :]
+                    & (offs_n[:, None] >= starts[None, :])
+                    & (offs_n[:, None] < ends[None, :])
+                )
+                tl.store(
+                    Logits + offs_m[None, :].to(tl.int64) * stride_logits + columns,
+                    reduced,
+                    mask=valid,
+                )
     else:
         # One key tile per program over all columns; columns outside a row's
         # window are -inf.
@@ -205,6 +225,9 @@ _PREFILL_CONFIG = (32, 128, 4)
 _PREFILL_TILES_CONFIG = (32, 128, 8)
 _PREFILL_TILES_MAX = 8
 _PREFILL_TILES_MIN_PROGRAMS_PER_SM = 7 / 4
+# SGLANG_ROCM_QSA_MQA_PREFILL_ALIGNED_STORE (with ..._TILES): relative logits rows
+# padded to a multiple of this many columns, for the vector stores of whole tiles.
+_PREFILL_ALIGNED_COLUMNS = 16
 # Keys per decode program.
 _DECODE_BLOCK_N = 64
 
@@ -225,6 +248,13 @@ def _check_operands(q: torch.Tensor, k: torch.Tensor) -> None:
         raise ValueError(
             f"Triton QSA MQA needs a power-of-two head_dim, got {head_dim}"
         )
+
+
+def _prefill_aligned_store() -> bool:
+    return (
+        envs.SGLANG_ROCM_QSA_MQA_PREFILL_TILES.get()
+        and envs.SGLANG_ROCM_QSA_MQA_PREFILL_ALIGNED_STORE.get()
+    )
 
 
 def _launch_prefill(
@@ -274,6 +304,9 @@ def _launch_prefill(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         RELATIVE=relative,
+        ALIGNED=tiles
+        and _prefill_aligned_store()
+        and logits.stride(0) % _PREFILL_ALIGNED_COLUMNS == 0,
         num_warps=num_warps,
         **extra,
     )
@@ -321,7 +354,11 @@ def triton_qsa_mqa_prefill_relative(
         return torch.full(
             (rows, width), -float("inf"), dtype=torch.float32, device=q.device
         )
-    logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    columns = width
+    if _prefill_aligned_store():
+        columns = triton.cdiv(width, _PREFILL_ALIGNED_COLUMNS) * _PREFILL_ALIGNED_COLUMNS
+    logits = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
+    logits = logits[:, :width]
     _launch_prefill(
         q,
         k,

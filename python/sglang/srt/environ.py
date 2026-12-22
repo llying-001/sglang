@@ -433,6 +433,12 @@ class Envs:
     # keeps at least 7/4 programs per multiprocessor. Same per-tile math:
     # bit-identical; about 1.6x on the scoring kernel at 16K on 96K.
     SGLANG_ROCM_QSA_MQA_PREFILL_TILES = EnvBool(False)
+    # With SGLANG_ROCM_QSA_MQA_PREFILL_TILES: relative logits rows padded to a
+    # multiple of 16 columns (consumers take the row stride), and key tiles inside
+    # every row's window of a single-request row block stored under the row mask
+    # alone, as 16-byte vectors, instead of the per-key masked scalar stores.
+    # Same values in the same places: bit-identical.
+    SGLANG_ROCM_QSA_MQA_PREFILL_ALIGNED_STORE = EnvBool(False)
     # QSA index-Q prep (qsa_index_q_norm_rope_store: gemma norm + MRoPE of the
     # index heads, raw-K and RoPE-position stores; the prefill path) with one
     # warp per token for all its heads (at most 4) instead of one CTA per token,
