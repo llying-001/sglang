@@ -1260,10 +1260,6 @@ class Envs:
     # fused next norm runs one program per (row block, branch) instead of per row
     # block, filling the GPU at 2K rows; bitwise equal.
     SGLANG_ROCM_HC_PREFILL_COMBINE_BRANCH = EnvBool(False)
-    # HIP HC prefill mix path: the down projection as a fixed hipBLASLt tile (picked
-    # by kernel name) at the row counts where it beats the default heuristic, with
-    # the 1 / hc scale fused into the SiLU; not bitwise equal (other K order).
-    SGLANG_ROCM_HC_PREFILL_DOWN_HIPB = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.

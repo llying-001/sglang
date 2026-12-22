@@ -110,49 +110,6 @@ class TestHcMixPrefillHip(CustomTestCase):
                     torch.testing.assert_close(got_o, ref_o, rtol=0, atol=0)
                     torch.testing.assert_close(got_p, ref_p, rtol=0, atol=0)
 
-    def test_down_hipb(self):
-        import aiter
-
-        for rows in (2048, 3001, 6144, 10240, 16001):
-            x = self._x(rows)
-            served = F.silu(F.linear(x, self.w_down).mul_(1.0 / HC))
-            got = hc_triton._mix_lowrank_act(x, self.w_down, HC, False, True)
-            lo, hi = hc_triton._DOWN_HIPB_SKIP_ROWS
-            with self.subTest(rows=rows):
-                if lo < rows < hi:
-                    torch.testing.assert_close(got, served, rtol=0, atol=0)
-                    continue
-                sol = hc_triton._down_hipb_solution(x, self.w_down)
-                self.assertGreaterEqual(sol, 0)
-                down = aiter.hipb_mm(x, self.w_down.t(), sol, None, x.dtype)
-                ref = F.silu(down.mul_(1.0 / HC))
-                torch.testing.assert_close(got, ref, rtol=0, atol=0)
-                torch.testing.assert_close(got, served, rtol=2**-6, atol=1e-3)
-                for gluon_up in (False, True):
-                    ref_o = hc_triton.hc_mix_prefill(
-                        x, self.w_down, self.w_up, HC, HS, gluon_up
-                    )
-                    got_o = hc_triton.hc_mix_prefill(
-                        x, self.w_down, self.w_up, HC, HS, gluon_up, False, True
-                    )
-                    torch.testing.assert_close(got_o, ref_o, rtol=2e-2, atol=2e-2)
-                    ref_o, ref_p = hc_triton.hc_mix_prefill_inject(
-                        x, self.w_down, self.w_up, self.inject, HC, HS, gluon_up
-                    )
-                    got_o, got_p = hc_triton.hc_mix_prefill_inject(
-                        x,
-                        self.w_down,
-                        self.w_up,
-                        self.inject,
-                        HC,
-                        HS,
-                        gluon_up,
-                        False,
-                        True,
-                    )
-                    torch.testing.assert_close(got_o, ref_o, rtol=2e-2, atol=2e-2)
-                    torch.testing.assert_close(got_p, ref_p, rtol=2e-2, atol=2e-2)
-
     def test_combine_parts(self):
         for rows in (1, 7, 2048):
             with self.subTest(rows=rows):
