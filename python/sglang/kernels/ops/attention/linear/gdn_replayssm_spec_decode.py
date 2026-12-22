@@ -818,6 +818,447 @@ def gdn_replayssm_spec_circular_kernel(
 
 
 @triton.jit
+def _lean_qk_tiles(
+    q, k, h0, bos, o_s_safe, stride_q_t, stride_k_t, i_h, sidx, stride_state_slot,
+    i_hv, o_v, mask_v, valid, kk: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+    BKT: tl.constexpr,
+):  # fmt: skip
+    # K tile kk of this window's q and k (token-unmasked, as the circular kernel loads
+    # them for tl.dot) and of the checkpoint. A pad request (no state) loads nothing: its
+    # rows may start at the end of the token buffer, and its results are discarded.
+    o_kt = kk * BKT + tl.arange(0, BKT)
+    mask_kt = o_kt < K
+    qt = tl.load(
+        q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
+        mask=tl.where(valid, (o_s_safe[:, None] >= 0) & mask_kt[None, :], False),
+        other=0.0,
+    ).to(tl.float32)
+    kt = tl.load(
+        k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
+        mask=tl.where(valid, (o_s_safe[:, None] >= 0) & mask_kt[None, :], False),
+        other=0.0,
+    ).to(tl.float32)
+    sc = tl.load(
+        h0 + sidx * stride_state_slot + i_hv * V * K + o_v[:, None] * K + o_kt[None, :],
+        mask=tl.where(valid, mask_v[:, None] & mask_kt[None, :], False),
+        other=0.0,
+    )
+    return qt, kt, sc
+
+
+@triton.jit
+def _lean_khist_tile(
+    k_cache, ridx, stride_k_slot, i_h, phys_c, cache_valid, kk: tl.constexpr,
+    K: tl.constexpr, BKT: tl.constexpr, MAX_CACHE_LEN: tl.constexpr,
+):  # fmt: skip
+    o_kt = kk * BKT + tl.arange(0, BKT)
+    return tl.load(
+        k_cache + ridx * stride_k_slot + (i_h * MAX_CACHE_LEN + phys_c[:, None]) * K + o_kt[None, :],
+        mask=cache_valid[:, None] & (o_kt < K)[None, :],
+        other=0.0,
+    )
+
+
+@triton.jit
+def _lean_sq_norms(qt, kt, mask_s, qnorm_acc, knorm_acc, kk: tl.constexpr, K: tl.constexpr, BKT: tl.constexpr):
+    o_kt = kk * BKT + tl.arange(0, BKT)
+    ld = mask_s[:, None] & (o_kt < K)[None, :]
+    qn = tl.where(ld, qt, 0.0)
+    knn = tl.where(ld, kt, 0.0)
+    return qnorm_acc + tl.sum(qn * qn, axis=1), knorm_acc + tl.sum(knn * knn, axis=1)
+
+
+@triton.jit
+def _lean_tile(
+    q_tile, k_tile, sc_tile, khist_tile, q_rnorm, k_rnorm, scale,
+    kk_mat, kq_mat, hw_q, hw_k, scores_q, scores_k,
+    q, k, k_cache, rawk_cache, ridx, stride_k_slot, stride_rawk_slot, i_h, phys_spec, spec_kt_store,
+    kk: tl.constexpr, K: tl.constexpr, BKT: tl.constexpr, MAX_CACHE_LEN: tl.constexpr,
+    STATE_FP32: tl.constexpr, STORE_EXACT_RAW: tl.constexpr, STORE_K_RESIDUAL: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+):  # fmt: skip
+    # One K tile of the circular kernel's verify loop body (same operations and order).
+    o_kt = kk * BKT + tl.arange(0, BKT)
+    mask_kt = o_kt < K
+    k_raw_tile = k_tile
+    q_precise = q_tile * (q_rnorm * scale)[:, None]
+    k_precise = k_tile * k_rnorm[:, None]
+    k_store_tile = k_precise.to(k_cache.dtype.element_ty)
+    k_residual_tile = (k_precise - k_store_tile.to(tl.float32)).to(k.dtype.element_ty)
+    if STATE_FP32:
+        q_tile = q_precise
+        k_tile = k_precise
+    else:
+        q_tile = q_precise.to(q.dtype.element_ty)
+        k_tile = k_store_tile
+    qT = tl.trans(q_tile)
+    kT = tl.trans(k_tile)
+    kk_mat += tl.dot(k_tile, kT, input_precision=DOT_PRECISION)
+    kq_mat += tl.dot(k_tile, qT, input_precision=DOT_PRECISION)
+    if STORE_K_RESIDUAL and not STATE_FP32:
+        k_residual_T = tl.trans(k_residual_tile)
+        kk_mat += tl.dot(k_tile, k_residual_T, input_precision=DOT_PRECISION)
+        kk_mat += tl.dot(k_residual_tile, kT, input_precision=DOT_PRECISION)
+        kk_mat += tl.dot(k_residual_tile, k_residual_T, input_precision=DOT_PRECISION)
+        kq_mat += tl.dot(k_residual_tile, qT, input_precision=DOT_PRECISION)
+    if STATE_FP32:
+        sc_tile = sc_tile.to(tl.float32)
+        hw_q += tl.dot(sc_tile, qT, input_precision=DOT_PRECISION)
+        hw_k += tl.dot(sc_tile, kT, input_precision=DOT_PRECISION)
+    else:
+        sc_tile = sc_tile.to(k_tile.dtype)
+        hw_q += tl.dot(sc_tile, qT)
+        hw_k += tl.dot(sc_tile, kT)
+        if STORE_K_RESIDUAL:
+            hw_k += tl.dot(sc_tile, k_residual_T)
+    if STATE_FP32:
+        khist_tile = khist_tile.to(tl.float32)
+    else:
+        khist_tile = khist_tile.to(k_cache.dtype.element_ty)
+    scores_q += tl.dot(khist_tile, qT, input_precision=DOT_PRECISION)
+    scores_k += tl.dot(khist_tile, kT, input_precision=DOT_PRECISION)
+
+    spec_kt_mask = spec_kt_store[:, None] & mask_kt[None, :]
+    if STORE_EXACT_RAW or STORE_K_RESIDUAL:
+        p_cur_rawk = rawk_cache + (
+            ridx * stride_rawk_slot + (i_h * MAX_CACHE_LEN + phys_spec[:, None]) * K + o_kt[None, :]
+        )
+        if STORE_EXACT_RAW:
+            tl.store(p_cur_rawk, k_raw_tile.to(p_cur_rawk.dtype.element_ty), mask=spec_kt_mask)
+        else:
+            tl.store(p_cur_rawk, k_residual_tile, mask=spec_kt_mask)
+    p_cur_k = k_cache + (
+        ridx * stride_k_slot + (i_h * MAX_CACHE_LEN + phys_spec[:, None]) * K + o_kt[None, :]
+    )
+    tl.store(p_cur_k, k_store_tile, mask=spec_kt_mask)
+    return kk_mat, kq_mat, hw_q, hw_k, scores_q, scores_k
+
+
+@triton.jit
+def gdn_replayssm_verify_lean_kernel(
+    q,
+    k,
+    v,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    o,
+    h0,
+    d_cache,
+    k_cache,
+    g_cache,
+    rawv_cache,
+    rawk_cache,
+    beta_cache,
+    query_start_loc,
+    ssm_state_indices,
+    replay_indices,
+    write_pos,
+    cache_base,
+    is_flush_flags,
+    scale,
+    stride_q_t: tl.constexpr,
+    stride_k_t: tl.constexpr,
+    stride_v_t: tl.constexpr,
+    stride_a_t: tl.constexpr,
+    stride_b_t: tl.constexpr,
+    stride_o_t: tl.constexpr,
+    stride_state_slot: tl.constexpr,
+    stride_d_slot: tl.constexpr,
+    stride_k_slot: tl.constexpr,
+    stride_g_slot: tl.constexpr,
+    stride_rawv_slot: tl.constexpr,
+    stride_rawk_slot: tl.constexpr,
+    stride_beta_slot: tl.constexpr,
+    stride_qsl: tl.constexpr,
+    stride_indices: tl.constexpr,
+    stride_replay_indices: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    BS: tl.constexpr,
+    BC: tl.constexpr,
+    NK: tl.constexpr,
+    BKT: tl.constexpr,
+    MAX_CACHE_LEN: tl.constexpr,
+    SOFTPLUS_THRESHOLD: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    STATE_FP32: tl.constexpr,
+    STORE_EXACT_RAW: tl.constexpr,
+    STORE_D_RESIDUAL: tl.constexpr,
+    STORE_K_RESIDUAL: tl.constexpr,
+    IS_FLUSH: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+    STRIDE_WP: tl.constexpr = 1,
+    STRIDE_CB: tl.constexpr = 1,
+    STRIDE_FL: tl.constexpr = 1,
+    nq_z=None,
+    nq_w=None,
+    nq_q=None,
+    nq_s=None,
+    nq_eps=1e-6,
+    stride_nqz_t: tl.constexpr = 0,
+    stride_nqq_t: tl.constexpr = 0,
+    NORM_QUANT: tl.constexpr = False,
+    NQ_SIGMOID: tl.constexpr = True,
+    NQ_BOUND: tl.constexpr = 1.0,
+):
+    # The verify (non-flush) launch of gdn_replayssm_spec_circular_kernel with the same
+    # arithmetic, organised for memory latency: every load is issued as soon as its
+    # address is known (three dependent levels: request indices -> cursors, checkpoint,
+    # q/k/v/a/b/z -> ring history), and the early exits are masks on the stores, so no
+    # branch holds a load back. With cold data each dependent level costs a full memory
+    # round trip.
+    tl.static_assert(not IS_FLUSH, "verify launch only")
+    i_v = tl.program_id(0)
+    i_n = tl.program_id(1)
+    i_hv = tl.program_id(2)
+    i_h = i_hv // (HV // H)
+
+    o_v = i_v * BV + tl.arange(0, BV)
+    o_s = tl.arange(0, BS)
+    o_c = tl.arange(0, BC)
+    mask_v = o_v < V
+
+    # --- level 1: request indices and per-head constants ---
+    bos = tl.load(query_start_loc + i_n * stride_qsl).to(tl.int64)
+    eos = tl.load(query_start_loc + (i_n + 1) * stride_qsl).to(tl.int64)
+    state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
+    replay_idx = tl.load(replay_indices + i_n * stride_replay_indices).to(tl.int64)
+    A_log_val = tl.load(A_log + i_hv).to(tl.float32)
+    dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
+    if NORM_QUANT:
+        nq_wv = tl.load(nq_w + o_v, mask=mask_v, other=0.0).to(tl.float32)
+    spec_len = eos - bos
+    mask_s = o_s < spec_len
+    o_s_safe = tl.where(mask_s, o_s, 0)
+    valid = state_idx > NULL_BLOCK_ID
+    ridx = tl.maximum(replay_idx, 0)
+    sidx = tl.maximum(state_idx, 0)
+
+    # --- level 2: cursors, checkpoint tiles, this window's q/k/v/a/b (and z) ---
+    b_not_flush = tl.load(is_flush_flags + ridx * STRIDE_FL, mask=valid, other=0) == 0
+    b_write_pos = tl.load(write_pos + ridx * STRIDE_WP, mask=valid, other=0).to(tl.int64)
+    b_cache_base = tl.load(cache_base + ridx * STRIDE_CB, mask=valid, other=0).to(tl.int32)
+    a_s = tl.load(a + (bos + o_s_safe) * stride_a_t + i_hv, mask=mask_s, other=0.0).to(
+        tl.float32
+    )
+    b_s = tl.load(b + (bos + o_s_safe) * stride_b_t + i_hv, mask=mask_s, other=0.0).to(
+        tl.float32
+    )
+    p_v = v + (bos + o_s_safe[None, :]) * stride_v_t + i_hv * V + o_v[:, None]
+    v_tile = tl.load(p_v, mask=mask_v[:, None] & mask_s[None, :], other=0.0).to(
+        tl.float32
+    )
+    if NORM_QUANT:
+        nq_zt = tl.load(
+            nq_z + (bos + o_s_safe[:, None]) * stride_nqz_t + i_hv * V + o_v[None, :],
+            mask=mask_s[:, None],
+            other=0.0,
+        ).to(tl.float32)
+    tl.static_assert(NK <= 2, "the lean kernel takes K in one or two tiles")
+    q0, k0, sc0 = _lean_qk_tiles(
+        q, k, h0, bos, o_s_safe, stride_q_t, stride_k_t, i_h, sidx, stride_state_slot,
+        i_hv, o_v, mask_v, valid, 0, K, V, BKT,
+    )  # fmt: skip
+    if NK == 2:
+        q1, k1, sc1 = _lean_qk_tiles(
+            q, k, h0, bos, o_s_safe, stride_q_t, stride_k_t, i_h, sidx, stride_state_slot,
+            i_hv, o_v, mask_v, valid, 1, K, V, BKT,
+        )  # fmt: skip
+
+    # --- level 3: committed ring history ---
+    b_wp_i = b_write_pos.to(tl.int32)
+    cache_valid = tl.where(valid, o_c < b_write_pos, False)
+    phys_c = (b_cache_base + o_c) & (MAX_CACHE_LEN - 1)
+    phys_spec = (b_cache_base + b_wp_i + o_s) & (MAX_CACHE_LEN - 1)
+    kh0 = _lean_khist_tile(k_cache, ridx, stride_k_slot, i_h, phys_c, cache_valid, 0, K, BKT, MAX_CACHE_LEN)
+    if NK == 2:
+        kh1 = _lean_khist_tile(k_cache, ridx, stride_k_slot, i_h, phys_c, cache_valid, 1, K, BKT, MAX_CACHE_LEN)
+    b_g_all = tl.load(
+        g_cache + ridx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys_c,
+        mask=cache_valid,
+        other=0.0,
+    ).to(tl.float32)
+    b_d_all = tl.load(
+        d_cache
+        + ridx * stride_d_slot
+        + (i_hv * MAX_CACHE_LEN + phys_c[None, :]) * V
+        + o_v[:, None],
+        mask=mask_v[:, None] & cache_valid[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    # The stores of a pad request (no state) or a flush row are masked off, except that
+    # a pad request's output is zero, as in the circular kernel.
+    active = valid & b_not_flush
+
+    # Block 0: gates / beta / local cumsum.
+    x = a_s + dt_bias_val
+    softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
+    g_s = tl.where(mask_s, -tl.exp(A_log_val) * softplus_x, 0.0)
+    beta_s = tl.where(mask_s, 1.0 / (1.0 + tl.exp(-b_s)), 0.0)
+    G_s = tl.cumsum(g_s, axis=0)
+    expG_s = tl.exp(G_s)
+
+    if USE_QK_L2NORM_IN_KERNEL:
+        qnorm_acc = tl.zeros([BS], dtype=tl.float32)
+        knorm_acc = tl.zeros([BS], dtype=tl.float32)
+        qnorm_acc, knorm_acc = _lean_sq_norms(q0, k0, mask_s, qnorm_acc, knorm_acc, 0, K, BKT)
+        if NK == 2:
+            qnorm_acc, knorm_acc = _lean_sq_norms(q1, k1, mask_s, qnorm_acc, knorm_acc, 1, K, BKT)
+        q_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(qnorm_acc + 1e-6), 0.0)
+        k_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(knorm_acc + 1e-6), 0.0)
+    else:
+        q_rnorm = tl.where(mask_s, 1.0, 0.0)
+        k_rnorm = tl.where(mask_s, 1.0, 0.0)
+
+    hw_q = tl.zeros([BV, BS], dtype=tl.float32)
+    hw_k = tl.zeros([BV, BS], dtype=tl.float32)
+    scores_q = tl.zeros([BC, BS], dtype=tl.float32)
+    scores_k = tl.zeros([BC, BS], dtype=tl.float32)
+    kk_mat = tl.zeros([BS, BS], dtype=tl.float32)
+    kq_mat = tl.zeros([BS, BS], dtype=tl.float32)
+    write_k = (i_v == 0) and (i_hv == i_h * (HV // H))
+    spec_kt_store = tl.where(active & write_k, mask_s & ((b_write_pos + o_s) < MAX_CACHE_LEN), False)
+
+    kk_mat, kq_mat, hw_q, hw_k, scores_q, scores_k = _lean_tile(
+        q0, k0, sc0, kh0, q_rnorm, k_rnorm, scale, kk_mat, kq_mat, hw_q, hw_k, scores_q, scores_k,
+        q, k, k_cache, rawk_cache, ridx, stride_k_slot, stride_rawk_slot, i_h, phys_spec, spec_kt_store,
+        0, K, BKT, MAX_CACHE_LEN, STATE_FP32, STORE_EXACT_RAW, STORE_K_RESIDUAL, DOT_PRECISION,
+    )  # fmt: skip
+    if NK == 2:
+        kk_mat, kq_mat, hw_q, hw_k, scores_q, scores_k = _lean_tile(
+            q1, k1, sc1, kh1, q_rnorm, k_rnorm, scale, kk_mat, kq_mat, hw_q, hw_k, scores_q, scores_k,
+            q, k, k_cache, rawk_cache, ridx, stride_k_slot, stride_rawk_slot, i_h, phys_spec, spec_kt_store,
+            1, K, BKT, MAX_CACHE_LEN, STATE_FP32, STORE_EXACT_RAW, STORE_K_RESIDUAL, DOT_PRECISION,
+        )  # fmt: skip
+
+    # Committed-history replay decay (all-zero history: decay 1, no terms).
+    b_g_prefix = tl.cumsum(b_g_all, axis=0)
+    b_g_total = tl.sum(b_g_all, axis=0)
+    b_replay_decay = tl.where(cache_valid, tl.exp(b_g_total - b_g_prefix), 0.0)
+    b_total_decay = tl.exp(b_g_total)
+    b_d_scaled_fp32 = b_d_all * b_replay_decay[None, :]
+    if STATE_FP32:
+        b_d_scaled = b_d_scaled_fp32
+    else:
+        b_d_scaled = b_d_scaled_fp32.to(d_cache.dtype.element_ty)
+    hw_q = b_total_decay * hw_q + tl.dot(
+        b_d_scaled,
+        scores_q.to(b_d_scaled.dtype),
+        input_precision=DOT_PRECISION,
+    )
+    hw_k = b_total_decay * hw_k + tl.dot(
+        b_d_scaled,
+        scores_k.to(b_d_scaled.dtype),
+        input_precision=DOT_PRECISION,
+    )
+
+    # strictly-lower A and T = (I + A)^{-1} (see the circular kernel).
+    lower = (o_s[:, None] > o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
+    diff_ij = G_s[:, None] - G_s[None, :]
+    A_mat = tl.where(lower, beta_s[:, None] * tl.exp(diff_ij) * kk_mat, 0.0)
+
+    b_Ai = -A_mat
+    for ii in range(2, BS):
+        row = tl.sum(tl.where((o_s == ii)[:, None], -A_mat, 0.0), axis=0)
+        row = tl.where(o_s < ii, row, 0.0)
+        row = row + tl.sum(
+            row[:, None] * tl.where((o_s < ii)[:, None], b_Ai, 0.0), axis=0
+        )
+        b_Ai = tl.where((o_s == ii)[:, None], row, b_Ai)
+    T_mat = b_Ai + (o_s[:, None] == o_s[None, :]).to(tl.float32)
+
+    R_mat = beta_s[None, :] * (v_tile - expG_s[None, :] * hw_k)
+    D_spec = tl.zeros([BV, BS], dtype=tl.float32)
+    for j in tl.static_range(BS):
+        Rj = tl.sum(tl.where((o_s == j)[None, :], R_mat, 0.0), axis=1)
+        Tj = tl.sum(tl.where((o_s == j)[None, :], T_mat, 0.0), axis=1)
+        D_spec = tl.where(
+            (o_s >= j)[None, :], tl.fma(Rj[:, None], Tj[None, :], D_spec), D_spec
+        )
+
+    causalF = (o_s[:, None] <= o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
+    diff_ji = G_s[None, :] - G_s[:, None]
+    F_mat = tl.where(causalF, tl.exp(diff_ji) * kq_mat, 0.0)
+    DF = tl.zeros([BV, BS], dtype=tl.float32)
+    for j in tl.static_range(BS):
+        Dj = tl.sum(tl.where((o_s == j)[None, :], D_spec, 0.0), axis=1)
+        Fj = tl.sum(tl.where((o_s == j)[:, None], F_mat, 0.0), axis=0)
+        DF = tl.where((o_s >= j)[None, :], tl.fma(Dj[:, None], Fj[None, :], DF), DF)
+    O_tile = expG_s[None, :] * hw_q + DF
+
+    out_store = tl.where(b_not_flush, mask_s, False)
+    p_o = o + (bos + o_s_safe[:, None]) * stride_o_t + i_hv * V + o_v[None, :]
+    if NORM_QUANT:
+        tl.static_assert(BV == V, "the norm takes the whole value head")
+        xo = tl.where(valid, tl.trans(O_tile).to(p_o.dtype.element_ty).to(tl.float32), 0.0)
+        var = tl.sum(xo * xo, axis=1) / V
+        rstd = tl.rsqrt(var + nq_eps)
+        y = xo * rstd[:, None]
+        y = y * nq_wv[None, :]
+        if NQ_SIGMOID:
+            y *= tl.sigmoid(nq_zt)
+        else:
+            y *= nq_zt * tl.sigmoid(nq_zt)
+        y = y.to(nq_z.dtype.element_ty).to(tl.float32)
+        y_s = tl.maximum(NQ_BOUND * tl.max(tl.abs(nq_wv)), 1e-10) / 448.0
+        y_q = tl.clamp(y * (1.0 / y_s), -448.0, 448.0).to(nq_q.dtype.element_ty)
+        tok = bos + o_s_safe
+        tl.store(
+            nq_q + tok[:, None] * stride_nqq_t + i_hv * V + o_v[None, :],
+            y_q,
+            mask=out_store[:, None],
+        )
+        if i_hv == 0:
+            tl.store(nq_s + tok, y_s + tl.zeros_like(var), mask=out_store)
+    else:
+        o_val = tl.where(valid, tl.trans(O_tile), 0.0).to(p_o.dtype.element_ty)
+        tl.store(p_o, o_val, mask=out_store[:, None] & mask_v[None, :])
+
+    # speculative d / raw-v / g / beta at circular positions (phys_spec).
+    spec_pos = b_write_pos + o_s
+    spec_store_mask = tl.where(active, mask_s & (spec_pos < MAX_CACHE_LEN), False)
+    p_cur_d = d_cache + (
+        ridx * stride_d_slot
+        + (i_hv * MAX_CACHE_LEN + phys_spec[None, :]) * V
+        + o_v[:, None]
+    )
+    d_hi = D_spec.to(p_cur_d.dtype.element_ty)
+    tl.store(p_cur_d, d_hi, mask=mask_v[:, None] & spec_store_mask[None, :])
+    if STORE_EXACT_RAW or STORE_D_RESIDUAL:
+        p_cur_v = rawv_cache + (
+            ridx * stride_rawv_slot
+            + (i_hv * MAX_CACHE_LEN + phys_spec[None, :]) * V
+            + o_v[:, None]
+        )
+        if STORE_EXACT_RAW:
+            tl.store(
+                p_cur_v,
+                v_tile.to(p_cur_v.dtype.element_ty),
+                mask=mask_v[:, None] & spec_store_mask[None, :],
+            )
+        else:
+            tl.store(
+                p_cur_v,
+                (D_spec - d_hi.to(tl.float32)).to(p_cur_v.dtype.element_ty),
+                mask=mask_v[:, None] & spec_store_mask[None, :],
+            )
+    if i_v == 0:
+        p_cur_g = g_cache + ridx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys_spec
+        tl.store(p_cur_g, g_s, mask=spec_store_mask)
+        if STORE_EXACT_RAW:
+            p_cur_beta = beta_cache + ridx * stride_beta_slot + i_hv * MAX_CACHE_LEN + phys_spec
+            tl.store(p_cur_beta, beta_s, mask=spec_store_mask)
+
+
+@triton.jit
 def gdn_replayssm_exact_fold_kernel(
     h0,  # [num_slots, HV, V, K]  fp32 checkpoint (in-place)
     rawv_cache,  # [num_slots, HV, L, V]  raw v
@@ -1523,10 +1964,12 @@ def _launch_gdn_spec(
     dot_precision,
     conv=None,
     norm_quant=None,
+    lean=False,
 ):
     num_slots, HV, V, K = checkpoint_state.shape
     H = k.shape[1]
     B = query_start_loc.shape[0] - 1
+    lean = lean and not is_flush_kernel and conv is None
     conv_kwargs = {}
     if conv is not None:
         conv_kwargs = _conv_fused_kwargs(conv, H, HV, K, V)
@@ -1561,7 +2004,12 @@ def _launch_gdn_spec(
     beta_buf = beta_cache if beta_cache is not None else g_cache
 
     grid = (triton.cdiv(V, BV), B, HV)
-    gdn_replayssm_spec_circular_kernel[grid](
+    kernel = gdn_replayssm_spec_circular_kernel
+    if lean:
+        if nk > 2:
+            raise ValueError(f"the lean verify kernel takes nk <= 2 (nk={nk})")
+        kernel = gdn_replayssm_verify_lean_kernel
+    kernel[grid](
         q,
         k,
         v,
@@ -1803,6 +2251,9 @@ def gdn_replayssm_spec_decode(
     # Fused gated RMSNorm + FP8 quant of the output (see _norm_quant_kwargs): `out`
     # is then not written. Verify launch only; block_v becomes V.
     norm_quant: dict | None = None,
+    # Verify launch through gdn_replayssm_verify_lean_kernel (same arithmetic, loads
+    # issued in three dependent levels; not with conv).
+    lean: bool = False,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
 
@@ -1894,6 +2345,7 @@ def gdn_replayssm_spec_decode(
             dot_precision,
             conv=conv,
             norm_quant=norm_quant,
+            lean=lean,
         )
     if launch_mode in ("both", "flush"):
         _launch_gdn_spec(

@@ -85,7 +85,7 @@ _is_hip = is_hip()
 # Target verify computes the Conv1D inside the ReplaySSM kernel (no separate conv launch).
 _OPT_GDN_CONV_FOLD = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_CONV_FOLD")
 # Target-verify ReplaySSM launch config, e.g. "nk=1" or "block_v=128,num_warps=1,nk=1"
-# (keys: block_v, num_warps, nk, num_stages); unset keeps the kernel defaults.
+# (keys: block_v, num_warps, nk, num_stages, lean); unset keeps the kernel defaults.
 # Several configs separated by ";" go to the layers in turn (layer_id % count), so
 # one profile can compare them in place.
 _OPT_GDN_RSSM_CFGS = [
@@ -96,12 +96,16 @@ _OPT_GDN_RSSM_CFGS = [
     for cfg in os.environ.get("SGLANG_QWEN38_OPT_GDN_RSSM_CFG", "").split(";")
 ] or [{}]
 assert all(
-    set(cfg) <= {"block_v", "num_warps", "nk", "num_stages"} for cfg in _OPT_GDN_RSSM_CFGS
+    set(cfg) <= {"block_v", "num_warps", "nk", "num_stages", "lean"}
+    for cfg in _OPT_GDN_RSSM_CFGS
 ), f"SGLANG_QWEN38_OPT_GDN_RSSM_CFG: unknown key in {_OPT_GDN_RSSM_CFGS}"
 # Target verify: the ReplaySSM kernel applies the layer's gated RMSNorm and the
 # out_proj FP8 quant (static scale) itself, when the layer sets
 # `layer.c_gdn_norm_fold`; forward_extend then returns a GdnVerifyNormQuant.
 _OPT_GDN_NORM_FOLD = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_NORM_FOLD")
+# Target verify (not with GDN_CONV_FOLD): the ReplaySSM verify launch goes to the lean
+# kernel (same arithmetic; loads in three dependent levels instead of about eight).
+_OPT_GDN_LEAN = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_LEAN")
 
 
 class GdnVerifyNormQuant(NamedTuple):
@@ -2316,6 +2320,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             return out.reshape(value.shape)
         nq = None
         launch_cfg = {"num_stages": self._replayssm_verify_num_stages}
+        if _OPT_GDN_LEAN:
+            launch_cfg["lean"] = True
         if norm_fold is not None:
             nq = dict(
                 norm_fold,
