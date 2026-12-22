@@ -58,6 +58,9 @@ def _prep_compress_enabled() -> bool:
     return os.environ.get("SGLANG_QWEN38_OPT_QSA_INDEXER", "0") == "1"
 
 
+def _front_enabled() -> bool:
+    return os.environ.get("SGLANG_QWEN38_OPT_QSA_FRONT", "0") == "1"
+
 
 def _decode_rows_per_request(
     forward_batch, is_target_verify: bool, is_draft_extend: bool, indexer_metadata
@@ -504,6 +507,12 @@ class QSAIndexer(MultiPlatformOp):
             or getattr(pool, "qsa_rope_position_buffer", None) is None
         ):
             return None, None
+        if _front_enabled():
+            q = self._front_graph(
+                hidden_states, positions, metadata, state_slots, q_heads_padded, rows_per_cta
+            )
+            if q is not None:
+                return q, None
         qk, _ = self.index_qk_proj(hidden_states)
         rows = qk.shape[0]
         key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
@@ -544,6 +553,99 @@ class QSAIndexer(MultiPlatformOp):
             rows_per_cta,
         )
         return q, None
+
+    def _front_operands(self, hidden: int):
+        """(FP8 weight [out, in], per-channel scale) of ``index_qk_proj`` for
+        ``qsa_indexer_front``, or None where it does not apply. Prepared once and
+        never during graph capture: the gfx1250 FlyDSL path keeps the weight as
+        aiter's pre-shuffled transpose."""
+        cached = getattr(self, "_qsa_front_operands", None)
+        if cached is not None:
+            return cached or None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        from sglang.srt.layers.quantization.fp8_utils import (
+            unshuffle_aiter_fp8_weight,
+            use_aiter_bpreshuffle_gemm,
+        )
+
+        proj = self.index_qk_proj
+        weight = getattr(proj, "weight", None)
+        scale = getattr(proj, "weight_scale", None)
+        n_out = (self.index_n_heads + self.index_kv_heads) * self.index_head_dim
+        rot = self.rotary_emb.rotary_dim
+        tail = self.index_head_dim - rot
+        operands = False
+        if (
+            weight is not None
+            and scale is not None
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.shape == (hidden, n_out)
+            and scale.numel() == n_out
+            and getattr(proj, "input_scale", None) is None
+            and getattr(proj, "bias", None) is None
+            and self.rotary_emb.is_neox_style
+            and rot // 2 >= 16
+            and rot // 2 & (rot // 2 - 1) == 0
+            and tail == rot
+            and self.compress_ratio == 4
+        ):
+            w = weight.t()
+            if use_aiter_bpreshuffle_gemm(n_out):
+                w = unshuffle_aiter_fp8_weight(w)
+            operands = (w.contiguous(), scale.reshape(-1).float().contiguous())
+        self._qsa_front_operands = operands
+        return operands or None
+
+    def _front_graph(
+        self, hidden_states, positions, metadata, state_slots, q_heads_padded, rows_per_cta
+    ):
+        """q of a CUDA-graph decode step from ``qsa_indexer_front`` (quant + projection +
+        prep + compress in one launch), or None to take the projection path."""
+        pool = metadata.token_to_kv_pool
+        rows, hidden = hidden_states.shape
+        operands = self._front_operands(hidden)
+        key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+        if (
+            operands is None
+            or rows == 0
+            or rows % rows_per_cta
+            or 16 % rows_per_cta
+            or metadata.graph_ring_group_locs.shape[0] != rows
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.stride(1) != 1
+            or key_state_buffer.dtype != torch.bfloat16
+            or not key_state_buffer.is_contiguous()
+            or not self._use_fused_prep(key_state_buffer)
+        ):
+            return None
+        from sglang.kernels.ops.attention.qsa_indexer_front import qsa_indexer_front
+        from sglang.kernels.ops.quantization.fp8_kernel import fp8_max
+
+        compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        return qsa_indexer_front(
+            hidden_states,
+            operands[0],
+            operands[1],
+            positions.long(),
+            self.rotary_emb.cos_sin_cache,
+            self._rope_axis_map(hidden_states.device),
+            self.q_layernorm.weight.data,
+            self.k_layernorm.weight.data,
+            state_slots[:rows].long(),
+            key_state_buffer.view(key_state_buffer.shape[0], -1),
+            pool.qsa_rope_position_buffer,
+            metadata.graph_ring_group_locs.to(torch.int32),
+            metadata.graph_write_locs.to(torch.int32),
+            compressed_buffer.view(compressed_buffer.shape[0], -1),
+            self.index_n_heads,
+            q_heads_padded,
+            self.rotary_emb.rotary_dim,
+            self.q_layernorm.variance_epsilon,
+            self.k_layernorm.variance_epsilon,
+            pool.qsa_compressed_dtype,
+            float(fp8_max),
+        )
 
     def _rope_from_matrix(self, positions: torch.Tensor) -> torch.Tensor:
         """[n, 3] slot coordinates -> the layout apply_rope expects."""
