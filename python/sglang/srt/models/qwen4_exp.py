@@ -18,9 +18,7 @@ from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_sigmoid_mul,
-    fused_sigmoid_mul_fp8_linear,
-    fused_sigmoid_mul_fp8_linear_applies,
-    prequant_fp8_linear,
+    take_per_token_fp8,
 )
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.configs.qwen4_exp import (
@@ -84,6 +82,10 @@ from sglang.srt.layers.ple_host_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_utils import (
+    apply_per_token_fp8_linear,
+    per_token_fp8_linear_applies,
+)
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedEmbeddingMethod,
@@ -2336,14 +2338,16 @@ class Qwen4ExpAttentionDecoderLayer(
             attention_kwargs["output_gate"] = gate
             gate = None
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
-        if fused_sigmoid_mul_fp8_linear_applies(attn_output, gate, self.o_proj):
-            return fused_sigmoid_mul_fp8_linear(attn_output, gate, self.o_proj)
-        if gate is None:
-            # The attention backend gated the output and its gate kernel already
-            # quantized it (ATTN_GLUE).
-            output = prequant_fp8_linear(attn_output, self.o_proj)
-            if output is not None:
-                return output
+        if (
+            gate is None
+            and envs.SGLANG_ENABLE_ATTN_GATE_FP8_QUANT.get()
+            and per_token_fp8_linear_applies(self.o_proj)
+        ):
+            # The attention backend gated the output; with
+            # SGLANG_ENABLE_ATTN_GATE_FP8_QUANT its gate kernel also quantized it.
+            fp8 = take_per_token_fp8(attn_output)
+            if fp8 is not None:
+                return apply_per_token_fp8_linear(*fp8, self.o_proj)
         if gate is not None:
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the

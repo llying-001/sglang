@@ -99,6 +99,10 @@ from sglang.srt.layers.qk_norm import (
     fused_qk_gemma_rmsnorm_with_gate,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_utils import (
+    apply_per_token_fp8_linear,
+    per_token_fp8_linear_applies,
+)
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
 )
@@ -344,11 +348,6 @@ def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
     )
 
 
-_OPT_GDN_NORM_QUANT = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_NORM_QUANT")
-_OPT_GDN_VERIFY = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_VERIFY")
-_OPT_GDN_NORM_FOLD = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_NORM_FOLD")
-
-
 def _gdn_verify_projection_views(
     mixed_qkvz: torch.Tensor,
     mixed_ba: torch.Tensor,
@@ -366,24 +365,6 @@ def _gdn_verify_projection_views(
     b = mixed_ba[:, :num_heads_v]
     a = mixed_ba[:, num_heads_v : 2 * num_heads_v]
     return mixed_qkv, z, b, a
-
-
-def _gdn_out_proj_takes_prequant(linear: nn.Module) -> bool:
-    """Whether the GDN out_proj GEMM can be fed the per-token FP8 (q, scale) of the
-    gated RMSNorm directly (Quark per-channel FP8 weights, dynamic per-token input)."""
-    scheme = getattr(linear, "scheme", None)
-    return (
-        _use_aiter
-        and type(scheme).__name__ == "QuarkW8A8Fp8"
-        and scheme.per_token
-        and scheme.weight_qscheme == "per_channel"
-        and getattr(linear, "input_scale", None) is None
-        and getattr(linear, "weight_scale", None) is not None
-        and linear.bias is None
-        and not getattr(linear, "use_decode_attn_tp", False)
-        and not torch.compiler.is_compiling()
-        and not get_forward().sp_active
-    )
 
 
 def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
@@ -1090,7 +1071,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # The contiguous split kernel copies column ranges unchanged; the verify
         # consumers (Conv1D update, ReplaySSM, gated norm) take the strided views.
         use_verify_views = (
-            _OPT_GDN_VERIFY
+            envs.SGLANG_ENABLE_GDN_VERIFY_STRIDED_INPUTS.get()
             and not use_fused_proj_conv
             and use_fused_contiguous_unpack
             and forward_batch.forward_mode.is_target_verify()
@@ -1099,6 +1080,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and isinstance(projected_states_ba, torch.Tensor)
             and projected_states_qkvz.stride(-1) == 1
             and projected_states_ba.stride(-1) == 1
+            # The gfx950 small-M out_proj path takes a 2D z.
+            and not _fp8_tuple_input(self.out_proj, projected_states_qkvz.shape[0])
         )
         if use_verify_views:
             mixed_qkv, z, b, a = _gdn_verify_projection_views(
@@ -1153,45 +1136,33 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
-        use_norm_fold = (
-            _OPT_GDN_NORM_FOLD
+        use_norm_fusion = (
+            envs.SGLANG_ENABLE_GDN_REPLAYSSM_NORM_FUSION.get()
             and use_verify_views
             and self.norm.group_size is None
             and self.norm.norm_before_gate
             and self.norm.activation in ("sigmoid", "swish", "silu")
-            and _gdn_out_proj_takes_prequant(self.out_proj)
+            and per_token_fp8_linear_applies(self.out_proj)
         )
-        if _OPT_GDN_NORM_FOLD:
-            # Read by the GDN backend's ReplaySSM target verify, which then returns
-            # the out_proj input as a per-token FP8 (q, scale) pair.
-            self.attn.c_gdn_norm_fold = (
-                dict(
-                    z=z,
-                    weight=self.norm.weight,
-                    eps=self.norm.eps,
-                    activation=self.norm.activation,
-                )
-                if use_norm_fold
-                else None
+        attn_kwargs = {}
+        if use_norm_fusion:
+            # The ReplaySSM target verify applies the gated norm and the out_proj FP8
+            # quant itself and returns the out_proj input as a per-token FP8 (q, scale).
+            attn_kwargs["norm_fusion"] = dict(
+                z=z,
+                weight=self.norm.weight,
+                eps=self.norm.eps,
+                activation=self.norm.activation,
             )
         attn_result = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            **attn_kwargs,
         )
-        if use_norm_fold and isinstance(attn_result, tuple):
-            from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
-
-            q, scale = attn_result
-            return apply_fp8_linear(
-                q,
-                self.out_proj.weight,
-                self.out_proj.weight_scale,
-                input_scale=scale,
-                cutlass_fp8_supported=self.out_proj.scheme.cutlass_fp8_supported,
-                use_per_token_if_dynamic=True,
-            )
+        if use_norm_fusion and isinstance(attn_result, tuple):
+            return apply_per_token_fp8_linear(*attn_result, self.out_proj)
         if use_fused_proj_conv:
             if not isinstance(attn_result, tuple) or len(attn_result) != 2:
                 raise RuntimeError(
@@ -1219,36 +1190,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         nv = self.num_v_heads // self.attn_tp_size
         if (
-            _OPT_GDN_NORM_QUANT
-            and not use_strided_prefill_z
-            and core_attn_out.shape[0] > 0
-            and core_attn_out.shape[0] % nv == 0
-            and self.attn_tp_size == 1
-            and self.norm.group_size is None
-            and self.norm.norm_before_gate
-            and _gdn_out_proj_takes_prequant(self.out_proj)
-        ):
-            from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
-
-            (q, scale), _, _ = _layer_norm_fwd(
-                core_attn_out,
-                self.norm.weight,
-                None,
-                self.norm.eps,
-                z=z,
-                is_rms_norm=True,
-                activation=self.norm.activation,
-                quant_heads=nv,
-            )
-            return apply_fp8_linear(
-                q,
-                self.out_proj.weight,
-                self.out_proj.weight_scale,
-                input_scale=scale,
-                cutlass_fp8_supported=self.out_proj.scheme.cutlass_fp8_supported,
-                use_per_token_if_dynamic=True,
-            )
-        if (
             not use_strided_prefill_z
             and not use_verify_views
             and _fp8_tuple_input(self.out_proj, len(z) // nv)
@@ -1264,6 +1205,28 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 quant_heads=nv,
             )
             return self.out_proj(fp8)[0]
+
+        if (
+            envs.SGLANG_ENABLE_GDN_NORM_FP8_QUANT.get()
+            and not use_strided_prefill_z
+            and core_attn_out.shape[0] > 0
+            and core_attn_out.shape[0] % nv == 0
+            and self.attn_tp_size == 1
+            and self.norm.group_size is None
+            and self.norm.norm_before_gate
+            and per_token_fp8_linear_applies(self.out_proj)
+        ):
+            (q, scale), _, _ = _layer_norm_fwd(
+                core_attn_out,
+                self.norm.weight,
+                None,
+                self.norm.eps,
+                z=z,
+                is_rms_norm=True,
+                activation=self.norm.activation,
+                quant_heads=nv,
+            )
+            return apply_per_token_fp8_linear(q, scale, self.out_proj)
 
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)

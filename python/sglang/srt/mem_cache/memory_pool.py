@@ -93,7 +93,6 @@ from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_pl
 from sglang.srt.utils import (
     ceil_align,
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
@@ -122,8 +121,6 @@ logger = logging.getLogger(__name__)
 # the scheduler under load. Off by default; set SGLANG_MAMBA_DEBUG_ASSERTS=1 to
 # re-enable for debugging.
 _MAMBA_DEBUG_ASSERTS = os.environ.get("SGLANG_MAMBA_DEBUG_ASSERTS", "0") == "1"
-# One kernel for the FP8 KV write of MHATokenToKVPool.set_kv_buffer (cast + scatter).
-_OPT_ATTN_GLUE = get_bool_env_var("SGLANG_QWEN38_OPT_ATTN_GLUE")
 
 GB = 1024 * 1024 * 1024
 # Arbitrary; no evidence this is the best chunk size for temporal state copies.
@@ -3464,7 +3461,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             return
 
         if (
-            _OPT_ATTN_GLUE
+            envs.SGLANG_ENABLE_FUSED_FP8_KV_STORE.get()
             and dcp_kv_mask is None
             and k_scale is None
             and v_scale is None
@@ -6745,10 +6742,14 @@ def _fp8_store_kv_kernel(
     v_stride_h,
     k_cache_stride,
     v_cache_stride,
+    skip_loc,
     H: tl.constexpr,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    # One token per program: its K and V rows (H heads x D) cast to the cache dtype and
+    # written to cache row `loc`. Like store_cache, a token whose loc is `skip_loc` (the
+    # reserved CUDA-graph padding slot) writes nothing.
     t = tl.program_id(0)
     loc = tl.load(loc_ptr + t).to(tl.int64)
     offs = tl.arange(0, BLOCK)
@@ -6757,15 +6758,16 @@ def _fp8_store_kv_kernel(
     col = offs % D
     key = tl.load(k_ptr + t * k_stride_t + head * k_stride_h + col, mask=mask)
     value = tl.load(v_ptr + t * v_stride_t + head * v_stride_h + col, mask=mask)
+    store = tl.where(loc != skip_loc, mask, False)
     tl.store(
         k_cache_ptr + loc * k_cache_stride + offs,
         key.to(tl.float32).to(k_cache_ptr.dtype.element_ty),
-        mask=mask,
+        mask=store,
     )
     tl.store(
         v_cache_ptr + loc * v_cache_stride + offs,
         value.to(tl.float32).to(v_cache_ptr.dtype.element_ty),
-        mask=mask,
+        mask=store,
     )
 
 
@@ -6795,7 +6797,10 @@ def _fp8_store_kv(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     loc: torch.Tensor,
+    skip_loc: int = 0,
 ) -> None:
+    """Cast K / V [T, H, D] (bf16 / fp16) to the FP8 cache dtype and write row loc[t] of
+    k_cache / v_cache; loc == skip_loc (store_cache's reserved padding slot) is skipped."""
     num_tokens, num_heads, head_dim = cache_k.shape
     if num_tokens == 0:
         return
@@ -6813,6 +6818,7 @@ def _fp8_store_kv(
         cache_v.stride(1),
         k_cache.stride(0),
         v_cache.stride(0),
+        skip_loc,
         H=num_heads,
         D=head_dim,
         BLOCK=next_power_of_2(num_heads * head_dim),

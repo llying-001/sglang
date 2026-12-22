@@ -17,48 +17,58 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
-from sglang.srt.layers.quantization.base_config import (
-    QuantizationConfig,
-    QuantizeMethodBase,
-)
+from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import get_bool_env_var, is_npu
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
-_OPT_MTP_LINEAR = get_bool_env_var("SGLANG_QWEN38_OPT_MTP_LINEAR")
-# Draft-private per-channel FP8 copy of the shared lm_head (half the bytes of the
-# BF16 head); the target verifies with its BF16 head, so only acceptance can change.
-_OPT_MTP_LMHEAD_FP8 = get_bool_env_var("SGLANG_QWEN38_OPT_MTP_LMHEAD_FP8")
-# Token embedding of the draft as a row gather: aten index_select on the 248320 x 2560
-# table loops over the indices inside each thread (about 0.5 us per token).
-_OPT_MTP_EMBED = get_bool_env_var("SGLANG_QWEN38_OPT_MTP_EMBED")
 
 
 @triton.jit
 def _embed_rows_kernel(
-    ids_ptr, weight_ptr, out_ptr, stride_w, stride_out, H: tl.constexpr, BLOCK: tl.constexpr
+    ids_ptr,
+    weight_ptr,
+    out_ptr,
+    num_rows,
+    stride_w,
+    stride_out,
+    H: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
+    # Row ids[t] of the table; an id outside [0, num_rows) reads nothing and gives zeros.
     t = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    mask = cols < H
     row = tl.load(ids_ptr + t).to(tl.int64)
-    vals = tl.load(weight_ptr + row * stride_w + cols, mask=mask)
-    tl.store(out_ptr + t.to(tl.int64) * stride_out + cols, vals, mask=mask)
+    in_range = (row >= 0) & (row < num_rows)
+    vals = tl.load(
+        weight_ptr + row * stride_w + cols, mask=tl.where(in_range, cols < H, False), other=0.0
+    )
+    tl.store(out_ptr + t.to(tl.int64) * stride_out + cols, vals, mask=cols < H)
 
 
 def _embed_rows(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """weight[ids] as one program per row (index_select on a large table loops over the
+    ids inside each thread). Rows are copied unchanged."""
     num, hidden = ids.numel(), weight.shape[1]
     out = torch.empty((num, hidden), dtype=weight.dtype, device=weight.device)
     if num:
         block = 1024
         _embed_rows_kernel[(num, triton.cdiv(hidden, block))](
-            ids, weight, out, weight.stride(0), out.stride(0), H=hidden, BLOCK=block
+            ids,
+            weight,
+            out,
+            weight.shape[0],
+            weight.stride(0),
+            out.stride(0),
+            H=hidden,
+            BLOCK=block,
         )
     return out
 
@@ -95,6 +105,9 @@ def _mtp_fused_norm_linear_kernel(
     # (two accumulators and two sums of squares) to ws; the last program of an
     # output tile, found by an acq_rel counter, reduces them, writes the output
     # and resets the counter for the next launch.
+    tl.static_assert(BLOCK_M % HC == 0, "a block holds whole tokens")
+    tl.static_assert(H % BLOCK_N == 0, "unmasked weight rows")
+    tl.static_assert(H % (SPLIT_K * BLOCK_K) == 0, "unmasked K tiles")
     pid_n = tl.program_id(0)
     pid_s = tl.program_id(1)
     pid_m = tl.program_id(2)
@@ -174,7 +187,8 @@ def _mtp_fused_norm_linear_kernel(
         )
 
 
-# Tile counters of the split-K path, per device; every launch leaves them at zero.
+# Tile counters of the split-K path, per device; every launch leaves them at zero, so
+# launches on one device must not overlap (the MTP draft issues them on one stream).
 _MTP_FUSED_COUNTERS: dict = {}
 _MTP_FUSED_MAX_TILES = 4096
 
@@ -187,13 +201,26 @@ def _mtp_fused_counters(device: torch.device) -> torch.Tensor:
     return counters
 
 
-# Above this many rows (tokens x hc) the hipBLASLt path of the unfused sequence is faster.
+# Above this many rows (tokens x hc) the unfused sequence (hipBLASLt GEMMs) is faster.
 _MTP_FUSED_MAX_ROWS = 384
 
 
+def mtp_fused_norm_linear_supported(
+    hidden: int, hc: int, num_tokens: int, dtype: torch.dtype
+) -> bool:
+    """Shapes and dtypes mtp_fused_norm_linear serves: every config's BLOCK_N (64) and
+    SPLIT_K * BLOCK_K (512) divide hidden, hc divides the smallest BLOCK_M (16)."""
+    return (
+        dtype in (torch.bfloat16, torch.float16)
+        and hidden % 512 == 0
+        and 16 % hc == 0
+        and num_tokens * hc <= _MTP_FUSED_MAX_ROWS
+    )
+
+
 def _mtp_fused_norm_linear_config(num_rows: int):
-    # (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, num_warps, num_stages), MI455X sweep with
-    # cold weights (tasks/bench/c_gdn/mtp_linear.py --sweep-only).
+    # (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, num_warps, num_stages), tuned on MI455X with
+    # weights read cold.
     if num_rows <= 16:
         return 16, 64, 128, 4, 4, 2
     if num_rows <= 32:
@@ -269,79 +296,6 @@ def mtp_fused_norm_linear(
     return out
 
 
-# The untuned [M, 2560] x [248320, 2560] ptpc shape falls back to a 49 us kernel;
-# this tile streams the 0.64 GB FP8 head in 38-39 us up to M = 16 on MI455X
-# (tasks/bench/c_gdn/fp8_gemm_variants.py).
-_FP8_DRAFT_LM_HEAD_KERNEL = "flydsl_bpreshuffle_wmma_t16x128x256_mw1_nw2_nb4_sk1_cm1_cn1"
-_FP8_DRAFT_LM_HEAD_KERNEL_MAX_M = 16
-
-
-class _Fp8DraftLmHeadMethod(QuantizeMethodBase):
-    """Per-token FP8 activations x the per-channel FP8 draft head (aiter ptpc GEMM)."""
-
-    def apply(
-        self,
-        layer: nn.Module,
-        x: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        from aiter.ops.gemm_op_a8w8 import gemm_a8w8_bpreshuffle
-
-        from sglang.kernels.ops.quantization.fp8_kernel import (
-            per_token_group_quant_fp8,
-        )
-
-        xq, xs = per_token_group_quant_fp8(x, group_size=x.shape[-1])
-        if xq.shape[0] <= _FP8_DRAFT_LM_HEAD_KERNEL_MAX_M:
-            from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
-                run_gemm_a8w8_bpreshuffle_gfx1250,
-            )
-
-            out = torch.empty(
-                (xq.shape[0], layer.weight.shape[0]), dtype=x.dtype, device=x.device
-            )
-            run_gemm_a8w8_bpreshuffle_gfx1250(
-                xq, layer.weight, xs, layer.weight_scale, out, _FP8_DRAFT_LM_HEAD_KERNEL
-            )
-        else:
-            out = gemm_a8w8_bpreshuffle(
-                xq, layer.weight, xs, layer.weight_scale, dtype=x.dtype
-            )
-        return out if bias is None else out + bias
-
-
-@torch.no_grad()
-def _make_fp8_draft_lm_head(source: nn.Module, chunk_rows: int = 16384) -> nn.Module:
-    """A copy of `source` (a BF16 ParallelLMHead) that runs per-channel FP8."""
-    from aiter.ops.shuffle import shuffle_weight
-
-    weight = source.weight.data
-    rows, cols = weight.shape
-    q = torch.empty(rows, cols, dtype=torch.float8_e4m3fn, device=weight.device)
-    scale = torch.empty(rows, 1, dtype=torch.float32, device=weight.device)
-    for start in range(0, rows, chunk_rows):
-        w = weight[start : start + chunk_rows].float()
-        s = w.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 448.0
-        q[start : start + chunk_rows] = (w / s).clamp(-448.0, 448.0).to(q.dtype)
-        scale[start : start + chunk_rows] = s
-    head = copy.copy(source)
-    # Fresh registries so the copy never writes into the shared target head.
-    head._parameters = {}
-    head._buffers = dict(source._buffers)
-    head._modules = {}
-    head.quant_config = None
-    head.weight = nn.Parameter(shuffle_weight(q, (16, 16)), requires_grad=False)
-    head.weight_scale = nn.Parameter(scale, requires_grad=False)
-    head.quant_method = _Fp8DraftLmHeadMethod()
-    logger.info(
-        "Draft lm_head: per-channel FP8 copy, %d rows, %.2f GB -> %.2f GB.",
-        rows,
-        weight.numel() * weight.element_size() / 1e9,
-        q.numel() / 1e9,
-    )
-    return head
-
-
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     draft_extend_hidden_only = False
 
@@ -392,25 +346,6 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         )
         self.logits_processor = LogitsProcessor(config)
 
-    def _maybe_fp8_draft_lm_head(self) -> None:
-        head = self.lm_head
-        if (
-            _OPT_MTP_LMHEAD_FP8
-            and isinstance(head, ParallelLMHead)
-            and head.weight.dtype == torch.bfloat16
-            and head.weight.is_cuda
-            and head.weight.shape[0] % 64 == 0
-        ):
-            self.lm_head = _make_fp8_draft_lm_head(head)
-
-    def set_embed_and_head(self, embed, head):
-        super().set_embed_and_head(embed, head)
-        self._maybe_fp8_draft_lm_head()
-
-    def set_lm_head_from_target(self, target_lm_head):
-        super().set_lm_head_from_target(target_lm_head)
-        self._maybe_fp8_draft_lm_head()
-
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
         self.pre_fc_norm_embedding = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -441,7 +376,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
 
         self._init_linear_projections(config)
         self._init_pre_fc_norms(config)
-        if _OPT_MTP_LINEAR and torch.cuda.is_available():
+        if envs.SGLANG_ENABLE_QWEN4_MTP_FUSED_INPUT_PROJ.get() and torch.cuda.is_available():
             _mtp_fused_counters(torch.device("cuda", torch.cuda.current_device()))
         return self._fuse_residual_linear_shared
 
@@ -449,10 +384,26 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         if (
-            _OPT_MTP_LINEAR
+            envs.SGLANG_ENABLE_QWEN4_MTP_FUSED_INPUT_PROJ.get()
+            and input_embeds.is_cuda
             and input_embeds.dim() == 2
             and hidden_states.dim() == 2
-            and input_embeds.shape[0] * self.hc_count <= _MTP_FUSED_MAX_ROWS
+            and hidden_states.shape
+            == (input_embeds.shape[0], self.hc_count * input_embeds.shape[1])
+            and input_embeds.stride(-1) == 1
+            and hidden_states.stride(-1) == 1
+            and self.fc_embedding.weight.dtype == input_embeds.dtype
+            and self.fc_hidden.weight.dtype == input_embeds.dtype
+            and self.fc_embedding.weight.is_contiguous()
+            and self.fc_hidden.weight.is_contiguous()
+            and self.pre_fc_norm_embedding.variance_epsilon
+            == self.pre_fc_norm_hidden.variance_epsilon
+            and mtp_fused_norm_linear_supported(
+                input_embeds.shape[1],
+                self.hc_count,
+                input_embeds.shape[0],
+                input_embeds.dtype,
+            )
         ):
             return mtp_fused_norm_linear(
                 input_embeds,
@@ -517,10 +468,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         if input_embeds is None:
             embed = self.model.embed_tokens
             if (
-                _OPT_MTP_EMBED
+                envs.SGLANG_ENABLE_QWEN4_MTP_EMBED_GATHER.get()
                 and getattr(embed, "tp_size", 1) == 1
-                and type(getattr(embed, "quant_method", None)).__name__
-                == "UnquantizedEmbeddingMethod"
+                and isinstance(
+                    getattr(embed, "quant_method", None), UnquantizedEmbeddingMethod
+                )
                 and input_ids.dim() == 1
                 and embed.weight.is_cuda
                 and embed.weight.stride(1) == 1
