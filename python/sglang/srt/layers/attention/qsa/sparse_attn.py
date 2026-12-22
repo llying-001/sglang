@@ -1350,6 +1350,180 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
     )
 
 
+def qsa_mtp_fused_enabled() -> bool:
+    return os.environ.get("SGLANG_QWEN38_OPT_QSA_INDEXER", "0") == "1"
+
+
+@triton.jit
+def _mtp_lookup_kernel(
+    Indices,
+    CapturedLen,
+    Requests,
+    Positions,
+    Out,
+    stride_req,
+    slot_offset,
+    len_offset,
+    FROZEN: tl.constexpr,
+    TAIL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req = tl.load(Requests + row).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    frozen = tl.load(
+        Indices + slot_offset + req * stride_req + cols, mask=cols < FROZEN, other=-1
+    )
+    count = tl.sum((frozen >= 0).to(tl.int32), axis=0)
+    base = tl.load(CapturedLen + len_offset + req).to(tl.int64)
+    current = tl.load(Positions + row).to(tl.int64)
+    t = cols - count
+    tail = base + t
+    out = tl.where(cols < FROZEN, frozen, -1).to(tl.int64)
+    out = tl.where((t >= 0) & (t < TAIL), tl.where(tail <= current, tail, -1), out)
+    tl.store(
+        Out + row.to(tl.int64) * (FROZEN + TAIL) + cols,
+        out.to(Out.dtype.element_ty),
+        mask=cols < FROZEN + TAIL,
+    )
+
+
+def qsa_mtp_lookup_triton(state, req_pool_indices, current_positions, layer_id):
+    """`QSAMTPSharedSparseIndices.lookup` in one launch, with the same output."""
+    slot = state.layer_slots[int(layer_id)]
+    rows = req_pool_indices.numel()
+    width = state.indices.shape[2]
+    out = torch.empty(
+        (rows, width), dtype=state.indices.dtype, device=state.indices.device
+    )
+    if rows == 0:
+        return out
+    _mtp_lookup_kernel[(rows,)](
+        state.indices,
+        state.captured_len,
+        req_pool_indices.contiguous(),
+        current_positions.contiguous(),
+        out,
+        state.indices.stride(1),
+        slot * state.indices.stride(0),
+        slot * state.captured_len.stride(0),
+        FROZEN=width - state.tail_width,
+        TAIL=state.tail_width,
+        BLOCK=triton.next_power_of_2(width),
+        num_warps=4,
+    )
+    return out
+
+
+def qsa_mtp_lookup(sparse_backend, forward_batch, layer_id):
+    """`lookup_mtp_sparse_indices` of the sparse backend in one launch."""
+    metadata = sparse_backend.get_indexer_metadata(layer_id, forward_batch)
+    positions = metadata.decode_logical_positions
+    if positions is None:
+        positions = metadata.get_seqlens_expanded() - 1
+    return qsa_mtp_lookup_triton(
+        sparse_backend._mtp_shared_sparse_indices,
+        forward_batch.req_pool_indices,
+        positions,
+        layer_id,
+    )
+
+
+@triton.jit
+def _mtp_capture_kernel(
+    TopK,
+    stride_topk,
+    num_rows,
+    ExtendLens,
+    Accept,
+    front_tokens,
+    Requests,
+    SeqLens,
+    TokenToBatch,
+    Indices,
+    CapturedLen,
+    stride_req,
+    slot_offset,
+    len_offset,
+    trash_row,
+    batch,
+    HAS_ACCEPT: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    b = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_B)
+    lens = tl.load(ExtendLens + offs, mask=offs < batch, other=0).to(tl.int64)
+    block_end = tl.sum(tl.where(offs <= b, lens, 0), axis=0) - 1
+    extend_len = tl.load(ExtendLens + b).to(tl.int64)
+    anchor = block_end
+    if HAS_ACCEPT:
+        accepted = tl.load(Accept + b).to(tl.int64)
+        anchor = block_end - (extend_len - front_tokens - accepted)
+    anchor = tl.minimum(tl.maximum(anchor, 0), num_rows - 1)
+    req = tl.load(Requests + b).to(tl.int64)
+    dest = tl.where((extend_len > 0) & (req > 0), req, trash_row)
+    cols = tl.arange(0, BLOCK)
+    values = tl.load(TopK + anchor * stride_topk + cols, mask=cols < WIDTH)
+    tl.store(
+        Indices + slot_offset + dest * stride_req + cols,
+        values.to(Indices.dtype.element_ty),
+        mask=cols < WIDTH,
+    )
+    seq = tl.load(SeqLens + tl.load(TokenToBatch + anchor).to(tl.int64))
+    tl.store(CapturedLen + len_offset + dest, seq.to(CapturedLen.dtype.element_ty))
+
+
+def qsa_mtp_capture(sparse_backend, topk_indices, forward_batch, layer_id, metadata):
+    """The sparse backend's `capture_mtp_sparse_indices` for draft-extend rows laid
+    out by extend lengths (graph replays and DRAFT_EXTEND_V2), in one launch.
+    Returns False where the backend's own path must run instead."""
+    if topk_indices.shape[0] == 0:
+        return True
+    if metadata is None:
+        metadata = sparse_backend.get_indexer_metadata(layer_id, forward_batch)
+    if not (metadata.is_cuda_graph or forward_batch.forward_mode.is_draft_extend_v2()):
+        return False
+    if topk_indices.dim() != 2 or topk_indices.stride(1) != 1:
+        return False
+    state = sparse_backend._mtp_shared_sparse_indices
+    bs = int(forward_batch.batch_size)
+    requests = forward_batch.req_pool_indices
+    if bs == 0 or requests.numel() < bs:
+        return True
+    extend_lens = sparse_backend._capture_extend_seq_lens(forward_batch)
+    spec_info = forward_batch.spec_info
+    accept = getattr(spec_info, "num_accept_tokens", None)
+    has_accept = accept is not None and accept.numel() >= bs
+    slot = state.layer_slots[int(layer_id)]
+    width = topk_indices.shape[1]
+    _mtp_capture_kernel[(bs,)](
+        topk_indices,
+        topk_indices.stride(0),
+        topk_indices.shape[0],
+        extend_lens.contiguous(),
+        accept.contiguous() if has_accept else extend_lens,
+        int(spec_info.num_front_tokens) if has_accept else 0,
+        requests.contiguous(),
+        metadata.sequence_lengths.contiguous(),
+        metadata.get_token_to_batch_idx().contiguous(),
+        state.indices,
+        state.captured_len,
+        state.indices.stride(1),
+        slot * state.indices.stride(0),
+        slot * state.captured_len.stride(0),
+        state.trash_row,
+        bs,
+        HAS_ACCEPT=has_accept,
+        WIDTH=width,
+        BLOCK_B=triton.next_power_of_2(bs),
+        BLOCK=triton.next_power_of_2(width),
+        num_warps=4,
+    )
+    return True
+
+
 __all__ = [
     "pack_qsa_prefill_kv",
     "qwen_sparse_fa2_cu_seqlens_triton",
