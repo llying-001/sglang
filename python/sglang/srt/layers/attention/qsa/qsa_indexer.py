@@ -618,6 +618,15 @@ class QSAIndexer(MultiPlatformOp):
         if glue:
             row_lengths = (row_ends - row_starts).to(torch.int32)
             row_offsets = block_buffer = None
+        # SGLANG_ROCM_QSA_PREFILL_EXPAND_ONCE: with the glue, every chunk's top-k
+        # writes its rows of one [rows, block_topk] buffer and one expansion
+        # launch covers them after the loop, instead of one per row chunk.
+        expand_once = (
+            glue
+            and not defer_expansion
+            and envs.SGLANG_ROCM_QSA_PREFILL_EXPAND_ONCE.get()
+        )
+        expand_ranges = []
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
@@ -657,11 +666,18 @@ class QSAIndexer(MultiPlatformOp):
                     else:
                         if block_buffer is None:
                             block_buffer = torch.empty(
-                                (row_chunk_size, self.block_topk),
+                                (
+                                    rows if expand_once else row_chunk_size,
+                                    self.block_topk,
+                                ),
                                 dtype=torch.int32,
                                 device=q.device,
                             )
-                        block_out = block_buffer[:chunk_rows]
+                        block_out = (
+                            block_buffer[chunk_slice]
+                            if expand_once
+                            else block_buffer[:chunk_rows]
+                        )
                     qsa_relative_topk(
                         logits,
                         chunk_lengths,
@@ -670,7 +686,12 @@ class QSAIndexer(MultiPlatformOp):
                         block_out,
                     )
                     del logits
-                    if not defer_expansion:
+                    if expand_once:
+                        if expand_ranges and expand_ranges[-1][1] == row_start:
+                            expand_ranges[-1][1] = row_end
+                        else:
+                            expand_ranges.append([row_start, row_end])
+                    elif not defer_expansion:
                         triton_expand_qsa_block_indices(
                             block_out,
                             query_positions[chunk_slice].contiguous(),
@@ -710,6 +731,16 @@ class QSAIndexer(MultiPlatformOp):
                 )
             output[chunk_slice].copy_(selected)
             del logits, block_indices, selected
+        for range_start, range_end in expand_ranges:
+            span = slice(range_start, range_end)
+            triton_expand_qsa_block_indices(
+                block_buffer[span],
+                query_positions[span].contiguous(),
+                sequence_lengths_for_rows[span].contiguous(),
+                self.compress_ratio,
+                self.token_topk,
+                out=output[span],
+            )
         return output
 
     def _exchange_prefill_blocks(
