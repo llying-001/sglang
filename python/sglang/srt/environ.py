@@ -434,6 +434,12 @@ class Envs:
     # from 3072 tokens: cos/sin loaded once per token, all row loads issued
     # before the norms. Same per-row arithmetic: bit-identical.
     SGLANG_ROCM_QSA_INDEX_Q_PREP_V2 = EnvBool(False)
+    # QSA index-Q prep on extend: no raw-K / RoPE-coordinate stores for tokens
+    # before the pending tail, whose slots are the dump rows [0, ring_size) no
+    # request owns (build_pending_ring_slots). All of a long chunk's tokens hit
+    # those few rows, and the colliding stores dominated the kernel (97 us at
+    # 16K tokens). Every row anyone reads is unchanged.
+    SGLANG_ROCM_QSA_INDEX_Q_PREP_SKIP_DUMP = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

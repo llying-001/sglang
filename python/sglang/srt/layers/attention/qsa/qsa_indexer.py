@@ -257,6 +257,11 @@ class QSAIndexer(MultiPlatformOp):
                     q_heads_padded=q_heads_padded,
                     out_dtype=pool.qsa_compressed_dtype,
                     v2=envs.SGLANG_ROCM_QSA_INDEX_Q_PREP_V2.get(),
+                    store_from=(
+                        pool.qsa_ring_size
+                        if envs.SGLANG_ROCM_QSA_INDEX_Q_PREP_SKIP_DUMP.get()
+                        else 0
+                    ),
                 )
                 return q, token_k, True
             q_raw = qk[:, :q_width]
