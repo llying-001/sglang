@@ -428,6 +428,12 @@ class Envs:
     # keeps at least 7/4 programs per multiprocessor. Same per-tile math:
     # bit-identical; about 1.6x on the scoring kernel at 16K on 96K.
     SGLANG_ROCM_QSA_MQA_PREFILL_TILES = EnvBool(False)
+    # QSA index-Q prep (qsa_index_q_norm_rope_store: gemma norm + MRoPE of the
+    # index heads, raw-K and RoPE-position stores; the prefill path) with one
+    # warp per token for all its heads (at most 4) instead of one CTA per token,
+    # from 3072 tokens: cos/sin loaded once per token, all row loads issued
+    # before the norms. Same per-row arithmetic: bit-identical.
+    SGLANG_ROCM_QSA_INDEX_Q_PREP_V2 = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

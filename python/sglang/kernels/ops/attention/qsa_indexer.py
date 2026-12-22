@@ -67,6 +67,30 @@ def _jit_qsa_indexer_module(
 
 
 @cache_once
+def _jit_qsa_indexer_q_prep_v2_module(
+    dtype: torch.dtype, out_dtype: torch.dtype, head_dim: int, is_neox_style: bool
+) -> Module:
+    """``qsa_index_q_prep_v2_kernel``, one specialisation."""
+    args = make_cpp_args(
+        dtype, out_dtype, head_dim, is_neox_style, is_arch_support_pdl()
+    )
+    return load_jit(
+        "qsa_indexer_q_prep_v2",
+        *args,
+        cuda_files=["attention/qsa_indexer.cuh"],
+        cuda_wrappers=[("q_prep", f"qsa_index_q_prep<{args}, true>")],
+    )
+
+
+# Output heads the v2 q-prep kernel takes (kQsaQPrepV2MaxHeads), and the fewest
+# tokens it is used for: one warp per token has a longer critical path than the
+# served kernel's warp per head (MI455X: 0.96x at 2048 tokens, 1.09x at 3072,
+# 1.58x at 8192).
+_Q_PREP_V2_MAX_HEADS = 4
+_Q_PREP_V2_MIN_TOKENS = 3072
+
+
+@cache_once
 def _jit_qsa_indexer_fused_module(
     dtype: torch.dtype, out_dtype: torch.dtype, head_dim: int, is_neox_style: bool
 ) -> Module:
@@ -178,6 +202,7 @@ def qsa_index_q_norm_rope_store(
     is_neox_style: bool,
     q_heads_padded: Optional[int] = None,
     out_dtype: Optional[torch.dtype] = None,
+    v2: bool = False,
 ) -> torch.Tensor:
     """
     Per-token fused index-Q prep.
@@ -202,6 +227,9 @@ def qsa_index_q_norm_rope_store(
                       (defaults to num_q_heads)
     out_dtype       : dtype of the returned Q (default qk.dtype), fp8 e4m3 when
                       the indexer cache is fp8
+    v2              : one warp per token (all heads, cos/sin loaded once) when
+                      q_heads_padded <= 4 and there are at least 3072 tokens;
+                      bit-identical outputs
 
     Returns
     -------
@@ -218,7 +246,16 @@ def qsa_index_q_norm_rope_store(
     q_out = torch.empty(
         (num_tokens, q_heads_padded, head_dim), dtype=out_dtype, device=qk.device
     )
-    module = _jit_qsa_indexer_module(qk.dtype, out_dtype, head_dim, is_neox_style)
+    if (
+        v2
+        and q_heads_padded <= _Q_PREP_V2_MAX_HEADS
+        and num_tokens >= _Q_PREP_V2_MIN_TOKENS
+    ):
+        module = _jit_qsa_indexer_q_prep_v2_module(
+            qk.dtype, out_dtype, head_dim, is_neox_style
+        )
+    else:
+        module = _jit_qsa_indexer_module(qk.dtype, out_dtype, head_dim, is_neox_style)
     module.q_prep(
         qk,
         q_out,
