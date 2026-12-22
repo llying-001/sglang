@@ -112,6 +112,21 @@ def _aiter_commit() -> str:
 _TABLES_AITER = "acf8fdf93"
 
 
+class TestGatedCsvs(CustomTestCase):
+    def test_a_gated_csv_applies_only_with_its_switch(self):
+        for name, switch in tables.GATED_CSVS.items():
+            table = next(
+                t
+                for t in tables.TABLES
+                if os.path.exists(os.path.join(tables.CONFIG_DIR, t.name, name))
+            )
+            for value, applies in (("0", False), ("1", True)):
+                with self.subTest(name=name, switch=value):
+                    with mock.patch.dict(os.environ, {switch: value}):
+                        names = [os.path.basename(p) for p in table.csv_paths()]
+                    self.assertEqual(name in names, applies)
+
+
 @unittest.skipUnless(_HAS_AITER, "aiter not installed")
 class TestInTreeTables(CustomTestCase):
     """On the pinned aiter a re-tuned (superseded) or dropped (missing) shape means the
@@ -135,8 +150,10 @@ class TestInTreeTables(CustomTestCase):
 
     def test_rows_are_unique_and_resolve_on_the_pinned_aiter(self):
         pinned = _aiter_commit().startswith(_TABLES_AITER)
+        gated_on = {switch: "1" for switch in tables.GATED_CSVS.values()}
         for table in tables.TABLES:
-            csvs = table.csv_paths()
+            with mock.patch.dict(os.environ, gated_on):
+                csvs = table.csv_paths()
             if not csvs:
                 continue
             with self.subTest(table.name):
