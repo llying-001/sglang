@@ -22,6 +22,13 @@ else:
     _MERGE_DOT_PRECISION = tl.constexpr("ieee")
 
 
+def kkt_no_fill() -> bool:
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import is_gfx1250_supported
+
+    return envs.SGLANG_ROCM_GDN_PREFILL_KKT_NO_FILL.get() and is_gfx1250_supported()
+
+
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
@@ -55,6 +62,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     HEAD_MAJOR: tl.constexpr = False,
+    STORE_UPPER: tl.constexpr = False,
 ):
     """
     Fused kernel: compute beta * K @ K^T (lower triangular) + solve_tril (I+A)^{-1} in one pass.
@@ -371,6 +379,16 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         b_Ai33.to(p_A33.dtype.element_ty),
         mask=m_tc3[:, None] & ((3 * BC + o_i) < BT)[None, :],
     )
+    if STORE_UPPER:
+        # The zero blocks above the diagonal: every row of A is then written, so A need
+        # not be zero-filled.
+        b_z = tl.zeros([BC, BC], dtype=A.dtype.element_ty)
+        tl.store(p_A00 + BC, b_z, mask=m_tc0[:, None])
+        tl.store(p_A00 + 2 * BC, b_z, mask=m_tc0[:, None])
+        tl.store(p_A00 + 3 * BC, b_z, mask=m_tc0[:, None])
+        tl.store(p_A11 + BC, b_z, mask=m_tc1[:, None])
+        tl.store(p_A11 + 2 * BC, b_z, mask=m_tc1[:, None])
+        tl.store(p_A22 + BC, b_z, mask=m_tc2[:, None])
 
 
 @triton.jit
@@ -786,7 +804,10 @@ def chunk_gated_delta_rule_fwd_intra(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     # Step 1: fused kkt + solve_tril
-    A = torch.zeros(B, T, H, BT, device=k.device, dtype=k.dtype)
+    no_fill = kkt_no_fill()
+    A = (torch.empty if no_fill else torch.zeros)(
+        B, T, H, BT, device=k.device, dtype=k.dtype
+    )
     head_major = use_gfx115_kernels()
     chunk_gated_delta_rule_fwd_kkt_solve_kernel[
         (B * H, NT) if head_major else (NT, B * H)
@@ -804,6 +825,7 @@ def chunk_gated_delta_rule_fwd_intra(
         K=K,
         BT=BT,
         BC=BC,
+        STORE_UPPER=no_fill,
     )
 
     # Step 2: recompute_w_u
