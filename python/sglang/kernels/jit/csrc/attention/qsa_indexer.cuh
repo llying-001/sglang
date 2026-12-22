@@ -138,6 +138,107 @@ SGL_DEVICE void qsa_mrope_apply(
   ov.store(out_row, lane);  // offset is in vector units
 }
 
+/// \brief `qsa_mrope_apply` in three steps, so that its dependent loads can be
+/// issued early: the lane's `axis_map` entries (position independent), then its
+/// cos/sin values for given positions, then the rotation (same arithmetic).
+template <int kHeadDim, bool kIsNeox>
+SGL_DEVICE int32_t qsa_mrope_pair(int32_t d, int32_t rotary_dim) {
+  if constexpr (kIsNeox) {
+    return d < rotary_dim / 2 ? d : d - rotary_dim / 2;
+  } else {
+    return d / 2;
+  }
+}
+
+template <int kHeadDim, bool kIsNeox>
+SGL_DEVICE void qsa_mrope_load_axes(
+    const int32_t* __restrict__ axis_map, const int32_t rotary_dim, int32_t (&ax)[kHeadDim / device::kWarpThreads]) {
+  constexpr int kPerLane = kHeadDim / device::kWarpThreads;
+  const uint32_t lane = threadIdx.x % device::kWarpThreads;
+  // Loads outside lane-dependent branches (clamped index), so they issue together.
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const int32_t d = static_cast<int32_t>(lane * kPerLane) + i;
+    const bool rot = d < rotary_dim;
+    const int32_t a = axis_map[rot ? qsa_mrope_pair<kHeadDim, kIsNeox>(d, rotary_dim) : 0];
+    ax[i] = rot ? a : 0;
+  }
+}
+
+template <typename T, int kHeadDim, bool kIsNeox>
+SGL_DEVICE void qsa_mrope_load_coef(
+    const float* __restrict__ cos_sin_cache,
+    const int32_t (&ax)[kHeadDim / device::kWarpThreads],
+    const int64_t pos0,
+    const int64_t pos1,
+    const int64_t pos2,
+    const int32_t rotary_dim,
+    float (&c)[kHeadDim / device::kWarpThreads],
+    float (&s)[kHeadDim / device::kWarpThreads]) {
+  constexpr int kPerLane = kHeadDim / device::kWarpThreads;
+  const uint32_t lane = threadIdx.x % device::kWarpThreads;
+  const int32_t half = rotary_dim / 2;
+  // Lanes past rotary_dim read pair 0 of the axis-0 row (a valid address); the
+  // rotation passes those dims through without using c / s. No lane-dependent
+  // branch here, so the loads issue together.
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const int32_t d = static_cast<int32_t>(lane * kPerLane) + i;
+    const int32_t p = d < rotary_dim ? qsa_mrope_pair<kHeadDim, kIsNeox>(d, rotary_dim) : 0;
+    const int64_t ps = ax[i] == 0 ? pos0 : (ax[i] == 1 ? pos1 : pos2);
+    const float* row = cos_sin_cache + ps * rotary_dim;
+    c[i] = eager_round<T>(row[p]);
+    s[i] = eager_round<T>(row[half + p]);
+  }
+}
+
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox>
+SGL_DEVICE void qsa_mrope_apply_coef(
+    const T* __restrict__ smem_row,
+    TOut* __restrict__ out_row,
+    const float (&c)[kHeadDim / device::kWarpThreads],
+    const float (&s)[kHeadDim / device::kWarpThreads],
+    const int32_t rotary_dim) {
+  using namespace device;
+  constexpr int kPerLane = kHeadDim / kWarpThreads;
+  using out_vec_t = AlignedVector<TOut, kPerLane>;
+  const uint32_t lane = threadIdx.x % kWarpThreads;
+  const int32_t half = rotary_dim / 2;
+
+  out_vec_t ov;
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const int32_t d = static_cast<int32_t>(lane * kPerLane) + i;
+    T o;
+    if constexpr (kIsNeox) {
+      if (d < half) {
+        const float nd = static_cast<float>(smem_row[d]);
+        const float np = static_cast<float>(smem_row[d + half]);
+        o = DTypeTrait<T>::from(eager_round<T>(nd * c[i]) - eager_round<T>(np * s[i]));
+      } else if (d < rotary_dim) {
+        const float nd = static_cast<float>(smem_row[d]);
+        const float np = static_cast<float>(smem_row[d - half]);
+        o = DTypeTrait<T>::from(eager_round<T>(nd * c[i]) + eager_round<T>(np * s[i]));
+      } else {
+        o = smem_row[d];
+      }
+    } else {
+      if (d < rotary_dim) {
+        const int32_t q = (d % 2 == 0) ? d + 1 : d - 1;
+        const float nd = static_cast<float>(smem_row[d]);
+        const float nq = static_cast<float>(smem_row[q]);
+        const float t1 = eager_round<T>(nd * c[i]);
+        const float t2 = eager_round<T>(nq * s[i]);
+        o = DTypeTrait<T>::from((d % 2 == 0) ? t1 - t2 : t1 + t2);
+      } else {
+        o = smem_row[d];
+      }
+    }
+    ov[i] = qsa_storage_cast<TOut>(o);
+  }
+  ov.store(out_row, lane);  // offset is in vector units
+}
+
 /**
  * \brief Gemma RMSNorm of one row into shared memory (warp-cooperative).
  *
@@ -190,6 +291,52 @@ SGL_DEVICE void qsa_gemma_norm_row(
   for (int i = 0; i < kPerLane; ++i) {
     const float wf = static_cast<float>(wv[i]);
     smem_row[lane * kPerLane + i] = DTypeTrait<T>::from(xf[i] * nf * (1.0f + wf));
+  }
+  __syncwarp();
+}
+
+/// \brief `qsa_gemma_norm_row` with every load outside lane-dependent branches
+/// (lanes past the partial layout read lane 0's elements and contribute 0), so
+/// they issue together. Same arithmetic: bit-identical.
+template <typename T, int kHeadDim>
+SGL_DEVICE void qsa_gemma_norm_row_v2(
+    const T* __restrict__ x_row, const T* __restrict__ weight, const float eps, T* __restrict__ smem_row) {
+  using namespace device;
+  constexpr int kPerLane = kHeadDim / kWarpThreads;
+  using vec_t = AlignedVector<T, kPerLane>;
+  const uint32_t lane = threadIdx.x % kWarpThreads;
+  static_assert(kHeadDim % 8 == 0);
+  constexpr uint32_t kNormThreads = kHeadDim / 8;
+  const bool norm_lane = lane < kNormThreads;
+  const uint32_t nl = norm_lane ? lane : 0;
+
+  vec_t xv, wv;
+  AlignedVector<T, 4> va, vb;
+  xv.load(x_row, lane);  // offset is in vector units
+  wv.load(weight, lane);
+  va.load(x_row, nl * 2);      // elements [8*lane, 8*lane+4)
+  vb.load(x_row, nl * 2 + 1);  // elements [8*lane+4, 8*lane+8)
+
+  float ss = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float f = static_cast<float>(va[i]);
+    ss += f * f;
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float f = static_cast<float>(vb[i]);
+    ss += f * f;
+  }
+  ss = norm_lane ? ss : 0.0f;
+  ss = warp::reduce_sum(ss);
+  const float nf = math::rsqrt(ss / kHeadDim + eps);
+
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const float xf = static_cast<float>(xv[i]);
+    const float wf = static_cast<float>(wv[i]);
+    smem_row[lane * kPerLane + i] = DTypeTrait<T>::from(xf * nf * (1.0f + wf));
   }
   __syncwarp();
 }
@@ -500,10 +647,13 @@ __global__ __launch_bounds__(512) void qsa_index_prep_compress_kernel(
  * 4 * rows_per_cta + j compresses group row0 + j concurrently, with no block barrier:
  * a member slot that a row of this CTA stores in this launch is read from that row's
  * raw K in `qk` (the bits the ring store writes), any other from the ring, which no
- * CTA of this launch writes; the group-start RoPE coordinates likewise. All loads
- * that do not depend on each other are issued up front, so the critical path is
- * group_locs -> ring rows / coordinates -> cos/sin instead of the q prep followed
- * by that chain. Same arithmetic in the same order: outputs are bit-identical.
+ * CTA of this launch writes; the group-start RoPE coordinates likewise. Loads that
+ * do not depend on each other are issued together (the axis map and weights up
+ * front, the cos/sin rows as soon as the positions are known, the members of a
+ * ratio-4 group at once), so a q row takes two dependent round trips and a group
+ * two (three when the guessed group-start coordinates miss) instead of the q prep
+ * followed by a chain of about seven. Same arithmetic in the same order: outputs
+ * are bit-identical.
  */
 template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
 __global__ __launch_bounds__(640) void qsa_index_prep_compress_v2_kernel(
@@ -533,14 +683,19 @@ __global__ __launch_bounds__(640) void qsa_index_prep_compress_v2_kernel(
         const int64_t ax = a < qp.num_axes ? a : 0;
         pos[a] = qp.positions[ax * qp.positions_stride + token];
       }
+      int32_t rope_ax[kPerLane];
+      qsa_mrope_load_axes<kHeadDim, kIsNeox>(qp.axis_map, qp.rotary_dim, rope_ax);
+      float rope_c[kPerLane], rope_s[kPerLane];
+      qsa_mrope_load_coef<T, kHeadDim, kIsNeox>(
+          qp.cos_sin_cache, rope_ax, pos[0], pos[1], pos[2], qp.rotary_dim, rope_c, rope_s);
       for (int32_t h = static_cast<int32_t>(warp); h < qp.q_heads_padded; h += 4) {
         TOut* out_row =
             static_cast<TOut*>(qp.q_out) + (static_cast<int64_t>(token) * qp.q_heads_padded + h) * kHeadDim;
         if (h < qp.num_q_heads) {
           const T* x_row = static_cast<const T*>(qp.qk) + qk_row + h * kHeadDim;
-          qsa_gemma_norm_row<T, kHeadDim>(x_row, static_cast<const T*>(qp.weight), qp.eps, smem_rows[warp_all]);
-          qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
-              smem_rows[warp_all], out_row, qp.cos_sin_cache, qp.axis_map, pos, qp.rotary_dim);
+          qsa_gemma_norm_row_v2<T, kHeadDim>(x_row, static_cast<const T*>(qp.weight), qp.eps, smem_rows[warp_all]);
+          qsa_mrope_apply_coef<T, TOut, kHeadDim, kIsNeox>(
+              smem_rows[warp_all], out_row, rope_c, rope_s, qp.rotary_dim);
         } else {
           out_vec_t zv;
           zv.fill(DTypeTrait<TOut>::from(0.0f));
@@ -561,52 +716,140 @@ __global__ __launch_bounds__(640) void qsa_index_prep_compress_v2_kernel(
     const int32_t j = static_cast<int32_t>(warp_all) - 4 * rows_per_cta;
     const int32_t group = row0 + j;
     if (j < rows_per_cta && group < cp.num_groups) {
-      // This CTA's ring stores of this launch: slot of row row0 + t (or -1).
+      // This CTA's ring stores of this launch: slot (or -1) and coordinates of row row0 + t.
       int64_t own_loc[4];
+      int64_t own_pos[4][3];
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
-        own_loc[t] = (t < rows_per_cta && row0 + t < params.num_tokens) ? qp.cache_loc[row0 + t] : int64_t{-1};
+        const bool owned = t < rows_per_cta && row0 + t < params.num_tokens;
+        const int32_t tr = owned ? row0 + t : row0;  // a valid row, so the loads need no branch
+        const int64_t l = qp.cache_loc[tr];
+        own_loc[t] = owned ? l : int64_t{-1};
+#pragma unroll
+        for (int a = 0; a < 3; ++a) {
+          const int64_t ax = a < qp.num_axes ? a : 0;
+          const int64_t p = qp.positions[ax * qp.positions_stride + tr];
+          own_pos[t][a] = owned ? p : int64_t{0};
+        }
       }
-      const int32_t* locs = cp.group_locs + group * cp.compress_ratio;
-      const int32_t loc0 = locs[0];
+      int32_t rope_ax[kPerLane];
+      qsa_mrope_load_axes<kHeadDim, kIsNeox>(cp.axis_map, cp.rotary_dim, rope_ax);
+      float wf[kPerLane];
+#pragma unroll
+      for (int i = 0; i < kPerLane; ++i) {
+        wf[i] = static_cast<float>(static_cast<const T*>(cp.weight)[lane * kPerLane + i]);
+      }
+      const int32_t ratio = cp.compress_ratio;
+      const int32_t* locs = cp.group_locs + group * ratio;
       const int64_t write_loc = cp.write_locs[group];
+      const T* qk_k = static_cast<const T*>(qp.qk) + qp.num_q_heads * kHeadDim;
+      const int64_t qk_stride = (qp.num_q_heads + 1) * kHeadDim;
       float mf[kPerLane];
       float acc[kPerLane];
-      for (int32_t r = 0; r < cp.compress_ratio; ++r) {
-        const int32_t loc = locs[r];
-        const T* src = static_cast<const T*>(cp.key_state_buffer) + static_cast<int64_t>(loc) * kHeadDim;
+      int64_t pos[3];
+      float rope_c[kPerLane], rope_s[kPerLane];
+      // Group-start coordinates and their cos/sin rows: from this launch's rows, else
+      // from the ring. In the second case the cos/sin rows are fetched first for a guess
+      // (this row's coordinates minus ratio - 1 on every axis: consecutive text
+      // positions) and fetched again only if the ring entry differs.
+      auto group_coordinates = [&]() {
+        const int32_t loc0 = locs[0];
+        int32_t own0 = -1;
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-          if (own_loc[t] == loc) {
-            src = static_cast<const T*>(qp.qk) + static_cast<int64_t>(row0 + t) * (qp.num_q_heads + 1) * kHeadDim +
-                  qp.num_q_heads * kHeadDim;
-            break;
+          if (own0 < 0 && own_loc[t] == loc0) own0 = t;
+        }
+        if (own0 >= 0) {
+#pragma unroll
+          for (int a = 0; a < 3; ++a) {
+            int64_t p = own_pos[0][a];
+#pragma unroll
+            for (int t = 1; t < 4; ++t) {
+              if (t == own0) p = own_pos[t][a];
+            }
+            pos[a] = p;
+          }
+          qsa_mrope_load_coef<T, kHeadDim, kIsNeox>(
+              cp.cos_sin_cache, rope_ax, pos[0], pos[1], pos[2], cp.rotary_dim, rope_c, rope_s);
+        } else {
+          int64_t guess[3];
+#pragma unroll
+          for (int a = 0; a < 3; ++a) {
+            int64_t p = own_pos[0][a];
+#pragma unroll
+            for (int t = 1; t < 4; ++t) {
+              if (t == j) p = own_pos[t][a];
+            }
+            guess[a] = p >= ratio - 1 ? p - (ratio - 1) : 0;  // a valid cos/sin row
+          }
+          qsa_mrope_load_coef<T, kHeadDim, kIsNeox>(
+              cp.cos_sin_cache, rope_ax, guess[0], guess[1], guess[2], cp.rotary_dim, rope_c, rope_s);
+#pragma unroll
+          for (int a = 0; a < 3; ++a) {
+            pos[a] = cp.rope_position_buffer[static_cast<int64_t>(loc0) * 3 + a];
+          }
+          if (pos[0] != guess[0] || pos[1] != guess[1] || pos[2] != guess[2]) {
+            qsa_mrope_load_coef<T, kHeadDim, kIsNeox>(
+                cp.cos_sin_cache, rope_ax, pos[0], pos[1], pos[2], cp.rotary_dim, rope_c, rope_s);
           }
         }
-        vec_t v;
-        v.load(src, lane);
+      };
+      if (ratio == 4) {
+        vec_t v[4];
+        // All member loads in flight at once (a runtime trip count would wait on each),
+        // after all four slots (loaded inside the loop, each would wait on the last).
+        int32_t mloc[4];
 #pragma unroll
-        for (int i = 0; i < kPerLane; ++i) {
-          const float f = static_cast<float>(v[i]);
-          acc[i] = (r == 0) ? f : acc[i] + f;
+        for (int r = 0; r < 4; ++r) {
+          mloc[r] = locs[r];
         }
-      }
-      int64_t pos[3];
-      int32_t own0 = -1;
+        const T* src[4];
 #pragma unroll
-      for (int t = 0; t < 4; ++t) {
-        if (own0 < 0 && own_loc[t] == loc0) own0 = t;
-      }
+        for (int r = 0; r < 4; ++r) {
+          src[r] = static_cast<const T*>(cp.key_state_buffer) + static_cast<int64_t>(mloc[r]) * kHeadDim;
 #pragma unroll
-      for (int a = 0; a < 3; ++a) {
-        if (own0 >= 0) {
-          const int64_t ax = a < qp.num_axes ? a : 0;
-          pos[a] = qp.positions[ax * qp.positions_stride + row0 + own0];
-        } else {
-          pos[a] = cp.rope_position_buffer[static_cast<int64_t>(loc0) * 3 + a];
+          for (int t = 3; t >= 0; --t) {
+            if (own_loc[t] == mloc[r]) src[r] = qk_k + static_cast<int64_t>(row0 + t) * qk_stride;
+          }
         }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          v[r].load(src[r], lane);
+        }
+        // Before the member sums, so that the cos/sin loads join the member loads in
+        // flight; the barrier keeps the scheduler from hoisting the sums (and their
+        // waits) above them.
+        group_coordinates();
+#ifdef USE_ROCM
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+          for (int i = 0; i < kPerLane; ++i) {
+            const float f = static_cast<float>(v[r][i]);
+            acc[i] = (r == 0) ? f : acc[i] + f;
+          }
+        }
+      } else {
+        for (int32_t r = 0; r < ratio; ++r) {
+          const int32_t loc = locs[r];
+          const T* src = static_cast<const T*>(cp.key_state_buffer) + static_cast<int64_t>(loc) * kHeadDim;
+#pragma unroll
+          for (int t = 3; t >= 0; --t) {
+            if (own_loc[t] == loc) src = qk_k + static_cast<int64_t>(row0 + t) * qk_stride;
+          }
+          vec_t vg;
+          vg.load(src, lane);
+#pragma unroll
+          for (int i = 0; i < kPerLane; ++i) {
+            const float f = static_cast<float>(vg[i]);
+            acc[i] = (r == 0) ? f : acc[i] + f;
+          }
+        }
+        group_coordinates();
       }
-      const float inv_ratio = 1.0f / static_cast<float>(cp.compress_ratio);
+      const float inv_ratio = 1.0f / static_cast<float>(ratio);
 #pragma unroll
       for (int i = 0; i < kPerLane; ++i) {
         const T m = DTypeTrait<T>::from(acc[i] * inv_ratio);
@@ -626,13 +869,11 @@ __global__ __launch_bounds__(640) void qsa_index_prep_compress_v2_kernel(
       const float nf = math::rsqrt(ss / kHeadDim + cp.eps);
 #pragma unroll
       for (int i = 0; i < kPerLane; ++i) {
-        const float wf = static_cast<float>(static_cast<const T*>(cp.weight)[lane * kPerLane + i]);
-        smem_rows[16 + j][lane * kPerLane + i] = DTypeTrait<T>::from(mf[i] * nf * (1.0f + wf));
+        smem_rows[16 + j][lane * kPerLane + i] = DTypeTrait<T>::from(mf[i] * nf * (1.0f + wf[i]));
       }
       __syncwarp();
       TOut* out_row = static_cast<TOut*>(cp.compressed_k_buffer) + write_loc * kHeadDim;
-      qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
-          smem_rows[16 + j], out_row, cp.cos_sin_cache, cp.axis_map, pos, cp.rotary_dim);
+      qsa_mrope_apply_coef<T, TOut, kHeadDim, kIsNeox>(smem_rows[16 + j], out_row, rope_c, rope_s, cp.rotary_dim);
     }
   }
 
