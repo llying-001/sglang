@@ -2337,22 +2337,57 @@ class Qwen4ExpAttentionDecoderLayer(
             alt_stream.wait_stream(current_stream)
         # A HIP graph starts a forked branch sooner when it is captured first.
         indexer_first = overlap_indexer and self.alt_stream is None
-        if indexer_first:
+        # The indexer is the longer branch: with SGLANG_ROCM_QSA_INDEXER_OVERLAP_SWAP
+        # it stays on the current stream and the Q/K/V projection, with its K/V
+        # store, takes the side stream, so no cross-stream edge waits on the
+        # critical path. MTP decode steps, whose indexer is a lookup, keep the sides.
+        swap_streams = (
+            indexer_first and envs.SGLANG_ROCM_QSA_INDEXER_OVERLAP_SWAP.get()
+        )
+        if swap_streams:
+            sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
+            should_reuse = getattr(
+                sparse_backend, "should_reuse_mtp_sparse_indices", None
+            )
+            swap_streams = should_reuse is None or not should_reuse(forward_batch)
+        if indexer_first and not swap_streams:
             with torch.cuda.stream(alt_stream):
                 topk_indices = self._compute_qsa_topk_indices(
                     hidden_states, positions, forward_batch
                 )
 
-        q, k, v, gate = self._prepare_qkv_gate(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-        )
-        if self.kv_fp4_quant:
-            k = _kv_fp4_round_trip(k, self.head_dim)
-            v = _kv_fp4_round_trip(v, self.head_dim)
+        with torch.cuda.stream(alt_stream) if swap_streams else nullcontext():
+            q, k, v, gate = self._prepare_qkv_gate(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+            if self.kv_fp4_quant:
+                k = _kv_fp4_round_trip(k, self.head_dim)
+                v = _kv_fp4_round_trip(v, self.head_dim)
+            mode = forward_batch.forward_mode
+            # Decode and target verify store every row's K/V before the paged
+            # attention reads the pool, the store RadixAttention would issue.
+            if swap_streams and (mode.is_decode() or mode.is_target_verify()):
+                sparse_backend.kv_layers.layer(self.attn.layer_id).store(
+                    self.attn,
+                    forward_batch.out_cache_loc,
+                    k.view(-1, self.attn.tp_k_head_num, self.attn.qk_head_dim),
+                    v.view(-1, self.attn.tp_v_head_num, self.attn.v_head_dim),
+                )
+                attention_kwargs["save_kv_cache"] = False
 
-        if overlap_indexer:
+        if swap_streams:
+            topk_indices = self._compute_qsa_topk_indices(
+                hidden_states, positions, forward_batch
+            )
+            current_stream.wait_stream(alt_stream)
+            # Allocated on alt_stream, consumed on the current stream.
+            for tensor in (q, k, v, gate):
+                if tensor is not None:
+                    tensor.record_stream(current_stream)
+            attention_kwargs["topk_indices"] = topk_indices
+        elif overlap_indexer:
             if not indexer_first:
                 with torch.cuda.stream(alt_stream):
                     topk_indices = self._compute_qsa_topk_indices(
