@@ -1382,6 +1382,10 @@ class Envs:
     # the routed rows) in place of the router's barrier/top-k and aiter's quant kernel.
     # Takes effect only with AITER_QWEN38_MOE_FRONTEND=1 (else aiter re-routes the ids).
     SGLANG_QWEN38_MOE_FRONTEND = EnvBool(False)
+    # Qwen3.8-Flash-Next MoE on gfx1250 where the routing front does not apply (prefill):
+    # aiter's top-k gating softmax and the shared-expert append (gate GEMV + sigmoid) as
+    # one Gluon launch with the same ids and weights bit for bit.
+    SGLANG_QWEN38_PREFILL_TOPK_APPEND = EnvBool(False)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")

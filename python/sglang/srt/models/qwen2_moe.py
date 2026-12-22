@@ -814,6 +814,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         clear_presort()
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
+        if (
+            _is_gfx1250
+            and _use_aiter
+            and self.enable_shared_expert_fusion
+            and not defer_finalize
+            and envs.SGLANG_QWEN38_PREFILL_TOPK_APPEND.get()
+        ):
+            from sglang.kernels.ops.moe.qwen38_topk_append import (
+                topk_append_for_block,
+            )
+
+            topk_output = topk_append_for_block(self, hidden_states, router_logits)
+            if topk_output is not None:
+                return self.experts(hidden_states, topk_output)
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
             if not self.supports_deferred_finalize:
