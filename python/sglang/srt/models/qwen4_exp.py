@@ -20,6 +20,7 @@ from sglang.kernels.ops.elementwise.elementwise import (
     fused_sigmoid_mul,
     fused_sigmoid_mul_fp8_linear,
     fused_sigmoid_mul_fp8_linear_applies,
+    prequant_fp8_linear,
 )
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.configs.qwen4_exp import (
@@ -2337,6 +2338,12 @@ class Qwen4ExpAttentionDecoderLayer(
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if fused_sigmoid_mul_fp8_linear_applies(attn_output, gate, self.o_proj):
             return fused_sigmoid_mul_fp8_linear(attn_output, gate, self.o_proj)
+        if gate is None:
+            # The attention backend gated the output and its gate kernel already
+            # quantized it (ATTN_GLUE).
+            output = prequant_fp8_linear(attn_output, self.o_proj)
+            if output is not None:
+                return output
         if gate is not None:
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the

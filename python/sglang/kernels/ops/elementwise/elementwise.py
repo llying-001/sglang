@@ -25,6 +25,7 @@ def _fused_sigmoid_mul_kernel(
     QUANT: tl.constexpr = False,
     ROUND_SIGMOID: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    STORE_OUT: tl.constexpr = False,  # with QUANT: also store the unquantized output
 ):
     """Fuse sigmoid(gate) * attn_output into a single kernel."""
     if USE_PDL:
@@ -52,6 +53,8 @@ def _fused_sigmoid_mul_kernel(
         y_q = tl.clamp(y * (1.0 / y_s), -448.0, 448.0).to(q_ptr.dtype.element_ty)
         tl.store(q_ptr + attn_off, y_q, mask=mask)
         tl.store(s_ptr + pid_row, y_s)
+        if STORE_OUT:
+            tl.store(output_ptr + attn_off, result, mask=mask)
     else:
         tl.store(output_ptr + attn_off, result, mask=mask)
 
@@ -111,11 +114,25 @@ def fused_sigmoid_mul(
         out = attn_output if inplace else torch.empty_like(attn_output)
     block_h = 1024 if guard_or_true(num_tokens < 1024) else 2048
     kwargs = {}
-    if quant:  # one block per row; returns per-token FP8 (q, scale [T, 1])
+    # ATTN_GLUE: also produce the per-token FP8 copy of the (bf16) output and attach
+    # it as `out.c_gdn_fp8`; the gated output's FP8 linear (prequant_fp8_linear) then
+    # skips its own quant kernel. For callers that apply the gate themselves (the QSA
+    # attention backend).
+    attach = (
+        not quant
+        and _OPT_ATTN_GLUE
+        and _is_hip
+        and attn_output.is_cuda
+        and out.ndim == 2
+        and out.dtype == torch.bfloat16
+        and hidden_dim <= 8192
+        and not torch.compiler.is_compiling()
+    )
+    if quant or attach:  # one block per row; per-token FP8 (q, scale [T, 1])
         block_h = triton.next_power_of_2(hidden_dim)
-        q = torch.empty_like(attn_output, dtype=torch.float8_e4m3fn)
+        q = torch.empty(out.shape, dtype=torch.float8_e4m3fn, device=out.device)
         s = torch.empty((num_tokens, 1), dtype=torch.float32, device=q.device)
-        kwargs = {"q_ptr": q, "s_ptr": s, "QUANT": True}
+        kwargs = {"q_ptr": q, "s_ptr": s, "QUANT": True, "STORE_OUT": attach}
     grid = (num_tokens, triton.cdiv(hidden_dim, block_h))
     use_pdl = is_arch_support_pdl()
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
@@ -134,6 +151,8 @@ def fused_sigmoid_mul(
         **kwargs,
         **pdl_kwargs,
     )
+    if attach:
+        out.c_gdn_fp8 = (q, s)
     return (q, s) if quant else out
 
 
@@ -147,13 +166,20 @@ def fused_sigmoid_mul_fp8_linear_applies(
     a TP1 Quark per-channel FP8 linear with dynamic per-token input, no bias."""
     if not (_OPT_ATTN_GLUE and is_hip() and gate is not None and attn_output.is_cuda):
         return False
-    scheme = getattr(linear, "scheme", None)
     return (
         attn_output.ndim == 2
         and attn_output.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and gate.dtype == torch.bfloat16
         and attn_output.shape[0] > 0
-        and type(scheme).__name__ == "QuarkW8A8Fp8"
+        and _per_token_fp8_linear(linear)
+    )
+
+
+def _per_token_fp8_linear(linear: torch.nn.Module) -> bool:
+    # TP1 Quark per-channel FP8 weights with dynamic per-token input, no bias.
+    scheme = getattr(linear, "scheme", None)
+    return (
+        type(scheme).__name__ == "QuarkW8A8Fp8"
         and scheme.per_token
         and scheme.weight_qscheme == "per_channel"
         and getattr(linear, "input_scale", None) is None
@@ -174,6 +200,25 @@ def fused_sigmoid_mul_fp8_linear(
     from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
 
     q, scale = fused_sigmoid_mul(attn_output, gate, quant=True)
+    return apply_fp8_linear(
+        q,
+        linear.weight,
+        linear.weight_scale,
+        input_scale=scale,
+        cutlass_fp8_supported=linear.scheme.cutlass_fp8_supported,
+        use_per_token_if_dynamic=True,
+    )
+
+
+def prequant_fp8_linear(attn_output: torch.Tensor, linear: torch.nn.Module):
+    """linear(attn_output) from the per-token FP8 copy fused_sigmoid_mul attached to
+    attn_output (ATTN_GLUE), or None when there is none or the linear cannot take it."""
+    fp8 = getattr(attn_output, "c_gdn_fp8", None)
+    if fp8 is None or not _per_token_fp8_linear(linear):
+        return None
+    from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
+
+    q, scale = fp8
     return apply_fp8_linear(
         q,
         linear.weight,
