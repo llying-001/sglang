@@ -1388,6 +1388,11 @@ class Envs:
     # table, mostly aiter's compute-bound a8w8 kernel with the per-token / per-channel
     # scales applied in its epilogue. Bit-equal output.
     AITER_QWEN38_PREFILL_PTPC_TILES = EnvBool(False)
+    # Read by aiter (aiter/ops/flydsl/qwen38_prefill_bf16.py): for more than 256 tokens on
+    # gfx1250 the MoE router gate GEMM (bf16, M x 512 x 2560) runs aiter's Gluon
+    # gemm_a16w16 with a config from aiter's qwen38_prefill_bf16.csv instead of the
+    # generic default config. Bit-equal output.
+    AITER_QWEN38_PREFILL_BF16 = EnvBool(False)
     # Set this to 1 to stop sglang from clearing an inherited
     # ROCPROFILER_REGISTER_LIBRARY.
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
