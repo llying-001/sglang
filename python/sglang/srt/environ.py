@@ -1423,6 +1423,10 @@ class Envs:
     # kernel with one program per chunk for all heads (instead of per chunk and head).
     # Bitwise-equal output.
     SGLANG_ROCM_GDN_PREFILL_GLUON_GATE = EnvBool(False)
+    # With SGLANG_ROCM_GDN_PREFILL_FUSED_O: kkt + solve_tril, recompute_w_u and the chunk
+    # q k^T run as one Triton kernel (fla/chunk_fwd.py) that keeps (I + A)^{-1} in
+    # registers, so A is never written, zero-filled or re-read and k is read once.
+    SGLANG_ROCM_GDN_PREFILL_FUSED_INTRA = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
