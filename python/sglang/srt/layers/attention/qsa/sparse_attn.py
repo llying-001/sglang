@@ -1,5 +1,6 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+import os
 from typing import Optional
 
 import torch
@@ -665,6 +666,11 @@ def _sparse_gqa_decode_combine(
 # Programs one split-K decode launch aims for: enough to spread a few rows'
 # 2K-token selections over every CU without splitting below one key tile.
 _DECODE_SPLIT_TARGET_PROGRAMS = 512
+_RETUNED_DECODE_CONFIG = (32, 512, 4, 3)
+
+
+def _sparse_decode_retuned() -> bool:
+    return os.environ.get("SGLANG_QWEN38_OPT_SPARSE_DECODE", "0") == "1"
 
 
 def sparse_gqa_decode_splitk_triton(
@@ -677,6 +683,7 @@ def sparse_gqa_decode_splitk_triton(
     seq_lens,
     scale,
     num_splits: Optional[int] = None,
+    config: Optional[tuple] = None,
 ):
     """Sparse GQA decode / verify over KV-pool slots, split over the selection.
 
@@ -695,10 +702,18 @@ def sparse_gqa_decode_splitk_triton(
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
-    block_n = 64
+    if config is None and _sparse_decode_retuned():
+        config = _RETUNED_DECODE_CONFIG
+    # (key tile, target programs, num_warps, num_stages)
+    block_n, target_programs, num_warps, num_stages = config or (
+        64,
+        _DECODE_SPLIT_TARGET_PROGRAMS,
+        4,
+        1,
+    )
     num_tiles = triton.cdiv(topk, block_n)
     if num_splits is None:
-        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
+        num_splits = triton.cdiv(target_programs, rows * num_kv_heads)
     num_splits = max(1, min(num_splits, num_tiles))
     tiles_per_split = triton.cdiv(num_tiles, num_splits)
     num_splits = triton.cdiv(num_tiles, tiles_per_split)
@@ -740,8 +755,8 @@ def sparse_gqa_decode_splitk_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SPLIT_LEN=tiles_per_split * block_n,
-        num_warps=4,
-        num_stages=1,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     _sparse_gqa_decode_combine[(rows, num_q_heads)](
         part_out,
