@@ -17,7 +17,7 @@ recompute_w_u + q k^T kernel run on a side stream; the h+o kernel starts after k
 and waits per chunk on the flags the side kernel publishes.
 
 SGLANG_ROCM_GDN_PREFILL_GLUON_GATE (with FUSED_IO): the gates + cumsum kernel is the Gluon
-one (one program per chunk for all heads).
+one (one program per chunk for all heads) for batches of at least 128 chunks.
 
 SGLANG_ROCM_GDN_PREFILL_FUSED_INTRA: kkt_solve, recompute_w_u and chunk_gated_qk run as one
 kernel (fla/chunk_fwd.py: chunk_gated_delta_rule_fwd_intra_qk_kernel).
@@ -55,6 +55,7 @@ from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKerne
 from sglang.srt.utils import use_gfx115_kernels
 
 CHUNK_SIZE = 64
+_GLUON_GATE_MIN_CHUNKS = 128
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -329,7 +330,12 @@ def chunk_gated_delta_rule_fused_o(
         )
     else:
         q, k = qk_l2norm_strided(q, k)
-        if envs.SGLANG_ROCM_GDN_PREFILL_GLUON_GATE.get():
+        # One Gluon program per chunk: short batches leave the GPU mostly idle (in-server
+        # per layer: 2048 tokens 7.8 us vs 4.7 stock, 8192 8.0 vs 9.4, 16000 8.5 vs 33.9).
+        if (
+            envs.SGLANG_ROCM_GDN_PREFILL_GLUON_GATE.get()
+            and len(chunk_indices) >= _GLUON_GATE_MIN_CHUNKS
+        ):
             from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon
 
             g, beta = gdn_gfx1250_gluon.gdn_gate_cumsum_gluon(
