@@ -344,6 +344,28 @@ def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
     )
 
 
+_OPT_GDN_VERIFY = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_VERIFY")
+
+
+def _gdn_verify_projection_views(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    num_heads_qk: int,
+    num_heads_v: int,
+    head_qk: int,
+    head_v: int,
+):
+    """The outputs of fused_qkvzba_split_reshape_cat_contiguous as views of its
+    [q | k | v | z] and [b | a] inputs: mixed_qkv [T, qkv], z [T, HV, V], b/a [T, HV]."""
+    qkv_dim = 2 * num_heads_qk * head_qk + num_heads_v * head_v
+    v_dim = num_heads_v * head_v
+    mixed_qkv = mixed_qkvz[:, :qkv_dim]
+    z = mixed_qkvz[:, qkv_dim : qkv_dim + v_dim].unflatten(-1, (num_heads_v, head_v))
+    b = mixed_ba[:, :num_heads_v]
+    a = mixed_ba[:, num_heads_v : 2 * num_heads_v]
+    return mixed_qkv, z, b, a
+
+
 def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
     if not isinstance(hidden_states, tuple):
         return hidden_states
@@ -1045,7 +1067,29 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         use_fused_contiguous_unpack = (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
         )
-        if use_fused_proj_conv:
+        # The contiguous split kernel copies column ranges unchanged; the verify
+        # consumers (Conv1D update, ReplaySSM, gated norm) take the strided views.
+        use_verify_views = (
+            _OPT_GDN_VERIFY
+            and not use_fused_proj_conv
+            and use_fused_contiguous_unpack
+            and forward_batch.forward_mode.is_target_verify()
+            and self.attn_tp_size == 1
+            and isinstance(projected_states_qkvz, torch.Tensor)
+            and isinstance(projected_states_ba, torch.Tensor)
+            and projected_states_qkvz.stride(-1) == 1
+            and projected_states_ba.stride(-1) == 1
+        )
+        if use_verify_views:
+            mixed_qkv, z, b, a = _gdn_verify_projection_views(
+                projected_states_qkvz,
+                projected_states_ba,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.head_k_dim,
+                self.head_v_dim,
+            )
+        elif use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
             # it replaces these temporary B/A placeholders before recurrence.
             mixed_qkv = (projected_states_qkvz, projected_states_ba)
@@ -1108,7 +1152,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         z_shape_og = z.shape
         # reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        if use_strided_prefill_z:
+        if use_strided_prefill_z or use_verify_views:
             z_flat_shape = (z.numel() // z.shape[-1], z.shape[-1])
         else:
             z = z.reshape(-1, z.shape[-1])
@@ -1121,7 +1165,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = core_attn_out_pad
 
         nv = self.num_v_heads // self.attn_tp_size
-        if not use_strided_prefill_z and _fp8_tuple_input(self.out_proj, len(z) // nv):
+        if (
+            not use_strided_prefill_z
+            and not use_verify_views
+            and _fp8_tuple_input(self.out_proj, len(z) // nv)
+        ):
             fp8, _, _ = _layer_norm_fwd(
                 core_attn_out,
                 self.norm.weight,
