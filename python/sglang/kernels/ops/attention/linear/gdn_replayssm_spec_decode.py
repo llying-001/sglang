@@ -65,6 +65,35 @@ _TILED_COMMIT_RING = 16
 # built with the track snapshot is heavier, so with track rows the bound is lower.
 _TILED_COMMIT_MIN_PROGRAMS_PER_SM = 16
 _TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK = 4
+# SGLANG_ROCM_GDN_COMMIT_K_SPLIT: the tiled commit with each checkpoint tile split over
+# K as well, by batch size: (max batch, BV, BK, num_warps, heads per program, stages),
+# first match wins. Each entry is checked bit for bit against the stock commit: Triton's
+# lowering of the fold's dots depends on the tile, and not every split keeps the bits.
+_KSPLIT_COMMIT_TILES = ((1 << 30, 64, 64, 2, 8, 2),)
+
+
+def _ksplit_commit() -> bool:
+    return torch.version.hip is not None and envs.SGLANG_ROCM_GDN_COMMIT_K_SPLIT.get()
+
+
+def _tiled_commit_config(has_track: bool, K: int, B: int):
+    """(BV, BK, heads per program, stages, warps, min programs per SM)."""
+    if _ksplit_commit():
+        for max_batch, bv, bk, warps, hpp, stages in _KSPLIT_COMMIT_TILES:
+            if B <= max_batch and K % bk == 0:
+                return bv, bk, hpp, stages, warps, 0
+    return (
+        _TILED_COMMIT_BV,
+        K,
+        _TILED_COMMIT_HEADS_PER_PROGRAM,
+        _TILED_COMMIT_STAGES,
+        _TILED_COMMIT_WARPS,
+        (
+            _TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK
+            if has_track
+            else _TILED_COMMIT_MIN_PROGRAMS_PER_SM
+        ),
+    )
 
 
 @functools.lru_cache(maxsize=8)
@@ -104,16 +133,16 @@ def _mul_rn(x, y):
 def _use_tiled_commit(
     checkpoint_state, d_cache, k_cache, H, HV, V, K, B, has_track
 ) -> bool:
-    min_programs_per_sm = (
-        _TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK
-        if has_track
-        else _TILED_COMMIT_MIN_PROGRAMS_PER_SM
-    )
+    bv, bk, hpp, _, _, min_programs_per_sm = _tiled_commit_config(has_track, K, B)
     return (
         # FP32 state keeps the stock commit (the tiled fold differs there by an ULP).
         checkpoint_state.dtype in (torch.bfloat16, torch.float16)
         and d_cache.is_cuda
-        and (torch.version.hip is None or envs.SGLANG_ROCM_GDN_TILED_COMMIT.get())
+        and (
+            torch.version.hip is None
+            or envs.SGLANG_ROCM_GDN_TILED_COMMIT.get()
+            or _ksplit_commit()
+        )
         and _bitwise_checked_arch(d_cache.device.index)
         # The stock no-track fold is an FMA only through Triton's FP fusion.
         and triton.knobs.language.default_fp_fusion
@@ -122,12 +151,10 @@ def _use_tiled_commit(
         and k_cache.dtype == d_cache.dtype
         and K >= 16
         and K == triton.next_power_of_2(K)
-        and V % _TILED_COMMIT_BV == 0
+        and V % bv == 0
         and HV % H == 0
-        and HV % _TILED_COMMIT_HEADS_PER_PROGRAM == 0
-        and (V // _TILED_COMMIT_BV)
-        * B
-        * (checkpoint_state.shape[0] * HV // _TILED_COMMIT_HEADS_PER_PROGRAM)
+        and HV % hpp == 0
+        and (V // bv) * (K // bk) * B * (checkpoint_state.shape[0] * HV // hpp)
         >= min_programs_per_sm * _sm_count(d_cache.device.index)
     )
 
@@ -1015,10 +1042,18 @@ def gdn_replayssm_compact_commit_tiled_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    # K columns per program (0: all of K). The fold reduces over ring records only, so
+    # a split of K needs no cross-program sum.
+    BK: tl.constexpr = 0,
 ):
     """Bit-identical ``gdn_replayssm_compact_commit_kernel``: one program per (V tile,
     request, layer x HEADS_PER_PROGRAM heads), reading only the active ring prefix."""
-    i_v = tl.program_id(0)
+    if BK == 0 or BK == K:
+        i_v = tl.program_id(0)
+        o_k = tl.arange(0, K)
+    else:
+        i_v = tl.program_id(0) // (K // BK)
+        o_k = (tl.program_id(0) % (K // BK)) * BK + tl.arange(0, BK)
     i_n = tl.program_id(1)
     i_g = tl.program_id(2)
     i_layer = (i_g // (HV // HEADS_PER_PROGRAM)).to(tl.int64)
@@ -1057,7 +1092,6 @@ def gdn_replayssm_compact_commit_tiled_kernel(
     base = tl.load(cache_base + replay_idx * STRIDE_CB).to(tl.int32)
     o_t = tl.arange(0, MAX_CACHE_LEN)
     phys = (base + o_t) & (MAX_CACHE_LEN - 1)
-    o_k = tl.arange(0, K)
     o_v = i_v * BV + tl.arange(0, BV)
     mask_v = o_v < V
     tile = o_v[:, None] * K + o_k[None, :]
@@ -1714,16 +1748,12 @@ def commit_gdn_replayssm_circular(
         stride_track = 0
         stride_steps = 0
     if tiled:
-        grid = (
-            V // _TILED_COMMIT_BV,
-            B,
-            HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM,
-        )
+        tiled_bv, bk, hpp, stages, warps, _ = _tiled_commit_config(has_track, K, B)
+        grid = ((V // tiled_bv) * (K // bk), B, HV * num_layers // hpp)
         kernel = gdn_replayssm_compact_commit_tiled_kernel
-        extra = dict(
-            HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM,
-            NUM_STAGES=_TILED_COMMIT_STAGES,
-        )
+        extra = dict(HEADS_PER_PROGRAM=hpp, NUM_STAGES=stages)
+        if bk != K:
+            extra["BK"] = bk
     else:
         grid = (triton.cdiv(V, BV), B, HV * num_layers)
         kernel = gdn_replayssm_compact_commit_kernel
@@ -1764,12 +1794,12 @@ def commit_gdn_replayssm_circular(
         HV=HV,
         K=K,
         V=V,
-        BV=_TILED_COMMIT_BV if tiled else BV,
+        BV=tiled_bv if tiled else BV,
         MAX_CACHE_LEN=max_cache_len,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
         HAS_RESIDUAL=has_residual,
-        num_warps=_TILED_COMMIT_WARPS if tiled else 4,
+        num_warps=warps if tiled else 4,
         num_stages=1 if tiled else 2,
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),

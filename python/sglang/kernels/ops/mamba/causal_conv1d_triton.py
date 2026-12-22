@@ -27,6 +27,34 @@ PAD_SLOT_ID = -1
 # (sequence, chunk) pairs in these units.
 CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
+# causal_conv1d_update channel tile and warps on gfx1250 with
+# SGLANG_ROCM_GDN_CONV_UPDATE_TILE, by batch: (max batch, BLOCK_N, num_warps), first
+# match wins. Channels are independent, so any tile gives the same output.
+_GFX1250_UPDATE_TILES = ((6, 128, 4), (1 << 30, 128, 1))
+
+
+@functools.lru_cache(maxsize=None)
+def _is_gfx1250(device_index: int) -> bool:
+    props = torch.cuda.get_device_properties(device_index)
+    return getattr(props, "gcnArchName", "").split(":")[0] == "gfx1250"
+
+
+def _update_tile(batch: int, x: torch.Tensor):
+    """(BLOCK_N, num_warps or None for Triton's default) of causal_conv1d_update."""
+    from sglang.srt.environ import envs
+
+    if (
+        torch.version.hip is not None
+        and x.is_cuda
+        and not torch.compiler.is_compiling()
+        and envs.SGLANG_ROCM_GDN_CONV_UPDATE_TILE.get()
+        and _is_gfx1250(x.device.index)
+    ):
+        for max_batch, block_n, num_warps in _GFX1250_UPDATE_TILES:
+            if batch <= max_batch:
+                return block_n, num_warps
+    return 256, None
+
 
 @triton.jit(do_not_specialize=["num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
@@ -1544,6 +1572,9 @@ def causal_conv1d_update(
         stride_retrieve_parent_token_seq = stride_retrieve_parent_token_token = 0
 
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    block_n, num_warps = _update_tile(batch, x)
+    if num_warps is not None:
+        pdl_kwargs["num_warps"] = num_warps
 
     conv_state_storage, window_storage, out_storage = (
         conv_state,
@@ -1612,7 +1643,7 @@ def causal_conv1d_update(
         NP2_STATELEN=np2_statelen,
         NP2_SEQLEN=np2_seqlen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
+        BLOCK_N=block_n,
         SAVE_INTERMEDIATE=intermediate_conv_window is not None,
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_next_token is not None,
         DEDUP_CONV_WINDOW=dedup_conv_window,
