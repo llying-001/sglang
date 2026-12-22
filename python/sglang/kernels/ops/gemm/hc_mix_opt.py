@@ -36,7 +36,7 @@ import triton.language as tl
 # Up to here the split-K down kernel beats the old path (47 vs 60 us per stage at 350 rows);
 # from 512 rows on the old path's BLAS GEMMs win (52 vs 61 us).
 MAX_ROWS = 384
-# Up to here the combine is deferred into the next stage's mix (SGLANG_ROCM_HC_COMBINE_DEFER).
+# Up to here the combine is deferred into the next stage's mix.
 # With the block output in registers (Y_REG_MIN_ROWS) the 32-wide deferred down kernel takes
 # 127 KB of LDS, two programs per WGP; that beats the separate inject kernel by 0.8-1.0 us per
 # stage at 49-96 rows and ties at 128.
