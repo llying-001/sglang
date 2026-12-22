@@ -1261,6 +1261,13 @@ class Envs:
     # route + psum launch is skipped. Needs an aiter with the tp_psum quant prefix,
     # run with AITER_MOE_FUSED_ROUTE_PSUM_WIDE=1.
     SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM = EnvBool(False)
+    # Also apply the in-tree BF16 GEMM rows of aiter_tuned_configs/bf16/qwen38_lm_head_decode.csv:
+    # opus kernels for the 248320 x 2560 lm_head at M 17-128 (decode bs 5-8 and >= 17),
+    # where aiter's table picks Triton or has no row (117-232 us per call vs 84-100).
+    SGLANG_AITER_INTREE_LMHEAD_DECODE_ROWS = EnvBool(False)
+    # GDN in_proj (qkvz + ba) as one packed GEMM up to 256 rows instead of 64: covers
+    # VERIFY at bs 17-64 on gfx1250, which otherwise runs two quants and two GEMMs.
+    SGLANG_ROCM_GDN_FUSED_IN_PROJ_LARGE_M = EnvBool(False)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint

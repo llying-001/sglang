@@ -908,9 +908,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # decode/verify-sized batches, so larger batches keep the separate
             # projections below.
             x = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+            max_rows = 256 if envs.SGLANG_ROCM_GDN_FUSED_IN_PROJ_LARGE_M.get() else 64
             if (
                 x.dtype == torch.bfloat16
-                and 0 < x.shape[0] <= 64
+                and 0 < x.shape[0] <= max_rows
                 and not torch.compiler.is_compiling()
             ):
                 if self._fused_in_proj_scale is not None:
