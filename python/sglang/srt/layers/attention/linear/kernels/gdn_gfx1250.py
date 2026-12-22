@@ -22,6 +22,11 @@ one (one program per chunk for all heads) for batches of at least 128 chunks.
 SGLANG_ROCM_GDN_PREFILL_FUSED_INTRA: kkt_solve, recompute_w_u and chunk_gated_qk run as one
 kernel (fla/chunk_fwd.py: chunk_gated_delta_rule_fwd_intra_qk_kernel).
 
+SGLANG_ROCM_GDN_PREFILL_QK_CU_SPLIT (with GLUON_H_O): chunk_gated_qk on a stream masked to
+a quarter of the CUs and the Gluon h+o on a stream with the other CUs, concurrently; h+o
+waits per chunk on the flags chunk_gated_qk sets (batches of at least 128 chunks whose
+h+o grid fits its CUs).
+
 Decode and verify stay on the Triton kernels; batches the fused kernel does not
 cover take the stock Triton extend.
 """
@@ -293,6 +298,107 @@ def _intra_h_o_overlapped(
     return o, h
 
 
+_CU_SPLIT_MIN_CHUNKS = 128
+# device -> [h+o stream, q k^T stream, int32 flags, last epoch], or None when the
+# CU-masked streams cannot be created
+_cu_split_state = {}
+
+
+def _cu_masked_stream(dev: torch.device, cus: range):
+    import ctypes
+
+    try:
+        hip = ctypes.CDLL("libamdhip64.so")
+    except OSError:
+        return None
+    words = (ctypes.c_uint32 * ((cus.stop + 31) // 32))()
+    for c in cus:
+        words[c // 32] |= 1 << (c % 32)
+    stream = ctypes.c_void_p()
+    with torch.cuda.device(dev):
+        err = hip.hipExtStreamCreateWithCUMask(
+            ctypes.byref(stream), ctypes.c_uint32(len(words)), words
+        )
+    return torch.cuda.ExternalStream(stream.value, device=dev) if err == 0 else None
+
+
+def _qk_h_o_cu_split(
+    q, k, w, u, g, initial_state, initial_state_indices, cu_seqlens, chunk_indices,
+    inplace_update, save_h, o,
+):  # fmt: skip
+    """chunk_gated_qk on the last quarter of the CUs and the Gluon h+o on the others,
+    concurrently, h+o waiting per chunk on the flags chunk_gated_qk sets; None if the
+    batch does not qualify."""
+    from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon as glu
+
+    NT = len(chunk_indices)
+    if NT < _CU_SPLIT_MIN_CHUNKS or torch.cuda.is_current_stream_capturing():
+        return None
+    _, T, Hg, K = k.shape
+    H, V = u.shape[-2], u.shape[-1]
+    dev = k.device
+    cus = torch.cuda.get_device_properties(dev).multi_processor_count
+    qk_cus = cus // 4
+    # More h+o programs than h+o CUs would run in waves on three quarters of the GPU.
+    if (len(cu_seqlens) - 1) * H * (V // glu._GLUON_H_O_WAIT_CONFIG[0]) > cus - qk_cus:
+        return None
+    A_qk = q.new_empty(1, T, H, CHUNK_SIZE)
+    if not glu.gluon_h_o_supported(q, k, w, u, g, A_qk, initial_state, o):
+        return None
+    if dev not in _cu_split_state:
+        # Contiguous CU ranges: interleaved masks (every 4th CU) slowed h+o by 10-35%.
+        streams = (
+            _cu_masked_stream(dev, range(cus - qk_cus)),
+            _cu_masked_stream(dev, range(cus - qk_cus, cus)),
+        )
+        _cu_split_state[dev] = (
+            None
+            if None in streams
+            else [*streams, torch.zeros(0, dtype=torch.int32, device=dev), 0]
+        )
+    st = _cu_split_state[dev]
+    if st is None:
+        return None
+    h_o_stream, qk_stream, flags, epoch = st
+    # Earlier calls' kernels are ordered before this point (the final wait_streams), so
+    # the flags can be replaced or reset here; a stale flag never equals the new epoch.
+    if flags.numel() < NT * H or epoch >= 2**30:
+        flags = st[2] = torch.zeros(
+            max(NT * H, 2 * flags.numel()), dtype=torch.int32, device=dev
+        )
+        epoch = 0
+    epoch = st[3] = epoch + 1
+    main = torch.cuda.current_stream(dev)
+    h_o_stream.wait_stream(main)
+    qk_stream.wait_stream(main)
+    with torch.cuda.stream(qk_stream):
+        chunk_gated_qk(
+            q, k, g, cu_seqlens, chunk_indices, CHUNK_SIZE, A=A_qk, flags=flags, epoch=epoch
+        )  # fmt: skip
+    with torch.cuda.stream(h_o_stream):
+        o, h = glu.chunk_gated_delta_rule_fwd_h_o_gluon(
+            q=q,
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            A_qk=A_qk,
+            scale=K**-0.5,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            inplace_update=inplace_update,
+            save_h=save_h,
+            o=o,
+            flags=flags,
+            epoch=epoch,
+        )
+    main.wait_stream(h_o_stream)
+    main.wait_stream(qk_stream)
+    return o, h
+
+
 def chunk_gated_delta_rule_fused_o(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -369,6 +475,17 @@ def chunk_gated_delta_rule_fused_o(
             v_row_stride=v_row_stride,
         )
         del A
+        if (
+            track_state is None
+            and envs.SGLANG_ROCM_GDN_PREFILL_GLUON_H_O.get()
+            and envs.SGLANG_ROCM_GDN_PREFILL_QK_CU_SPLIT.get()
+        ):
+            res = _qk_h_o_cu_split(
+                q, k, w, u, g, initial_state, initial_state_indices, cu_seqlens,
+                chunk_indices, inplace_update, save_h, o,
+            )  # fmt: skip
+            if res is not None:
+                return res
         A_qk = chunk_gated_qk(q, k, g, cu_seqlens, chunk_indices, CHUNK_SIZE)
     if track_state is None and envs.SGLANG_ROCM_GDN_PREFILL_GLUON_H_O.get():
         from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon
