@@ -818,68 +818,91 @@ def gdn_replayssm_spec_circular_kernel(
 
 
 @triton.jit
-def _lean_conv_cm(
+def _lean_conv_load(
     x, stride_x_t, bos, spec_len, chans, mask_c, conv_w, stride_cw_dim, stride_cw_w,
-    conv_bias, cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS: tl.constexpr,
+    cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS: tl.constexpr,
+):  # fmt: skip
+    # The inputs of a width-4 causal Conv1D over BS = 4 tokens as three [chans, 4] tiles:
+    # X = x rows 0..3 of the request, S = conv-state columns 0..2, W = taps 0..3. Loaded
+    # before any arithmetic so that the three loads of every q / k / v tile overlap.
+    o_t = tl.arange(0, BS)
+    xt = tl.load(
+        x + (bos + o_t[None, :]) * stride_x_t + chans[:, None],
+        mask=mask_c[:, None] & (o_t < spec_len)[None, :],
+        other=0.0,
+    )
+    st = tl.load(
+        cs_base + chans[:, None] * stride_cs_dim + tl.minimum(o_t, 2)[None, :] * stride_cs_tok,
+        mask=tl.where(conv_ok, mask_c[:, None] & (o_t < 3)[None, :], False),
+        other=0.0,
+    )
+    wt = tl.load(
+        conv_w + chans[:, None] * stride_cw_dim + o_t[None, :] * stride_cw_w,
+        mask=mask_c[:, None] & (o_t >= 0)[None, :],
+        other=0.0,
+    )
+    return xt, st, wt
+
+
+@triton.jit
+def _lean_col(t, j: tl.constexpr, BS: tl.constexpr):
+    # Column j of a [C, BS] tile (one non-zero term per sum: the value itself).
+    o_t = tl.arange(0, BS)
+    return tl.sum(tl.where(o_t[None, :] == j, t, 0.0), axis=1).to(t.dtype)
+
+
+@triton.jit
+def _lean_conv_compute(
+    xt, st, wt, conv_bias, chans, mask_c, BS: tl.constexpr,
     CONV_HAS_BIAS: tl.constexpr, CONV_SILU: tl.constexpr,
 ):  # fmt: skip
-    # Width-4 causal Conv1D of `chans` for tokens 0..BS-1 with the operand types, the
-    # input selection and the summation order of _conv_qkv_tile, on [chans, BS] tiles
-    # loaded directly (shifted x rows, conv-state columns, each tap broadcast over the
-    # tokens): no 1D vectors, so no per-load layout conversion through LDS, and every load
-    # is independent of the others. Token lanes >= spec_len hold finite values that the
-    # caller discards (the circular kernel computes token 0 there instead).
+    # _conv_qkv_tile's arithmetic on the tiles of _lean_conv_load: u(t) = x[t] for t >= 0,
+    # conv-state column t + 3 for t < 0, acc = u(t-3) w0 + u(t-2) w1 + u(t-1) w2 + u(t) w3
+    # in that order (products in the operand dtype), silu, rounded to the operand dtype.
+    # Token lanes >= spec_len hold finite values that the caller discards (the circular
+    # kernel computes token 0 there instead). Returns [C, BS].
+    tl.static_assert(BS == 4, "the fused Conv1D takes 4 draft tokens")
     o_t = tl.arange(0, BS)
-    m_ok = tl.where(conv_ok, mask_c[:, None] & (o_t >= 0)[None, :], False)
-    acc = tl.zeros([chans.shape[0], BS], dtype=tl.float32)
+    x0 = _lean_col(xt, 0, BS)
+    x1 = _lean_col(xt, 1, BS)
+    x2 = _lean_col(xt, 2, BS)
+    s0 = _lean_col(st, 0, BS)
+    s1 = _lean_col(st, 1, BS)
+    s2 = _lean_col(st, 2, BS)
+    acc = tl.zeros(xt.shape, dtype=tl.float32)
     if CONV_HAS_BIAS:
-        acc += tl.load(
-            conv_bias + chans[:, None] + 0 * o_t[None, :], mask=mask_c[:, None], other=0.0
-        ).to(tl.float32)
-    u0 = tl.zeros([chans.shape[0], BS], dtype=x.dtype.element_ty)
-    s3 = tl.zeros([chans.shape[0], BS], dtype=x.dtype.element_ty)
-    for kk in tl.static_range(4):
-        # tap kk multiplies u(t - sh): x[t - sh] for t >= sh, else conv-state column t - sh + 3
-        sh = 3 - kk
-        ts = o_t - sh
-        xk = tl.load(
-            x + (bos + tl.maximum(ts, 0)[None, :]) * stride_x_t + chans[:, None],
-            mask=mask_c[:, None] & ((ts >= 0) & (ts < spec_len))[None, :],
-            other=0.0,
-        )
-        sk = tl.load(
-            cs_base + chans[:, None] * stride_cs_dim + tl.maximum(ts + 3, 0)[None, :] * stride_cs_tok,
-            mask=m_ok & (ts < 0)[None, :],
-            other=0.0,
-        )
-        uk = tl.where((ts >= 0)[None, :], xk, sk)
-        wk = tl.load(
-            conv_w + chans[:, None] * stride_cw_dim + kk * stride_cw_w + 0 * o_t[None, :],
-            mask=mask_c[:, None],
-            other=0.0,
-        )
-        acc += uk * wk
-        if sh == 0:
-            u0 = uk
-        if sh == 3:
-            s3 = sk  # columns 0..2 hold the conv state columns 0..2
+        acc += tl.load(conv_bias + chans, mask=mask_c, other=0.0).to(tl.float32)[:, None]
+    # tap 0: u(t-3) = s0, s1, s2, x0
+    u = tl.where(o_t[None, :] == 0, s0[:, None], tl.where(o_t[None, :] == 1, s1[:, None],
+        tl.where(o_t[None, :] == 2, s2[:, None], x0[:, None])))  # fmt: skip
+    acc += u * _lean_col(wt, 0, BS)[:, None]
+    # tap 1: u(t-2) = s1, s2, x0, x1
+    u = tl.where(o_t[None, :] == 0, s1[:, None], tl.where(o_t[None, :] == 1, s2[:, None],
+        tl.where(o_t[None, :] == 2, x0[:, None], x1[:, None])))  # fmt: skip
+    acc += u * _lean_col(wt, 1, BS)[:, None]
+    # tap 2: u(t-1) = s2, x0, x1, x2
+    u = tl.where(o_t[None, :] == 0, s2[:, None], tl.where(o_t[None, :] == 1, x0[:, None],
+        tl.where(o_t[None, :] == 2, x1[:, None], x2[:, None])))  # fmt: skip
+    acc += u * _lean_col(wt, 2, BS)[:, None]
+    # tap 3: u(t) = x[t]
+    acc += xt * _lean_col(wt, 3, BS)[:, None]
     if CONV_SILU:
         acc = acc / (1 + tl.exp(-acc))
-    return acc.to(x.dtype.element_ty).to(tl.float32), s3, u0
+    return acc.to(xt.dtype).to(tl.float32)
 
 
 @triton.jit
 def _lean_store_window_cm(
-    win_base, chans, mask_c, s3, u0, spec_len, stride_win_dim, stride_win_col, flag, BS: tl.constexpr
+    win_base, chans, mask_c, xt, st, spec_len, stride_win_dim, stride_win_col, flag, BS: tl.constexpr
 ):
-    # The deduplicated window row [state[1], state[2], x_0, ..] from the [chans, BS]
-    # tiles of _lean_conv_cm, under a scalar condition (as masks).
+    # The deduplicated window row [state[1], state[2], x_0, ..] straight from the loaded
+    # tiles (bit-exact copies), under a scalar condition (as masks).
     o_t = tl.arange(0, BS)
     w_row = win_base + chans[:, None] * stride_win_dim
     m_st = tl.where(flag, mask_c[:, None] & ((o_t == 1) | (o_t == 2))[None, :], False)
-    tl.store(w_row + tl.maximum(o_t - 1, 0)[None, :] * stride_win_col, s3, mask=m_st)
+    tl.store(w_row + tl.maximum(o_t - 1, 0)[None, :] * stride_win_col, st, mask=m_st)
     m_x = tl.where(flag, mask_c[:, None] & (o_t < spec_len)[None, :], False)
-    tl.store(w_row + (2 + o_t)[None, :] * stride_win_col, u0, mask=m_x)
+    tl.store(w_row + (2 + o_t)[None, :] * stride_win_col, xt, mask=m_x)
 
 
 @triton.jit
@@ -1156,44 +1179,44 @@ def gdn_replayssm_verify_lean_kernel(
         o_k1 = tl.arange(0, BKT)
         mask_k1 = o_k1 < K
         tl.static_assert(BS == 4, "the fused Conv1D takes 4 draft tokens")
-        qT_c, q_s3, q_u0 = _lean_conv_cm(
-            conv_x, stride_x_t, bos, spec_len, i_h * K + o_k1, mask_k1,
-            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
-            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS, CONV_HAS_BIAS, CONV_SILU,
+        q_x, q_s, q_w = _lean_conv_load(
+            conv_x, stride_x_t, bos, spec_len, i_h * K + o_k1, mask_k1, conv_w, stride_cw_dim,
+            stride_cw_w, cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS,
         )  # fmt: skip
-        kT_c, k_s3, k_u0 = _lean_conv_cm(
-            conv_x, stride_x_t, bos, spec_len, H * K + i_h * K + o_k1, mask_k1,
-            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
-            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS, CONV_HAS_BIAS, CONV_SILU,
+        k_x, k_s, k_w = _lean_conv_load(
+            conv_x, stride_x_t, bos, spec_len, H * K + i_h * K + o_k1, mask_k1, conv_w, stride_cw_dim,
+            stride_cw_w, cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS,
         )  # fmt: skip
-        vT_c, v_s3, v_u0 = _lean_conv_cm(
-            conv_x, stride_x_t, bos, spec_len, 2 * H * K + i_hv * V + o_v, mask_v,
-            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
-            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS, CONV_HAS_BIAS, CONV_SILU,
+        v_x, v_s, v_w = _lean_conv_load(
+            conv_x, stride_x_t, bos, spec_len, 2 * H * K + i_hv * V + o_v, mask_v, conv_w, stride_cw_dim,
+            stride_cw_w, cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS,
         )  # fmt: skip
-        q0 = tl.trans(qT_c)
-        k0 = tl.trans(kT_c)
         sc0 = tl.load(
             h0 + sidx * stride_state_slot + i_hv * V * K + o_v[:, None] * K + o_k1[None, :],
             mask=tl.where(valid, mask_v[:, None] & mask_k1[None, :], False),
             other=0.0,
         )
+        qT_c = _lean_conv_compute(q_x, q_s, q_w, conv_bias, i_h * K + o_k1, mask_k1, BS, CONV_HAS_BIAS, CONV_SILU)
+        kT_c = _lean_conv_compute(k_x, k_s, k_w, conv_bias, H * K + i_h * K + o_k1, mask_k1, BS, CONV_HAS_BIAS, CONV_SILU)
+        vT_c = _lean_conv_compute(v_x, v_s, v_w, conv_bias, 2 * H * K + i_hv * V + o_v, mask_v, BS, CONV_HAS_BIAS, CONV_SILU)
+        q0 = tl.trans(qT_c)
+        k0 = tl.trans(kT_c)
         v_tile = tl.where(mask_v[:, None] & mask_s[None, :], vT_c, 0.0)
         # Each channel's window is written once, whatever the request's state (as the
         # circular kernel): v channels by their own program, q / k channels by the
         # program that also stores the keys.
         win_base = conv_win + win_row * stride_win_row
         _lean_store_window_cm(
-            win_base, 2 * H * K + i_hv * V + o_v, mask_v, v_s3, v_u0, spec_len,
+            win_base, 2 * H * K + i_hv * V + o_v, mask_v, v_x, v_s, spec_len,
             stride_win_dim, stride_win_col, conv_ok, BS,
         )  # fmt: skip
         qk_win = conv_ok & ((i_v == 0) and (i_hv == i_h * (HV // H)))
         _lean_store_window_cm(
-            win_base, i_h * K + o_k1, mask_k1, q_s3, q_u0, spec_len,
+            win_base, i_h * K + o_k1, mask_k1, q_x, q_s, spec_len,
             stride_win_dim, stride_win_col, qk_win, BS,
         )  # fmt: skip
         _lean_store_window_cm(
-            win_base, H * K + i_h * K + o_k1, mask_k1, k_s3, k_u0, spec_len,
+            win_base, H * K + i_h * K + o_k1, mask_k1, k_x, k_s, spec_len,
             stride_win_dim, stride_win_col, qk_win, BS,
         )  # fmt: skip
     else:
