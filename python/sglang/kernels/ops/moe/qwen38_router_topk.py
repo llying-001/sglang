@@ -454,6 +454,24 @@ def routing_for_block(block, hidden_states: torch.Tensor):
     if align is not None:
         from aiter.ops.flydsl.grouped_moe_gfx1250 import register_qwen38_presort
 
+        geo = _frontend_geometry(m)
+        if geo is not None and geo["align"] == align and hidden_states.is_contiguous():
+            from aiter.ops.flydsl.kernels.moe_qwen38_frontend_gfx1250 import (
+                qwen38_moe_frontend,
+            )
+
+            fe = qwen38_moe_frontend(
+                qwen38_router_logits(hidden_states, gw, sw),
+                hidden_states,
+                block._shared_expert_scale(),
+                **geo,
+            )
+            register_qwen38_presort(fe)
+            return StandardTopKOutput(
+                topk_weights=fe["topk_weights"],
+                topk_ids=fe["topk_ids"],
+                router_logits=None,
+            )
         wts, ids, _, (rows, counts) = qwen38_router_topk(
             hidden_states,
             gw,
@@ -502,6 +520,58 @@ def _psumfold_align(m: int, inter_dim: int):
     if "inter_dim" in inspect.signature(tiles).parameters:
         return tiles(m, dtypes.fp8, inter_dim)[0]
     return tiles(m, dtypes.fp8)[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _frontend_geometry(m: int):
+    """The A layout aiter's decode front end has to write at m rows (SGLANG_QWEN38_MOE_FRONTEND),
+    or None when the switch is off or that aiter has no front end for m rows."""
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_QWEN38_MOE_FRONTEND.get():
+        return None
+    try:
+        from aiter import dtypes
+        from aiter.ops.flydsl.kernels import moe_qwen38_frontend_gfx1250 as fe
+    except ImportError:
+        return None
+    # Past 64 rows its <= 16 workgroups write the routed rows slower than the
+    # quant kernel's full grid.
+    if m > min(fe.MAX_TOKENS, 64):
+        return None
+    return fe.qwen38_frontend_geometry(m, dtypes.fp8)
+
+
+def qwen38_router_logits(x, gate_weight, shared_weight):
+    """The router logits (M, 528) FP32 alone: the GEMM phase of ``qwen38_router_topk``
+    (same code, same bits; routed logits BF16-rounded, the shared-gate logit at 512)."""
+    m = x.shape[0]
+    cfg, grid = _gemm_config(m)
+    logits = torch.empty((m, N_ROUTED + 16), dtype=torch.float32, device=x.device)
+    i32 = torch.empty(1, dtype=torch.int32, device=x.device)
+    _router_topk_kernel[(grid,)](
+        x,
+        gate_weight,
+        shared_weight,
+        logits,
+        torch.empty(2, dtype=torch.int64, device=x.device),
+        i32,
+        logits,
+        i32,
+        i32,
+        m,
+        HIDDEN,
+        x.stride(0),
+        1.0,
+        N_ROUTED=N_ROUTED,
+        TOPK=TOPK,
+        LOGIT_STRIDE=N_ROUTED + 16,
+        DO_GEMM=True,
+        DO_ROUTE=False,
+        SLOT_LAYOUT=gl.BlockedLayout([1, 1], [1, 32], [cfg["NUM_WARPS"], 1], [1, 0]),
+        **cfg,
+    )
+    return logits
 
 
 def clear_presort():
