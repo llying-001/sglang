@@ -13,6 +13,7 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix_opt import hc_mix_opt, hc_mix_opt_supported
 from sglang.kernels.ops.gemm.hc_mix_twopass import (
     hc_apply_inject as hc_twopass_apply_inject,
     hc_mix_twopass,
@@ -294,6 +295,14 @@ class GatedResidual(nn.Module):
             and self.config.hc_per_branch_norm
             and envs.SGLANG_ROCM_HC_MIX_TWOPASS_FUSED.get()
         )
+        # Up to 384 rows on gfx1250: norm + mix (+ inject logits) in hc_mix_opt.
+        self._hcx_ok = (
+            use_mix
+            and _is_hip
+            and is_gfx1250_supported()
+            and self.config.hc_per_branch_norm
+            and envs.SGLANG_ROCM_HC_MIX_GLUON.get()
+        )
 
         self._use_combine = use_combine
         self._gate_stream = None
@@ -462,6 +471,39 @@ class GatedResidual(nn.Module):
             None if logits is None else _InjectLogits(logits),
         )
 
+    def _hcx_mix(self, hyper_input: torch.Tensor, prepared_norm):
+        """hc_mix_opt on the raw residual; None when it does not fit."""
+        down = self.input_mix_weight_down.weight
+        up = self.input_mix_weight_up.weight
+        norm_weight = self.hc_norm.weight
+        inject = self.block_inject_weight.weight if self._use_combine else None
+        if not hc_mix_opt_supported(
+            hyper_input,
+            down,
+            up,
+            norm_weight,
+            self.hc_count,
+            self.hidden_size,
+            inject_weight=inject,
+        ):
+            return None
+        mixed_input, logits = hc_mix_opt(
+            hyper_input,
+            down,
+            up,
+            norm_weight,
+            self.hc_count,
+            self.hidden_size,
+            self.hc_norm.variance_epsilon,
+            inject_weight=inject,
+        )
+        # The inject combine never reads the normed slot.
+        return mixed_input, (
+            hyper_input,
+            hyper_input,
+            None if logits is None else _InjectLogits(logits),
+        )
+
     def _sm120_boundary_mix(
         self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
     ):
@@ -524,6 +566,14 @@ class GatedResidual(nn.Module):
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
             )
             return mixed_input, (hyper_input, hyper_input, None)
+        if (
+            self._hcx_ok
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+        ):
+            fused = self._hcx_mix(hyper_input, prepared_norm)
+            if fused is not None:
+                return fused
         if (
             self._fused_hc_ok
             and not torch.compiler.is_compiling()
