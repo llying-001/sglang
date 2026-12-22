@@ -25,7 +25,10 @@ CHUNK_SIZE = 64
 
 # (BV, num_warps, num_stages) measured at Qwen3.8's shape (H 48, Hg 16, K = V = 128).
 _GLUON_H_O_CONFIG = (32, 2, 2)
+_GLUON_H_O_WAIT_CONFIG = (32, 2, 2)
 _GLUON_W_U_QK_WARPS = 4
+# Persistent producer: programs per CU (two of its LDS tiles leave room for an h+o program).
+_GLUON_W_U_QK_PER_CU = 2
 
 _tdm = gl.amd.gfx1250.tdm
 
@@ -49,12 +52,20 @@ def _load_chunk(
     NUM_STAGES: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     FLAG_STRIDE: gl.constexpr,
-    WAIT_FLAGS: gl.constexpr,
+    POLL: gl.constexpr,
+    DEV: gl.constexpr,
 ):
+    """DEV: chunk i's w / u / A_qk come from the side-stream kernel (device-scope stores, a
+    barrier, then the flag) and are read at device scope too (.cg), so neither side needs a
+    whole-cache writeback / invalidate (what an acquire / release at gpu scope costs).
+    POLL: wait for the flag here."""
     s = i % NUM_STAGES
-    if WAIT_FLAGS:
-        # chunk i's w / u / A_qk are written by the side-stream kernel, which sets the flag
-        gl.atomic_poll(flag_p + i * FLAG_STRIDE, epoch, sem="acquire", scope="gpu")
+    if POLL:
+        gl.atomic_poll(flag_p + i * FLAG_STRIDE, epoch, sem="relaxed", scope="gpu")
+    if DEV:
+        CM: gl.constexpr = ".cg"
+    else:
+        CM: gl.constexpr = ""
     uw = _tdm.update_tensor_descriptor(dw, add_offsets=[i * BT, 0], clamp_bounds=True)
     uq = _tdm.update_tensor_descriptor(dq, add_offsets=[i * BT, 0], clamp_bounds=True)
     uk = _tdm.update_tensor_descriptor(dk, add_offsets=[i * BT, 0], clamp_bounds=True)
@@ -67,17 +78,24 @@ def _load_chunk(
                 (uq, q_s.index(s), 0b0010),
                 (uk, k_s.index(s), 0b0100),
                 (uu, u_s.index(s), 0b1000),
-            ]
+            ],
+            cache_modifier=CM,
         )
     elif NUM_WARPS == 2:
-        _tdm.async_load_fused([(uw, w_s.index(s), 0b01), (uq, q_s.index(s), 0b10)])
-        _tdm.async_load_fused([(uk, k_s.index(s), 0b01), (uu, u_s.index(s), 0b10)])
+        if DEV:
+            _tdm.async_load_fused(
+                [(uw, w_s.index(s), 0b01), (uu, u_s.index(s), 0b10)], cache_modifier=CM
+            )
+            _tdm.async_load_fused([(uq, q_s.index(s), 0b01), (uk, k_s.index(s), 0b10)])
+        else:
+            _tdm.async_load_fused([(uw, w_s.index(s), 0b01), (uq, q_s.index(s), 0b10)])
+            _tdm.async_load_fused([(uk, k_s.index(s), 0b01), (uu, u_s.index(s), 0b10)])
     else:
-        _tdm.async_load(uw, dest=w_s.index(s))
+        _tdm.async_load(uw, dest=w_s.index(s), cache_modifier=CM)
         _tdm.async_load(uq, dest=q_s.index(s))
         _tdm.async_load(uk, dest=k_s.index(s))
-        _tdm.async_load(uu, dest=u_s.index(s))
-    _tdm.async_load(ua, dest=a_s.index(s))
+        _tdm.async_load(uu, dest=u_s.index(s), cache_modifier=CM)
+    _tdm.async_load(ua, dest=a_s.index(s), cache_modifier=CM)
 
 
 @gluon.jit
@@ -342,19 +360,47 @@ def chunk_gdn_h_o_gluon_kernel(
         if j < nc:
             _load_chunk(
                 dw, dq, dk, du, da, w_s, q_s, k_s, u_s, a_s, j, flag_p, epoch, BT,
-                NUM_STAGES, NUM_WARPS, H, WAIT_FLAGS,
+                NUM_STAGES, NUM_WARPS, H, WAIT_FLAGS, WAIT_FLAGS,
             )  # fmt: skip
-    for i in range(nc - P):
-        _load_chunk(
-            dw, dq, dk, du, da, w_s, q_s, k_s, u_s, a_s, i + P, flag_p, epoch, BT,
-            NUM_STAGES, NUM_WARPS, H, WAIT_FLAGS,
-        )  # fmt: skip
-        _tdm.async_wait(P * STAGE_OPS)
-        S0, S1, S2, S3, g_c, gl_c = _step(
-            S0, S1, S2, S3, g_c, gl_c, i, g_p, w_s, q_s, k_s, u_s, a_s, o_s, o_p, h_p,
-            s_off, T_n, scale, H, K, V, BT, BV, NUM_STAGES, MMA, A_OP, B_OP, G1,
-            FP_FUSION, SAVE_H,
-        )  # fmt: skip
+    if WAIT_FLAGS:
+        # The side kernel shares the CUs: let this latency-bound loop issue first.
+        gl.inline_asm("s_setprio 3")
+        # Each chunk's flag is read one step before its tiles are requested, by every lane
+        # (no broadcast, no barrier; the load's wait lands at the check a step later). A
+        # stale read can only show an older epoch, and then the volatile retry (which
+        # drains every counter) reads it at system scope.
+        f = gl.load(flag_p + P * H, mask=P < nc, other=epoch, cache_modifier=".cg")
+        for i in range(nc - P):
+            while f != epoch:
+                f = gl.load(flag_p + (i + P) * H, volatile=True, cache_modifier=".cg")
+            _load_chunk(
+                dw, dq, dk, du, da, w_s, q_s, k_s, u_s, a_s, i + P, flag_p, epoch, BT,
+                NUM_STAGES, NUM_WARPS, H, False, True,
+            )  # fmt: skip
+            f = gl.load(
+                flag_p + (i + P + 1) * H,
+                mask=i + P + 1 < nc,
+                other=epoch,
+                cache_modifier=".cg",
+            )
+            _tdm.async_wait(P * STAGE_OPS)
+            S0, S1, S2, S3, g_c, gl_c = _step(
+                S0, S1, S2, S3, g_c, gl_c, i, g_p, w_s, q_s, k_s, u_s, a_s, o_s, o_p,
+                h_p, s_off, T_n, scale, H, K, V, BT, BV, NUM_STAGES, MMA, A_OP, B_OP, G1,
+                FP_FUSION, SAVE_H,
+            )  # fmt: skip
+    else:
+        for i in range(nc - P):
+            _load_chunk(
+                dw, dq, dk, du, da, w_s, q_s, k_s, u_s, a_s, i + P, flag_p, epoch, BT,
+                NUM_STAGES, NUM_WARPS, H, False, False,
+            )  # fmt: skip
+            _tdm.async_wait(P * STAGE_OPS)
+            S0, S1, S2, S3, g_c, gl_c = _step(
+                S0, S1, S2, S3, g_c, gl_c, i, g_p, w_s, q_s, k_s, u_s, a_s, o_s, o_p,
+                h_p, s_off, T_n, scale, H, K, V, BT, BV, NUM_STAGES, MMA, A_OP, B_OP, G1,
+                FP_FUSION, SAVE_H,
+            )  # fmt: skip
     for i in range(gl.maximum(nc - P, 0), nc):
         _tdm.async_wait(0)
         S0, S1, S2, S3, g_c, gl_c = _step(
@@ -386,6 +432,7 @@ def chunk_gdn_w_u_qk_gluon_kernel(
     stride_v,
     flag_ptr,
     epoch,
+    NT,
     H: gl.constexpr,
     HG: gl.constexpr,
     K: gl.constexpr,
@@ -393,11 +440,13 @@ def chunk_gdn_w_u_qk_gluon_kernel(
     BT: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     SET_FLAGS: gl.constexpr,
+    PERSISTENT: gl.constexpr = False,
 ):
-    """recompute_w_u_fwd_kernel and chunk_gated_qk_kernel for one (head, chunk): A, v, k and
+    """recompute_w_u_fwd_kernel and chunk_gated_qk_kernel per (head, chunk) task: A, v, k and
     q tiles by TDM, v / k read as WMMA B operands and scaled in registers, warps split the
-    output columns. Heads vary fastest across the grid, so chunks complete in order.
-    SET_FLAGS: then flag_ptr[chunk, head] = epoch (release), for the h+o kernel."""
+    output columns. Grid (H, NT), or with PERSISTENT a smaller 1-D grid looping over the NT * H
+    tasks; either way heads vary fastest, so chunks complete in order.
+    SET_FLAGS: after a task, flag_ptr[chunk * H + head] = epoch, for the h+o kernel."""
     gl.static_assert(BT == 64 and K == 128 and V == 128)
     if NUM_WARPS == 1:
         warp_bases: gl.constexpr = []
@@ -413,9 +462,39 @@ def chunk_gdn_w_u_qk_gluon_kernel(
     A_OP: gl.constexpr = gl.DotOperandLayout(0, MMA, 8)
     B_OP: gl.constexpr = gl.DotOperandLayout(1, MMA, 8)
     G1: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+    SL_A: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[BT, 8]], [BT, BT], [1, 0])
+    SL_K: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[K, 8]], [BT, K], [1, 0])
+    a_s = gl.allocate_shared_memory(a_ptr.dtype.element_ty, [BT, BT], SL_A)
+    v_s = gl.allocate_shared_memory(v_ptr.dtype.element_ty, [BT, V], SL_K)
+    k_s = gl.allocate_shared_memory(k_ptr.dtype.element_ty, [BT, K], SL_K)
+    q_s = gl.allocate_shared_memory(q_ptr.dtype.element_ty, [BT, K], SL_K)
+    if PERSISTENT:
+        # Tasks (chunk, head), heads fastest, dealt round-robin: the grid stays small, so
+        # the h+o programs launched next can become resident at once.
+        for t in range(gl.program_id(0), NT * H, gl.num_programs(0)):
+            _w_u_qk_task(
+                q_ptr, k_ptr, v_ptr, beta_ptr, w_ptr, u_ptr, a_ptr, g_ptr, aqk_ptr, cu_ptr,
+                ci_ptr, stride_v, flag_ptr, epoch, t % H, t // H, a_s, v_s, k_s, q_s,
+                H, HG, K, V, BT, SET_FLAGS, MMA, A_OP, B_OP, G1, SL_A, SL_K,
+            )  # fmt: skip
+            # the next task's tiles overwrite a_s / v_s / k_s / q_s
+            gl.barrier()
+    else:
+        _w_u_qk_task(
+            q_ptr, k_ptr, v_ptr, beta_ptr, w_ptr, u_ptr, a_ptr, g_ptr, aqk_ptr, cu_ptr,
+            ci_ptr, stride_v, flag_ptr, epoch, gl.program_id(0), gl.program_id(1), a_s,
+            v_s, k_s, q_s, H, HG, K, V, BT, SET_FLAGS, MMA, A_OP, B_OP, G1, SL_A, SL_K,
+        )  # fmt: skip
 
-    i_h = gl.program_id(0)
-    i_c = gl.program_id(1)
+
+@gluon.jit
+def _w_u_qk_task(
+    q_ptr, k_ptr, v_ptr, beta_ptr, w_ptr, u_ptr, a_ptr, g_ptr, aqk_ptr, cu_ptr, ci_ptr,
+    stride_v, flag_ptr, epoch, i_h, i_c, a_s, v_s, k_s, q_s,
+    H: gl.constexpr, HG: gl.constexpr, K: gl.constexpr, V: gl.constexpr, BT: gl.constexpr,
+    SET_FLAGS: gl.constexpr, MMA: gl.constexpr, A_OP: gl.constexpr, B_OP: gl.constexpr,
+    G1: gl.constexpr, SL_A: gl.constexpr, SL_K: gl.constexpr,
+):  # fmt: skip
     i_n = gl.load(ci_ptr + i_c * 2).to(gl.int32)
     i_t = gl.load(ci_ptr + i_c * 2 + 1).to(gl.int32)
     bos = gl.load(cu_ptr + i_n).to(gl.int32)
@@ -425,16 +504,6 @@ def chunk_gdn_w_u_qk_gluon_kernel(
         tok = bos.to(gl.int64)
         t0 = i_t * BT
         i_hg = i_h // (H // HG)
-        SL_A: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-            [[BT, 8]], [BT, BT], [1, 0]
-        )
-        SL_K: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-            [[K, 8]], [BT, K], [1, 0]
-        )
-        a_s = gl.allocate_shared_memory(a_ptr.dtype.element_ty, [BT, BT], SL_A)
-        v_s = gl.allocate_shared_memory(v_ptr.dtype.element_ty, [BT, V], SL_K)
-        k_s = gl.allocate_shared_memory(k_ptr.dtype.element_ty, [BT, K], SL_K)
-        q_s = gl.allocate_shared_memory(q_ptr.dtype.element_ty, [BT, K], SL_K)
         # One descriptor per sequence: the clamp zero-fills the rows past T_n.
         da = _tdm.make_tensor_descriptor(
             base=a_ptr + tok * (H * BT) + i_h * BT,
@@ -498,11 +567,17 @@ def chunk_gdn_w_u_qk_gluon_kernel(
         c = gl.arange(0, V, gl.SliceLayout(0, MMA))[None, :]
         m = r < T_n - t0
         base = (tok + t0) * (H * V) + i_h * V
+        # With SET_FLAGS the outputs are stored at device scope (.cg), complete once the
+        # store counter drains, and read at device scope by the h+o kernel.
+        if SET_FLAGS:
+            CM: gl.constexpr = ".cg"
+        else:
+            CM: gl.constexpr = ""
         gl.amd.gfx1250.buffer_store(
-            u.to(u_ptr.dtype.element_ty), u_ptr + base, r * (H * V) + c, mask=m
+            u.to(u_ptr.dtype.element_ty), u_ptr + base, r * (H * V) + c, mask=m, cache=CM
         )
         gl.amd.gfx1250.buffer_store(
-            w.to(w_ptr.dtype.element_ty), w_ptr + base, r * (H * K) + c, mask=m
+            w.to(w_ptr.dtype.element_ty), w_ptr + base, r * (H * K) + c, mask=m, cache=CM
         )
         # chunk_gated_qk: causal q k^T * safe_exp(g_i - g_j), bf16
         s_qk = gl.amd.gfx1250.wmma(
@@ -521,11 +596,13 @@ def chunk_gdn_w_u_qk_gluon_kernel(
             aqk_ptr + (tok + t0) * (H * BT) + i_h * BT,
             r * (H * BT) + rj,
             mask=m,
+            cache=CM,
         )
     if SET_FLAGS:
-        # every warp's stores complete before the barrier; the release store publishes them
+        # The barrier waits for every warp's store counter to drain: the device-scope stores
+        # are then visible device-wide, and the flag store comes after them.
         gl.barrier()
-        gl.atomic_store(flag_ptr + i_c * H + i_h, epoch, sem="release", scope="gpu")
+        gl.atomic_store(flag_ptr + i_c * H + i_h, epoch, sem="relaxed", scope="gpu")
 
 
 @gluon.jit
@@ -662,8 +739,8 @@ def chunk_gated_delta_rule_fwd_h_o_gluon(
     h = k.new_empty(1, NT, H, V, K) if save_h else None
     if o is None:
         o = torch.empty_like(u)
-    bv, num_warps, num_stages = _GLUON_H_O_CONFIG
     wait = flags is not None
+    bv, num_warps, num_stages = _GLUON_H_O_WAIT_CONFIG if wait else _GLUON_H_O_CONFIG
     chunk_gdn_h_o_gluon_kernel[(N * H * (V // bv),)](
         q,
         k,
@@ -741,11 +818,20 @@ def recompute_w_u_qk_gluon(
     A_qk: torch.Tensor,
     flags: Optional[torch.Tensor] = None,
     epoch: int = 0,
+    persistent: Optional[bool] = None,
 ) -> None:
     """recompute_w_u_fwd + chunk_gated_qk into w / u / A_qk; with `flags`, sets
-    flags[t * H + h] = epoch once chunk t of head h is written."""
-    H = v.shape[-2]
-    chunk_gdn_w_u_qk_gluon_kernel[(H, len(chunk_indices))](
+    flags[t * H + h] = epoch once chunk t of head h is written. `persistent` (default:
+    with flags) runs _GLUON_W_U_QK_PER_CU programs per CU over all tasks."""
+    H, NT = v.shape[-2], len(chunk_indices)
+    if persistent is None:
+        persistent = flags is not None
+    if persistent:
+        cus = torch.cuda.get_device_properties(v.device).multi_processor_count
+        grid = (max(1, min(_GLUON_W_U_QK_PER_CU * cus, NT * H)),)
+    else:
+        grid = (H, NT)
+    chunk_gdn_w_u_qk_gluon_kernel[grid](
         q,
         k,
         v,
@@ -760,6 +846,7 @@ def recompute_w_u_qk_gluon(
         v.stride(1),
         flags if flags is not None else cu_seqlens,
         epoch,
+        NT,
         H=H,
         HG=k.shape[-2],
         K=k.shape[-1],
@@ -767,5 +854,6 @@ def recompute_w_u_qk_gluon(
         BT=CHUNK_SIZE,
         NUM_WARPS=_GLUON_W_U_QK_WARPS,
         SET_FLAGS=flags is not None,
+        PERSISTENT=persistent,
         num_warps=_GLUON_W_U_QK_WARPS,
     )
