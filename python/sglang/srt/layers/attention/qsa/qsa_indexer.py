@@ -14,6 +14,9 @@ from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     qsa_decode_topk,
     qsa_fast_topk,
+    qsa_relative_topk,
+    qsa_relative_topk_supported,
+    triton_expand_qsa_block_indices,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     build_group_ring_slots,
@@ -595,6 +598,20 @@ class QSAIndexer(MultiPlatformOp):
             max_row_keys if relative else compressed_keys.shape[0],
             q.shape[1],
         )
+        # SGLANG_ROCM_QSA_PREFILL_TOPK_GLUE: the row lengths and the top-k's row
+        # offsets are computed once for every row chunk, the top-k writes a
+        # reused buffer and the expansion writes ``output`` in place: the same
+        # kernels on the same values, without the per-chunk zeros / lengths /
+        # offsets kernels and the copy.
+        glue = (
+            relative
+            and q.is_cuda
+            and compressed_keys.shape[0] > 0
+            and envs.SGLANG_ROCM_QSA_PREFILL_TOPK_GLUE.get()
+        )
+        if glue:
+            row_lengths = (row_ends - row_starts).to(torch.int32)
+            row_offsets = block_buffer = None
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
@@ -608,7 +625,10 @@ class QSAIndexer(MultiPlatformOp):
                 logits = None
             elif relative:
                 chunk_starts = row_starts[chunk_slice]
-                chunk_lengths = row_ends[chunk_slice] - chunk_starts
+                if glue:
+                    chunk_lengths = row_lengths[chunk_slice]
+                else:
+                    chunk_lengths = row_ends[chunk_slice] - chunk_starts
                 logits = qsa_mqa_prefill_relative(
                     q[chunk_slice],
                     compressed_keys,
@@ -616,6 +636,44 @@ class QSAIndexer(MultiPlatformOp):
                     row_ends[chunk_slice],
                     max_row_keys,
                 )
+                if glue and qsa_relative_topk_supported(logits, self.block_topk):
+                    chunk_rows = row_end - row_start
+                    if row_offsets is None or row_offsets_stride != logits.stride(0):
+                        row_offsets_stride = logits.stride(0)
+                        row_offsets = (
+                            torch.arange(
+                                row_chunk_size, dtype=torch.int32, device=q.device
+                            )
+                            * row_offsets_stride
+                        )
+                    if defer_expansion:
+                        block_out = output[chunk_slice]
+                    else:
+                        if block_buffer is None:
+                            block_buffer = torch.empty(
+                                (row_chunk_size, self.block_topk),
+                                dtype=torch.int32,
+                                device=q.device,
+                            )
+                        block_out = block_buffer[:chunk_rows]
+                    qsa_relative_topk(
+                        logits,
+                        chunk_lengths,
+                        row_offsets[:chunk_rows],
+                        self.block_topk,
+                        block_out,
+                    )
+                    del logits
+                    if not defer_expansion:
+                        triton_expand_qsa_block_indices(
+                            block_out,
+                            query_positions[chunk_slice].contiguous(),
+                            sequence_lengths_for_rows[chunk_slice].contiguous(),
+                            self.compress_ratio,
+                            self.token_topk,
+                            out=output[chunk_slice],
+                        )
+                    continue
                 block_indices = qsa_fast_topk(
                     logits,
                     torch.zeros_like(chunk_starts),

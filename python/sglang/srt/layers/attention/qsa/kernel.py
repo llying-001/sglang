@@ -123,6 +123,38 @@ def _hip_radix_topk(
     return indices
 
 
+def qsa_relative_topk_supported(logits: torch.Tensor, topk: int) -> bool:
+    """Whether ``qsa_fast_topk`` takes these request-relative logits to the
+    FlyDSL packed-row top-k, the launch ``qsa_relative_topk`` repeats."""
+    return (
+        topk == 512
+        and _use_hip_radix_topk(logits, topk)
+        and (logits.shape[0] - 1) * logits.stride(0) + logits.shape[1] < 2**31
+    )
+
+
+def qsa_relative_topk(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    row_offsets: torch.Tensor,
+    topk: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``qsa_fast_topk(logits, zeros, lengths, topk)`` for request-relative
+    logits (every row starts at column 0), written to ``out`` [rows, topk]:
+    the same FlyDSL launch, given int32 ``lengths`` and ``row_offsets[r] = r *
+    logits.stride(0)`` (int32) the caller keeps across row chunks."""
+    from aiter.ops.flydsl.topk.topk_per_row import flydsl_radix_topk_one_block
+
+    rows = logits.shape[0]
+    if rows:
+        flydsl_radix_topk_one_block(
+            logits, row_offsets, lengths, out, None, rows, logits.stride(0), 1, topk,
+            True, is_decode=True, next_n=1, packed_rows=True, plane_width=logits.shape[1],
+        )  # fmt: skip
+    return out
+
+
 def qsa_decode_topk(
     logits: torch.Tensor, lengths: torch.Tensor, topk: int
 ) -> torch.Tensor:
@@ -346,13 +378,18 @@ def triton_expand_qsa_block_indices(
     sequence_lengths: torch.Tensor,
     compress_ratio: int,
     token_topk: int,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """CUDA fast path for fast_topk_v2 output (valid blocks precede -1 padding)."""
+    """CUDA fast path for fast_topk_v2 output (valid blocks precede -1 padding).
+    ``out``: int32 [rows, token_topk + compress_ratio - 1] with unit column
+    stride, e.g. rows of a larger output."""
     rows, block_topk = block_indices.shape
     final_topk = token_topk + compress_ratio - 1
-    output = torch.empty(
-        (rows, final_topk), dtype=torch.int32, device=block_indices.device
-    )
+    output = out
+    if output is None:
+        output = torch.empty(
+            (rows, final_topk), dtype=torch.int32, device=block_indices.device
+        )
     if rows == 0:
         return output
     _expand_qsa_block_indices_kernel[(rows,)](
