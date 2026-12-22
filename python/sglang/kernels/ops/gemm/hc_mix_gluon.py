@@ -12,6 +12,8 @@ reduces the split partials) while the weights stream in, and then waits for the 
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 from triton.experimental import gluon
@@ -669,6 +671,12 @@ def up_layouts(
     return w_smem, t_smem, t_smem_2d, p_smem, x_smem, g_smem, blk_p, blk_e, blk_s, acc
 
 
+# Layouts are immutable and depend on their int arguments only; building them takes about
+# half of the ~250 us host time of an hc_mix_opt call (eager prefill pays it every site).
+_down_switches_cached = functools.cache(down_switches)
+_up_layouts_cached = functools.cache(up_layouts)
+
+
 def launch_up(
     grid,
     part,
@@ -697,11 +705,14 @@ def launch_up(
     block_j,
     rc,
     num_warps,
+    cache=False,
 ):
     nr_p2 = triton.next_power_of_2(r // rc)
     spb_p2 = triton.next_power_of_2(spb)
     mr = min(block_m, triton.next_power_of_2(m)) if reduce else block_m
-    layouts = up_layouts(block_m, block_j, hc, rc, s, spb_p2, nr_p2, num_warps, mr)
+    layouts = (_up_layouts_cached if cache else up_layouts)(
+        block_m, block_j, hc, rc, s, spb_p2, nr_p2, num_warps, mr
+    )
     w_smem, t_smem, t_smem_2d, p_smem, x_smem, g_smem, blk_p, blk_e, blk_s, acc = (
         layouts
     )
@@ -781,6 +792,9 @@ def down_layouts(
     return x_smem, w_smem, x_smem_b, w_smem_b, v_smem, a_smem, blk, acc
 
 
+_down_layouts_cached = functools.cache(down_layouts)
+
+
 def launch_down(
     grid,
     h,
@@ -809,13 +823,15 @@ def launch_down(
     bk,
     num_warps,
     y_reg_min_rows,
+    cache=False,
 ):
     num_k = hs // spb // bk
     nk = triton.next_power_of_2(num_k)
     mr = min(block_m, triton.next_power_of_2(m))
-    x_smem, w_smem, x_smem_b, w_smem_b, v_smem, a_smem, blk, acc = down_layouts(
-        block_m, block_n, bk, num_warps, num_k, mr
-    )
+    x_smem, w_smem, x_smem_b, w_smem_b, v_smem, a_smem, blk, acc = (
+        _down_layouts_cached if cache else down_layouts
+    )(block_m, block_n, bk, num_warps, num_k, mr)
+    switches = _down_switches_cached if cache else down_switches
     _hcg_down_kernel[grid](
         h,
         y,
@@ -855,7 +871,7 @@ def launch_down(
         A_SMEM=a_smem,
         BLK=blk,
         ACC=acc,
-        **down_switches(mr, block_m, m, pending, num_warps, y_reg_min_rows),
+        **switches(mr, block_m, m, pending, num_warps, y_reg_min_rows),
         num_warps=num_warps,
     )
 

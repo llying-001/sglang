@@ -1265,6 +1265,9 @@ class Envs:
     # row count past hc_mix_opt (385) instead of 2048, replacing torch.compile plus
     # the JIT combine and a separate norm there; ~1 bf16 ulp from that path.
     SGLANG_ROCM_HC_PREFILL_MID_ROWS = EnvBool(False)
+    # gfx1250 hc_mix_opt: reuse its Gluon kernels' layout objects per shape instead of
+    # building them on every call (host time per HC site in eager prefill, <= 384 rows).
+    SGLANG_ROCM_HC_GLUON_LAYOUT_CACHE = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.

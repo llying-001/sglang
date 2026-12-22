@@ -278,6 +278,7 @@ def hc_mix_opt(
     inject_weight: torch.Tensor | None = None,
     pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     cfg: dict | None = None,
+    cache_layouts: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Per-branch Gemma RMSNorm + HC mix of the residual x [M, HC * HS] -> (mixed [M, HS],
     inject logits ``normed @ inject_weight.T`` [M, HC] FP32, or None without
@@ -286,6 +287,7 @@ def hc_mix_opt(
     ``pending = (h, y, g)`` applies the previous stage's combine first: the residual is
     ``h + 2 sigmoid(g / HC) * y`` per branch (h [M, HC * HS], y [M, HS], g [M, HC] FP32),
     rounded to x's dtype and written into x, which is only written here.
+    ``cache_layouts``: reuse the Gluon layouts per shape instead of building them per call.
     """
     c = _CFG if cfg is None else {**_CFG, **cfg}
     m, k = x.shape
@@ -344,6 +346,7 @@ def hc_mix_opt(
         bk=c["BK"],
         num_warps=c["DOWN_WARPS"],
         y_reg_min_rows=c["Y_REG_MIN_ROWS"],
+        cache=cache_layouts,
     )
     reduce_in_up = m <= c["UP_REDUCE_MAX_ROWS"]
     if reduce_in_up:
@@ -404,5 +407,6 @@ def hc_mix_opt(
         block_j=c["BLOCK_J"],
         rc=c["RC"],
         num_warps=c["UP_WARPS"],
+        cache=cache_layouts,
     )
     return out, g
