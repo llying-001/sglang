@@ -22,6 +22,7 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang {
 
@@ -53,7 +54,21 @@ struct Params {
   int32_t* seg_index;
   int64_t logits_stride;
   int32_t max_blocks;
+  // QSA_TOPK_TIMING builds only: wall_clock64() per block at the phase marks.
+  int64_t* timing;
 };
+
+constexpr int kTimingSlots = 8;
+#ifdef QSA_TOPK_TIMING
+#define QSA_TOPK_MARK(p, block, slot)                                             \
+  do {                                                                            \
+    if (threadIdx.x == 0 && (p).timing) (p).timing[(block) * kTimingSlots + (slot)] = wall_clock64(); \
+  } while (0)
+#else
+#define QSA_TOPK_MARK(p, block, slot) \
+  do {                                \
+  } while (0)
+#endif
 
 struct Shared {
   int32_t warp[kWarps + 1];
@@ -107,12 +122,13 @@ SGL_DEVICE int block_exclusive_sum(int v, Shared& s, int& total) {
 // k <= count, and the number of keys whose top bits are above it. kWaveSelect: wave 0
 // sums the per-wave histograms and finds the digit alone (two block barriers a pass
 // instead of six).
-template <int kPasses, bool kWaveSelect, typename KeyAt>
+template <int kPasses, bool kWaveSelect, bool kAggregate, typename KeyAt>
 SGL_DEVICE void radix_select(KeyAt key_at, int count, int k, Shared& s, uint32_t& kth, int& greater) {
   uint32_t prefix = 0;
   int remaining = k;
   int above = 0;
   int32_t* hist = s.hist[threadIdx.x >> 5];
+  const int lane_id = threadIdx.x & 31;
   if constexpr (kWaveSelect) {
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) s.hist[w][threadIdx.x] = 0;
@@ -127,9 +143,33 @@ SGL_DEVICE void radix_select(KeyAt key_at, int count, int k, Shared& s, uint32_t
       for (int w = 0; w < kWarps; ++w) s.hist[w][threadIdx.x] = 0;
       __syncthreads();
     }
-    for (int i = threadIdx.x; i < count; i += kThreads) {
-      const uint32_t key = key_at(i);
-      if ((key & high) == prefix) atomicAdd(&hist[(key >> shift) & 0xFF], 1);
+    if constexpr (kAggregate) {
+      // Keys of a row share their leading digits, so most lanes of a wave hit the
+      // same bin: one atomic per distinct bin of the wave (up to 4), then plain ones.
+      for (int base = 0; base < count; base += kThreads) {
+        const int i = base + threadIdx.x;
+        int bin = -1;
+        if (i < count) {
+          const uint32_t key = key_at(i);
+          if ((key & high) == prefix) bin = static_cast<int>((key >> shift) & 0xFF);
+        }
+        uint64_t pending = __ballot(bin >= 0);
+#pragma unroll 1
+        for (int round = 0; round < 4 && pending; ++round) {
+          const int leader = __ffsll(static_cast<unsigned long long>(pending)) - 1;
+          const int lead_bin = __shfl(bin, leader, 32);
+          const uint64_t same = __ballot(bin == lead_bin);
+          if (lane_id == leader) atomicAdd(&hist[lead_bin], __popcll(same));
+          if (bin == lead_bin) bin = -1;
+          pending &= ~same;
+        }
+        if (bin >= 0) atomicAdd(&hist[bin], 1);
+      }
+    } else {
+      for (int i = threadIdx.x; i < count; i += kThreads) {
+        const uint32_t key = key_at(i);
+        if ((key & high) == prefix) atomicAdd(&hist[(key >> shift) & 0xFF], 1);
+      }
     }
     __syncthreads();
     if constexpr (kWaveSelect) {
@@ -277,11 +317,13 @@ SGL_DEVICE int32_t* row_output(const Params& p, int row) {
 
 // Pass 1, grid (max_blocks, rows): each block writes its chunk's scores at or above
 // the row's sampled bound to its segment, in index order. Short rows are finished here.
-template <bool kWaveSelect, bool kExpand>
+template <bool kWaveSelect, bool kExpand, bool kAggregate, bool kLineSample>
 __global__ void __launch_bounds__(kThreads) topk512_filter_kernel(const Params p) {
   __shared__ Shared s;
   const int row = blockIdx.y;
   const int b = blockIdx.x;
+  const int timing_block = blockIdx.y * gridDim.x + blockIdx.x;
+  QSA_TOPK_MARK(p, timing_block, 0);
   const int n = p.lengths[row];
   if (n <= kTopK) {
     if (b == 0) write_short_row<kExpand>(p, row, n, row_output<kExpand>(p, row));
@@ -310,40 +352,57 @@ __global__ void __launch_bounds__(kThreads) topk512_filter_kernel(const Params p
   // Bound: the 16-bit prefix of the r-th largest of kSamples strided scores, with r
   // chosen for ~kTargetCandidates scores at or above it. Rows that fit the capacity
   // keep every score.
+  QSA_TOPK_MARK(p, timing_block, 1);
   uint32_t bound = 0;
   if (n > kCapacity) {
 #pragma unroll
     for (int j = 0; j < kSamplesPerThread; ++j) {
       const int i = threadIdx.x + j * kThreads;
-      s.keys[i] = order_key(x[static_cast<int64_t>(i) * n / kSamples]);
+      int64_t at;
+      if constexpr (kLineSample) {
+        // 128 cache lines of 16 scores, spread over the row: 8 KB per block
+        // instead of one line per sample.
+        constexpr int kLine = 16;
+        const int64_t start = (static_cast<int64_t>(i / kLine) * n / (kSamples / kLine)) & ~int64_t{kLine - 1};
+        at = start + (i % kLine);
+      } else {
+        at = static_cast<int64_t>(i) * n / kSamples;
+      }
+      s.keys[i] = order_key(x[at]);
     }
     __syncthreads();
+    QSA_TOPK_MARK(p, timing_block, 2);
     const int r = static_cast<int>(
         (static_cast<int64_t>(kTargetCandidates) * kSamples + n - 1) / n);
     int unused;
-    radix_select<2, kWaveSelect>([&](int i) { return s.keys[i]; }, kSamples, r, s, bound, unused);
+    radix_select<2, kWaveSelect, kAggregate>([&](int i) { return s.keys[i]; }, kSamples, r, s, bound, unused);
   }
+  QSA_TOPK_MARK(p, timing_block, 3);
 
   int count = 0;
 #pragma unroll
   for (int j = 0; j < kPerThread; ++j) count += (base + j < n && key[j] >= bound);
   int total;
   int off = block_exclusive_sum(count, s, total);
+  QSA_TOPK_MARK(p, timing_block, 4);
   int32_t* seg = p.seg_index + (static_cast<int64_t>(row) * p.max_blocks + b) * kChunk;
 #pragma unroll
   for (int j = 0; j < kPerThread; ++j) {
     if (base + j < n && key[j] >= bound) seg[off++] = base + j;
   }
   if (threadIdx.x == 0) p.seg_counts[row * p.max_blocks + b] = total;
+  QSA_TOPK_MARK(p, timing_block, 5);
 }
 
 // Pass 2, one block per row: the exact selection among the row's candidates (or the
 // whole row when the bound gave fewer than kTopK or more than kCapacity), emitted in
 // index order.
-template <bool kWaveSelect, bool kExpand>
+template <bool kWaveSelect, bool kExpand, bool kAggregate>
 __global__ void __launch_bounds__(kThreads) topk512_select_kernel(const Params p) {
   __shared__ Shared s;
   const int row = blockIdx.x;
+  const int timing_block = gridDim.x * p.max_blocks + row;
+  QSA_TOPK_MARK(p, timing_block, 0);
   const int n = p.lengths[row];
   if (n <= kTopK) return;
   const int nblocks = (n + kChunk - 1) / kChunk;
@@ -356,6 +415,7 @@ __global__ void __launch_bounds__(kThreads) topk512_select_kernel(const Params p
     if (threadIdx.x <= nblocks) s.seg_offset[threadIdx.x] = start;
   }
   __syncthreads();
+  QSA_TOPK_MARK(p, timing_block, 1);
   const int candidates = s.seg_offset[nblocks];
   const int seq_len = kExpand ? p.seq_lens[row] : 0;
   auto emit = [&](int pos, int idx) {
@@ -401,7 +461,9 @@ __global__ void __launch_bounds__(kThreads) topk512_select_kernel(const Params p
       }
     }
     __syncthreads();
-    radix_select<4, kWaveSelect>([&](int i) { return s.keys[i]; }, candidates, kTopK, s, kth, greater);
+    QSA_TOPK_MARK(p, timing_block, 2);
+    radix_select<4, kWaveSelect, kAggregate>([&](int i) { return s.keys[i]; }, candidates, kTopK, s, kth, greater);
+    QSA_TOPK_MARK(p, timing_block, 3);
     ordered_select<kCapPerThread>(
         [&](int i) { return s.keys[i]; },
         [&](int i) { return s.index[i]; },
@@ -411,15 +473,19 @@ __global__ void __launch_bounds__(kThreads) topk512_select_kernel(const Params p
         emit,
         s);
   } else {
-    radix_select<4, kWaveSelect>([&](int i) { return order_key(x[i]); }, n, kTopK, s, kth, greater);
+    QSA_TOPK_MARK(p, timing_block, 2);
+    radix_select<4, kWaveSelect, kAggregate>([&](int i) { return order_key(x[i]); }, n, kTopK, s, kth, greater);
+    QSA_TOPK_MARK(p, timing_block, 3);
     ordered_select<kPerThread>(
         [&](int i) { return order_key(x[i]); }, [](int i) { return i; }, n, kth, kTopK - greater, emit, s);
   }
+  QSA_TOPK_MARK(p, timing_block, 4);
   if constexpr (kExpand) {
     if (threadIdx.x < kRatio - 1) {
       out[kTopK * kRatio + threadIdx.x] = tail_token(threadIdx.x, p.positions[row], seq_len);
     }
   }
+  QSA_TOPK_MARK(p, timing_block, 5);
 }
 
 }  // namespace qsa_topk
@@ -459,16 +525,38 @@ inline void launch(
   params.seg_index = static_cast<int32_t*>(seg_index.data_ptr());
   params.logits_stride = logits.stride(0);
   params.max_blocks = static_cast<int32_t>(blocks);
-  const bool wave = variant != 2;
-  const auto filter = expand ? (wave ? topk512_filter_kernel<true, true> : topk512_filter_kernel<false, true>)
-                             : (wave ? topk512_filter_kernel<true, false> : topk512_filter_kernel<false, false>);
-  const auto select = expand ? (wave ? topk512_select_kernel<true, true> : topk512_select_kernel<false, true>)
-                             : (wave ? topk512_select_kernel<true, false> : topk512_select_kernel<false, false>);
-  LaunchKernel(
-      dim3(static_cast<uint32_t>(blocks), static_cast<uint32_t>(num_rows)),
-      dim3(kThreads),
-      device.unwrap())(filter, params);
-  LaunchKernel(dim3(static_cast<uint32_t>(num_rows)), dim3(kThreads), device.unwrap())(select, params);
+  const dim3 filter_grid(static_cast<uint32_t>(blocks), static_cast<uint32_t>(num_rows));
+  const dim3 select_grid(static_cast<uint32_t>(num_rows));
+  const auto dev = device.unwrap();
+  // variant 1: wave-0 digit select; 2: whole-block digit select; 3: 1 + wave-aggregated
+  // histogram atomics; 4: 3 + cache-line samples.
+  auto run = [&](auto wave, auto aggregate, auto line_sample) {
+    constexpr bool kW = decltype(wave)::value;
+    constexpr bool kA = decltype(aggregate)::value;
+    constexpr bool kL = decltype(line_sample)::value;
+    if (expand) {
+      LaunchKernel(filter_grid, dim3(kThreads), dev)(topk512_filter_kernel<kW, true, kA, kL>, params);
+      LaunchKernel(select_grid, dim3(kThreads), dev)(topk512_select_kernel<kW, true, kA>, params);
+    } else {
+      LaunchKernel(filter_grid, dim3(kThreads), dev)(topk512_filter_kernel<kW, false, kA, kL>, params);
+      LaunchKernel(select_grid, dim3(kThreads), dev)(topk512_select_kernel<kW, false, kA>, params);
+    }
+  };
+  using T = std::true_type;
+  using F = std::false_type;
+  switch (variant) {
+    case 2:
+      run(F{}, F{}, F{});
+      break;
+    case 3:
+      run(T{}, T{}, F{});
+      break;
+    case 4:
+      run(T{}, T{}, T{});
+      break;
+    default:
+      run(T{}, F{}, F{});
+  }
 }
 
 }  // namespace qsa_topk
@@ -491,6 +579,32 @@ void qsa_topk512_multiblock(
   params.out = static_cast<int32_t*>(out.data_ptr());
   launch(logits, lengths, seg_counts, seg_index, variant, params, false);
 }
+
+#ifdef QSA_TOPK_TIMING
+// qsa_topk512_multiblock with per-block phase timestamps: timing is int64
+// [rows * max_blocks + rows, kTimingSlots] (filter blocks, then select blocks).
+void qsa_topk512_multiblock_timed(
+    tvm::ffi::TensorView logits,
+    tvm::ffi::TensorView lengths,
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView seg_counts,
+    tvm::ffi::TensorView seg_index,
+    int64_t variant,
+    tvm::ffi::TensorView timing) {
+  using namespace host;
+  using namespace qsa_topk;
+  auto rows = SymbolicSize{"rows"};
+  auto device = SymbolicDevice{};
+  device.set_options<kDLGPU>();
+  TensorMatcher({rows, kTopK}).with_dtype<int32_t>().with_device(device).verify(out);
+  auto slots = SymbolicSize{"timing_blocks"};
+  TensorMatcher({slots, kTimingSlots}).with_dtype<int64_t>().with_device(device).verify(timing);
+  Params params{};
+  params.out = static_cast<int32_t*>(out.data_ptr());
+  params.timing = static_cast<int64_t*>(timing.data_ptr());
+  launch(logits, lengths, seg_counts, seg_index, variant, params, false);
+}
+#endif
 
 // The same selection written as expand_qsa_block_indices writes it: [rows, 2051]
 // logical token indices (each block's 4 tokens below the row's sequence length,

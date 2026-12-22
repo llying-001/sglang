@@ -284,6 +284,17 @@ def _jit_qsa_topk_module() -> Module:
     )
 
 
+@cache_once
+def _jit_qsa_topk_timing_module() -> Module:
+    """qsa_topk.cuh built with per-block phase timestamps (benchmarks only)."""
+    return load_jit(
+        "qsa_topk512_multiblock_timing",
+        cuda_files=["attention/qsa_topk.cuh"],
+        cuda_wrappers=[("topk512_timed", "qsa_topk512_multiblock_timed")],
+        extra_cuda_cflags=["-DQSA_TOPK_TIMING=1"],
+    )
+
+
 QSA_TOPK_CHUNK = 2048
 QSA_TOPK_MAX_WIDTH = 64 * QSA_TOPK_CHUNK
 QSA_TOPK_MAX_ROWS = 1 << 16
@@ -342,3 +353,21 @@ def qsa_topk512_multiblock(
         logits, lengths[:rows], out, seg_counts, seg_index, variant
     )
     return out
+
+
+def qsa_topk512_multiblock_timed(
+    logits: torch.Tensor, lengths: torch.Tensor, variant: int = 1
+):
+    """qsa_topk512_multiblock plus wall_clock64() phase marks per block: returns
+    (out, filter [rows, blocks, 8], select [rows, 8]) with -1 for unset marks."""
+    rows = logits.shape[0]
+    out = torch.empty((rows, 512), dtype=torch.int32, device=logits.device)
+    seg_counts, seg_index = _topk_workspace(logits)
+    blocks = seg_counts.shape[1]
+    timing = torch.full(
+        (rows * blocks + rows, 8), -1, dtype=torch.int64, device=logits.device
+    )
+    _jit_qsa_topk_timing_module().topk512_timed(
+        logits, lengths[:rows], out, seg_counts, seg_index, variant, timing
+    )
+    return out, timing[: rows * blocks].view(rows, blocks, 8), timing[rows * blocks :]
