@@ -885,6 +885,155 @@ def fused_conv_window_scatter_with_mask(
     )
 
 
+@triton.jit(do_not_specialize=["num_rows"])
+def _fused_conv_window_sets_kernel(
+    src_ptr,
+    dst_ptr,
+    rows_ptr,  # [num_rows] destination slots (commit set)
+    steps_ptr,  # [num_rows] accepted step; < 0 skips the row
+    track_rows_ptr,  # [num_track_rows] destination slots (track set)
+    track_steps_ptr,  # [num_track_rows]
+    src_rows_ptr,  # [num_rows] verify scratch row per request (HAS_SRC_ROWS)
+    num_rows,
+    src_layer_stride,
+    src_req_stride,
+    src_step_stride,
+    src_dim_stride,
+    src_win_stride,
+    dst_layer_stride,
+    dst_req_stride,
+    src_req_size,
+    src_step_size,
+    dst_req_size,
+    ELEM: tl.constexpr,  # dim * (K-1)
+    KM1: tl.constexpr,
+    HAS_SRC_ROWS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """``_fused_conv_window_scatter_with_mask_kernel`` with the commit set and the
+    track set in one launch.
+
+    Grid: (num_rows + num_track_rows, layers, cdiv(ELEM, BLOCK_SIZE))."""
+    pid_row = tl.program_id(0)
+    layer = tl.program_id(1).to(tl.int64)
+    block = tl.program_id(2).to(tl.int64)
+
+    is_commit = pid_row < num_rows
+    is_track = pid_row >= num_rows
+    req = tl.where(is_track, pid_row - num_rows, pid_row)
+    step1 = tl.load(steps_ptr + req, mask=is_commit, other=-1).to(tl.int64)
+    step2 = tl.load(track_steps_ptr + req, mask=is_track, other=-1).to(tl.int64)
+    step_idx = tl.where(is_track, step2, step1)
+    if step_idx < 0:
+        return
+    dst1 = tl.load(rows_ptr + req, mask=is_commit, other=-1).to(tl.int64)
+    dst2 = tl.load(track_rows_ptr + req, mask=is_track, other=-1).to(tl.int64)
+    dst_idx = tl.where(is_track, dst2, dst1)
+    if HAS_SRC_ROWS:
+        src_idx = tl.load(src_rows_ptr + req).to(tl.int64)
+    else:
+        src_idx = req.to(tl.int64)
+    if not (
+        (dst_idx >= 0)
+        & (dst_idx < dst_req_size)
+        & (src_idx >= 0)
+        & (src_idx < src_req_size)
+        & (step_idx < src_step_size)
+    ):
+        return
+
+    e = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = e < ELEM
+    src_off = (
+        layer * src_layer_stride
+        + src_idx * src_req_stride
+        + step_idx * src_step_stride
+        + (e // KM1) * src_dim_stride
+        + (e % KM1) * src_win_stride
+    )
+    dst_off = layer * dst_layer_stride + dst_idx * dst_req_stride + e
+    data = tl.load(src_ptr + src_off, mask=mask)
+    tl.store(dst_ptr + dst_off, data, mask=mask)
+
+
+# (elements per program, warps) of ``fused_conv_window_sets_scatter``.
+_CONV_WINDOW_SETS_LAUNCH = (2048, 4)
+
+
+def fused_conv_window_sets_scatter(
+    dst: torch.Tensor,  # conv_states [num_layers, cache_size, dim, K-1]
+    src: torch.Tensor,  # deduped conv-window view [num_layers, spec_size, draft_tokens, dim, K-1]
+    dst_indices_raw: torch.Tensor,
+    step_indices_raw: torch.Tensor,
+    dst_indices2_raw: torch.Tensor | None = None,
+    step_indices2_raw: torch.Tensor | None = None,
+    src_indices_raw: torch.Tensor | None = None,
+) -> bool:
+    """``fused_conv_window_scatter_with_mask`` with the commit set, then with the
+    optional track set, in one launch: int32 or int64 indices read in place (no
+    conversion kernels, no ``arange`` source rows). The two sets must not share
+    a destination slot (working and track slots are distinct). Returns False,
+    launching nothing, when the inputs do not fit; the caller then scatters per
+    set."""
+    n1 = step_indices_raw.shape[0]
+    n2 = 0 if step_indices2_raw is None else step_indices2_raw.shape[0]
+    indices = [dst_indices_raw, step_indices_raw]
+    if step_indices2_raw is not None:
+        indices += [dst_indices2_raw, step_indices2_raw]
+    if src_indices_raw is not None:
+        indices.append(src_indices_raw)
+    if not (
+        (dst_indices2_raw is None) == (step_indices2_raw is None)
+        and all(t is not None and _is_raw_index(t) for t in indices)
+        and dst_indices_raw.shape[0] == n1
+        and (not n2 or dst_indices2_raw.shape[0] == n2)
+        and (src_indices_raw is None or src_indices_raw.shape[0] == n1)
+        and not (n1 and n2 and n2 != n1 and src_indices_raw is not None)
+        and dst.is_cuda
+        and src.device == dst.device
+        and all(t.device == dst.device for t in indices)
+        and dst.dtype == src.dtype
+        and dst.ndim == 4
+        and src.ndim == 5
+        and dst.shape[0] == src.shape[0]
+        and dst.shape[2:] == src.shape[3:]
+        and _entry_contiguous(dst, 2)
+    ):
+        return False
+    if n1 + n2 == 0 or dst.numel() == 0:
+        return True
+
+    block_size, num_warps = _CONV_WINDOW_SETS_LAUNCH
+    elem = dst.shape[2] * dst.shape[3]
+    grid = (n1 + n2, dst.shape[0], triton.cdiv(elem, block_size))
+    _fused_conv_window_sets_kernel[grid](
+        src,
+        dst,
+        dst_indices_raw,
+        step_indices_raw,
+        dst_indices2_raw if n2 else dst_indices_raw,
+        step_indices2_raw if n2 else step_indices_raw,
+        dst_indices_raw if src_indices_raw is None else src_indices_raw,
+        n1,
+        src.stride(0),
+        src.stride(1),
+        src.stride(2),
+        src.stride(3),
+        src.stride(4),
+        dst.stride(0),
+        dst.stride(1),
+        src.shape[1],
+        src.shape[2],
+        dst.shape[1],
+        ELEM=elem,
+        KM1=dst.shape[3],
+        HAS_SRC_ROWS=src_indices_raw is not None,
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+    )
+    return True
+
+
 _CONV_MULTI_MAX_TYPES = 8
 _CONV_MULTI_META_COLS = 12
 _conv_multi_meta_cache: dict = {}
