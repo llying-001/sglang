@@ -1377,6 +1377,11 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # Qwen3.8-Flash-Next decode MoE on gfx1250 (<= 64 rows): the fused router's
+    # GEMM alone, then aiter's front-end kernel (top-k, contiguous layout, FP8 quant of
+    # the routed rows) in place of the router's barrier/top-k and aiter's quant kernel.
+    # Takes effect only with AITER_QWEN38_MOE_FRONTEND=1 (else aiter re-routes the ids).
+    SGLANG_QWEN38_MOE_FRONTEND = EnvBool(False)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")
