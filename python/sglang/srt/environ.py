@@ -404,6 +404,12 @@ class Envs:
     # (16, 1, 2) from the L20 table; not bit-identical (the online softmax runs
     # over 32-token blocks).
     SGLANG_ROCM_QSA_SPARSE_PREFILL_CONFIG = EnvBool(False)
+    # The same sparse attention on gfx1250 with FP8 K/V: a Gluon kernel whose
+    # K/V rows are gathered into LDS by the tensor data mover
+    # (qsa/sparse_prefill_tdm.py), BLOCK_N 32, for more than 512 query rows;
+    # bit-identical to the Triton kernel at BLOCK_N 32. Takes precedence over
+    # SGLANG_ROCM_QSA_SPARSE_PREFILL_CONFIG where it applies.
+    SGLANG_ROCM_QSA_SPARSE_PREFILL_TDM = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
