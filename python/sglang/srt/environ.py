@@ -1367,6 +1367,14 @@ class Envs:
     # Send Qwen3.8's 512-expert softmax router back to aiter `fused_topk`
     # instead of `topk_gating`.
     SGLANG_ROCM_DISABLE_AITER_TOPK_GATING = EnvBool(False)
+    # Read by aiter (aiter/ops/flydsl/qwen38_prefill_moe.py), gfx1250 grouped MoE at
+    # prefill sizes (more than 256 tokens): quantize each token's activation row once and
+    # store it to all of its 11 expert rows, instead of once per route. Bitwise-equal.
+    AITER_QWEN38_PREFILL_TOKEN_QUANT = EnvBool(False)
+    # Read by aiter, same file: expert-GEMM tiles for more than 256 tokens from
+    # aiter/ops/flydsl/configs/qwen38_prefill_grouped_tiles.csv instead of the built-in
+    # 64x256x128 tile.
+    AITER_QWEN38_PREFILL_TILES = EnvBool(False)
     # Set this to 1 to stop sglang from clearing an inherited
     # ROCPROFILER_REGISTER_LIBRARY.
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
