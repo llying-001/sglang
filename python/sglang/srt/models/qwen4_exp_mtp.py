@@ -17,7 +17,10 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
+)
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -29,6 +32,9 @@ from sglang.srt.utils import get_bool_env_var, is_npu
 logger = logging.getLogger(__name__)
 
 _OPT_MTP_LINEAR = get_bool_env_var("SGLANG_QWEN38_OPT_MTP_LINEAR")
+# Draft-private per-channel FP8 copy of the shared lm_head (half the bytes of the
+# BF16 head); the target verifies with its BF16 head, so only acceptance can change.
+_OPT_MTP_LMHEAD_FP8 = get_bool_env_var("SGLANG_QWEN38_OPT_MTP_LMHEAD_FP8")
 # Token embedding of the draft as a row gather: aten index_select on the 248320 x 2560
 # table loops over the indices inside each thread (about 0.5 us per token).
 _OPT_MTP_EMBED = get_bool_env_var("SGLANG_QWEN38_OPT_MTP_EMBED")
@@ -263,6 +269,79 @@ def mtp_fused_norm_linear(
     return out
 
 
+# The untuned [M, 2560] x [248320, 2560] ptpc shape falls back to a 49 us kernel;
+# this tile streams the 0.64 GB FP8 head in 38-39 us up to M = 16 on MI455X
+# (tasks/bench/c_gdn/fp8_gemm_variants.py).
+_FP8_DRAFT_LM_HEAD_KERNEL = "flydsl_bpreshuffle_wmma_t16x128x256_mw1_nw2_nb4_sk1_cm1_cn1"
+_FP8_DRAFT_LM_HEAD_KERNEL_MAX_M = 16
+
+
+class _Fp8DraftLmHeadMethod(QuantizeMethodBase):
+    """Per-token FP8 activations x the per-channel FP8 draft head (aiter ptpc GEMM)."""
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        from aiter.ops.gemm_op_a8w8 import gemm_a8w8_bpreshuffle
+
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            per_token_group_quant_fp8,
+        )
+
+        xq, xs = per_token_group_quant_fp8(x, group_size=x.shape[-1])
+        if xq.shape[0] <= _FP8_DRAFT_LM_HEAD_KERNEL_MAX_M:
+            from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
+                run_gemm_a8w8_bpreshuffle_gfx1250,
+            )
+
+            out = torch.empty(
+                (xq.shape[0], layer.weight.shape[0]), dtype=x.dtype, device=x.device
+            )
+            run_gemm_a8w8_bpreshuffle_gfx1250(
+                xq, layer.weight, xs, layer.weight_scale, out, _FP8_DRAFT_LM_HEAD_KERNEL
+            )
+        else:
+            out = gemm_a8w8_bpreshuffle(
+                xq, layer.weight, xs, layer.weight_scale, dtype=x.dtype
+            )
+        return out if bias is None else out + bias
+
+
+@torch.no_grad()
+def _make_fp8_draft_lm_head(source: nn.Module, chunk_rows: int = 16384) -> nn.Module:
+    """A copy of `source` (a BF16 ParallelLMHead) that runs per-channel FP8."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    weight = source.weight.data
+    rows, cols = weight.shape
+    q = torch.empty(rows, cols, dtype=torch.float8_e4m3fn, device=weight.device)
+    scale = torch.empty(rows, 1, dtype=torch.float32, device=weight.device)
+    for start in range(0, rows, chunk_rows):
+        w = weight[start : start + chunk_rows].float()
+        s = w.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 448.0
+        q[start : start + chunk_rows] = (w / s).clamp(-448.0, 448.0).to(q.dtype)
+        scale[start : start + chunk_rows] = s
+    head = copy.copy(source)
+    # Fresh registries so the copy never writes into the shared target head.
+    head._parameters = {}
+    head._buffers = dict(source._buffers)
+    head._modules = {}
+    head.quant_config = None
+    head.weight = nn.Parameter(shuffle_weight(q, (16, 16)), requires_grad=False)
+    head.weight_scale = nn.Parameter(scale, requires_grad=False)
+    head.quant_method = _Fp8DraftLmHeadMethod()
+    logger.info(
+        "Draft lm_head: per-channel FP8 copy, %d rows, %.2f GB -> %.2f GB.",
+        rows,
+        weight.numel() * weight.element_size() / 1e9,
+        q.numel() / 1e9,
+    )
+    return head
+
+
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     draft_extend_hidden_only = False
 
@@ -312,6 +391,25 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(config)
+
+    def _maybe_fp8_draft_lm_head(self) -> None:
+        head = self.lm_head
+        if (
+            _OPT_MTP_LMHEAD_FP8
+            and isinstance(head, ParallelLMHead)
+            and head.weight.dtype == torch.bfloat16
+            and head.weight.is_cuda
+            and head.weight.shape[0] % 64 == 0
+        ):
+            self.lm_head = _make_fp8_draft_lm_head(head)
+
+    def set_embed_and_head(self, embed, head):
+        super().set_embed_and_head(embed, head)
+        self._maybe_fp8_draft_lm_head()
+
+    def set_lm_head_from_target(self, target_lm_head):
+        super().set_lm_head_from_target(target_lm_head)
+        self._maybe_fp8_draft_lm_head()
 
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
         self.pre_fc_norm_embedding = GemmaRMSNorm(
