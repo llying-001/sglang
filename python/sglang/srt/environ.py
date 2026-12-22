@@ -1231,6 +1231,18 @@ class Envs:
     # GDN ReplaySSM commit: the tiled kernel on gfx1250 too (bit for bit the stock kernel on
     # MI455X, with and without track rows; 1.35-1.55x faster from 4 requests).
     SGLANG_ROCM_GDN_TILED_COMMIT = EnvBool(False)
+    # GDN ReplaySSM commit on ROCm: the tiled kernel with each checkpoint tile also split over
+    # K, so a program holds half the registers and more waves stream the state (bit for bit
+    # the stock commit); implies the tiled commit.
+    SGLANG_ROCM_GDN_COMMIT_K_SPLIT = EnvBool(False)
+    # causal_conv1d_update on gfx1250: per-batch-size channel tile and warps (bit for bit the
+    # default launch) instead of one 256-channel tile, which leaves most of the GPU idle in
+    # the GDN verify at small batches.
+    SGLANG_ROCM_GDN_CONV_UPDATE_TILE = EnvBool(False)
+    # MTP verify commit: roll the accepted PLE side states (short conv, n-gram context) of the
+    # commit and track slots into their main slots in one launch, reading the indices in place,
+    # instead of one scatter (plus index conversions) per state and index set.
+    SGLANG_PLE_COMMIT_SINGLE_LAUNCH = EnvBool(False)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint

@@ -449,6 +449,261 @@ def fused_mamba_state_scatter_with_mask(
 
 
 @triton.jit
+def _scatter_pair_block(
+    dst_ptr,
+    src_ptr,
+    layer,
+    block,
+    dst_idx,
+    src_idx,
+    step_idx,
+    num_layers,
+    dst_layer_stride,
+    dst_req_stride,
+    src_layer_stride,
+    src_req_stride,
+    src_step_stride,
+    dst_req_size,
+    src_req_size,
+    src_step_size,
+    ELEM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    if (
+        (layer < num_layers)
+        & (dst_idx >= 0)
+        & (dst_idx < dst_req_size)
+        & (src_idx >= 0)
+        & (src_idx < src_req_size)
+        & (step_idx < src_step_size)
+    ):
+        offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < ELEM
+        src_off = (
+            layer * src_layer_stride
+            + src_idx * src_req_stride
+            + step_idx * src_step_stride
+        )
+        dst_off = layer * dst_layer_stride + dst_idx * dst_req_stride
+        data = tl.load(src_ptr + src_off + offsets, mask=mask)
+        tl.store(dst_ptr + dst_off + offsets, data, mask=mask)
+
+
+@triton.jit(do_not_specialize=["num_rows", "layers0", "layers1"])
+def _fused_state_pairs_scatter_kernel(
+    dst0_ptr,
+    src0_ptr,
+    dst1_ptr,
+    src1_ptr,
+    rows_ptr,  # [num_rows] destination slots (commit set)
+    steps_ptr,  # [num_rows] accepted step; < 0 skips the row
+    track_rows_ptr,  # [num_track_rows] destination slots (track set)
+    track_steps_ptr,  # [num_track_rows]
+    src_rows_ptr,  # [num_rows] verify scratch row per request (HAS_SRC_ROWS)
+    num_rows,
+    layers0,
+    dst0_layer_stride,
+    dst0_req_stride,
+    src0_layer_stride,
+    src0_req_stride,
+    src0_step_stride,
+    dst0_req_size,
+    src0_req_size,
+    src0_step_size,
+    layers1,
+    dst1_layer_stride,
+    dst1_req_stride,
+    src1_layer_stride,
+    src1_req_stride,
+    src1_step_stride,
+    dst1_req_size,
+    src1_req_size,
+    src1_step_size,
+    ELEM0: tl.constexpr,
+    ELEM1: tl.constexpr,
+    BLOCKS0: tl.constexpr,
+    NUM_PAIRS: tl.constexpr,
+    HAS_SRC_ROWS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """``_fused_mamba_state_scatter_with_mask_kernel`` over up to two (dst, src)
+    pairs of any dtype and both request-index sets in one launch.
+
+    Grid: (num_rows + num_track_rows, max layers, pair 0 blocks + pair 1 blocks)."""
+    pid_row = tl.program_id(0)
+    layer = tl.program_id(1).to(tl.int64)
+    block = tl.program_id(2)
+
+    is_commit = pid_row < num_rows
+    is_track = pid_row >= num_rows
+    req = tl.where(is_track, pid_row - num_rows, pid_row)
+    step1 = tl.load(steps_ptr + req, mask=is_commit, other=-1).to(tl.int64)
+    step2 = tl.load(track_steps_ptr + req, mask=is_track, other=-1).to(tl.int64)
+    step_idx = tl.where(is_track, step2, step1)
+    if step_idx < 0:
+        return
+    dst1 = tl.load(rows_ptr + req, mask=is_commit, other=-1).to(tl.int64)
+    dst2 = tl.load(track_rows_ptr + req, mask=is_track, other=-1).to(tl.int64)
+    dst_idx = tl.where(is_track, dst2, dst1)
+    if HAS_SRC_ROWS:
+        src_idx = tl.load(src_rows_ptr + req).to(tl.int64)
+    else:
+        src_idx = req.to(tl.int64)
+
+    if block < BLOCKS0:
+        _scatter_pair_block(
+            dst0_ptr,
+            src0_ptr,
+            layer,
+            block,
+            dst_idx,
+            src_idx,
+            step_idx,
+            layers0,
+            dst0_layer_stride,
+            dst0_req_stride,
+            src0_layer_stride,
+            src0_req_stride,
+            src0_step_stride,
+            dst0_req_size,
+            src0_req_size,
+            src0_step_size,
+            ELEM0,
+            BLOCK_SIZE,
+        )
+    elif NUM_PAIRS == 2:
+        _scatter_pair_block(
+            dst1_ptr,
+            src1_ptr,
+            layer,
+            block - BLOCKS0,
+            dst_idx,
+            src_idx,
+            step_idx,
+            layers1,
+            dst1_layer_stride,
+            dst1_req_stride,
+            src1_layer_stride,
+            src1_req_stride,
+            src1_step_stride,
+            dst1_req_size,
+            src1_req_size,
+            src1_step_size,
+            ELEM1,
+            BLOCK_SIZE,
+        )
+
+
+def _entry_contiguous(tensor: torch.Tensor, entry_start_dim: int) -> bool:
+    try:
+        _require_entry_contiguous(tensor, entry_start_dim, "")
+    except ValueError:
+        return False
+    return True
+
+
+def fused_state_pairs_scatter_with_mask(
+    pairs,
+    dst_indices_raw: torch.Tensor,
+    step_indices_raw: torch.Tensor,
+    dst_indices2_raw: torch.Tensor | None = None,
+    step_indices2_raw: torch.Tensor | None = None,
+    src_indices_raw: torch.Tensor | None = None,
+) -> bool:
+    """``fused_mamba_state_scatter_with_mask`` for each (dst, src) pair with the
+    commit set, then with the optional track set, in one launch: up to two pairs
+    (any dtypes), int32 or int64 indices read in place (no conversion kernels).
+    The two index sets must not share a destination slot (working and track
+    slots are distinct). Returns False, launching nothing, when the inputs do
+    not fit; the caller then scatters per pair."""
+    n1 = step_indices_raw.shape[0]
+    n2 = 0 if step_indices2_raw is None else step_indices2_raw.shape[0]
+    indices = [dst_indices_raw, step_indices_raw]
+    if n2:
+        indices += [dst_indices2_raw, step_indices2_raw]
+    if src_indices_raw is not None:
+        indices.append(src_indices_raw)
+    if not (
+        0 < len(pairs) <= 2
+        and all(_is_raw_index(t) for t in indices)
+        and dst_indices_raw.shape[0] == n1
+        and (not n2 or dst_indices2_raw.shape[0] == n2)
+        and (src_indices_raw is None or src_indices_raw.shape[0] == n1)
+    ):
+        return False
+    device = pairs[0][0].device
+    for dst, src in pairs:
+        if not (
+            dst.is_cuda
+            and dst.device == device
+            and src.device == device
+            and all(t.device == device for t in indices)
+            and dst.dtype == src.dtype
+            and dst.ndim >= 2
+            and src.ndim == dst.ndim + 1
+            and dst.shape[0] == src.shape[0]
+            and dst.shape[2:] == src.shape[3:]
+            and dst.shape[0] * dst.shape[1] > 0
+            and _entry_contiguous(dst, 2)
+            and _entry_contiguous(src, 3)
+        ):
+            return False
+    if n1 + n2 == 0:
+        return True
+    if n1 and n2 and n2 != n1 and src_indices_raw is not None:
+        return False
+
+    BLOCK_SIZE = 1024
+    args, elems = [], []
+    for dst, src in (pairs * 2)[:2]:
+        elems.append(dst.numel() // (dst.shape[0] * dst.shape[1]))
+        args.append(
+            (
+                dst.shape[0],
+                dst.stride(0),
+                dst.stride(1),
+                src.stride(0),
+                src.stride(1),
+                src.stride(2),
+                dst.shape[1],
+                src.shape[1],
+                src.shape[2],
+            )
+        )
+    blocks0 = triton.cdiv(elems[0], BLOCK_SIZE)
+    blocks1 = triton.cdiv(elems[1], BLOCK_SIZE) if len(pairs) == 2 else 0
+    (dst0, src0), (dst1, src1) = (pairs * 2)[:2]
+    rows2 = dst_indices2_raw if n2 else dst_indices_raw
+    steps2 = step_indices2_raw if n2 else step_indices_raw
+    grid = (
+        n1 + n2,
+        max(p[0].shape[0] for p in pairs),
+        blocks0 + blocks1,
+    )
+    _fused_state_pairs_scatter_kernel[grid](
+        dst0,
+        src0,
+        dst1,
+        src1,
+        dst_indices_raw,
+        step_indices_raw,
+        rows2,
+        steps2,
+        dst_indices_raw if src_indices_raw is None else src_indices_raw,
+        n1,
+        *args[0],
+        *args[1],
+        ELEM0=elems[0],
+        ELEM1=elems[1],
+        BLOCKS0=blocks0,
+        NUM_PAIRS=len(pairs),
+        HAS_SRC_ROWS=src_indices_raw is not None,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
+    return True
+
+
+@triton.jit
 def _fused_conv_window_scatter_with_mask_kernel(
     src_ptr,
     dst_ptr,
