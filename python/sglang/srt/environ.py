@@ -427,6 +427,13 @@ class Envs:
     # block-to-token expansion covers all rows after the loop (14 launches per
     # layer at 16K on 96K before). Same kernel on the same values: bit-identical.
     SGLANG_ROCM_QSA_PREFILL_EXPAND_ONCE = EnvBool(False)
+    # Prefill under the breakable CUDA graph: the indexer's packed prefill
+    # selection is written into the layer's top-k bridge rows in place
+    # (qsa.glue.qsa_breakable_indexer_into_bridge) and only the bridge rows after
+    # it are zeroed, instead of zeroing the whole bridge and copying the
+    # selection in (about 48 us per QSA layer at 16K tokens). Same bridge
+    # contents: bit-identical.
+    SGLANG_ROCM_QSA_PREFILL_TOPK_INTO_BRIDGE = EnvBool(False)
     # QSA indexer prefill scoring with request-relative logits
     # (triton_qsa_mqa_prefill_relative): 8 warps, one stage, and up to 8 key
     # tiles per program (the q tile loaded once per program) while the grid

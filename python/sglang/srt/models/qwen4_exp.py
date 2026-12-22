@@ -2239,12 +2239,21 @@ class Qwen4ExpAttentionDecoderLayer(
             assert output is not None or _current_capture_var.get() is None, (
                 "qsa top-k bridge not allocated before capture"
             )
-            _breakable_qsa_indexer(
-                layer=self,
-                hidden_states=hidden_states,
-                positions=positions,
-                output=output,
-            )
+            if envs.SGLANG_ROCM_QSA_PREFILL_TOPK_INTO_BRIDGE.get():
+                from sglang.srt.layers.attention.qsa.glue import (
+                    qsa_breakable_indexer_into_bridge,
+                )
+
+                qsa_breakable_indexer_into_bridge(
+                    self, hidden_states, positions, output
+                )
+            else:
+                _breakable_qsa_indexer(
+                    layer=self,
+                    hidden_states=hidden_states,
+                    positions=positions,
+                    output=output,
+                )
             if output is None:  # first run: the break allocated the bridge
                 output = bridges[0][:rows]
             return output
@@ -2259,6 +2268,7 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
         from sglang.srt.layers.attention.qsa.sparse_attn import (
@@ -2291,6 +2301,9 @@ class Qwen4ExpAttentionDecoderLayer(
                 if positions.ndim == 2
                 else forward_batch.positions
             )
+        if out is not None:
+            # The packed prefill selection may land in these rows in place.
+            indexer_kwargs["out"] = out
         topk_indices = self.indexer(
             hidden_states,
             positions,
