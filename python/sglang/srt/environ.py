@@ -1514,6 +1514,11 @@ class Envs:
     # q k^T run as one Triton kernel (fla/chunk_fwd.py) that keeps (I + A)^{-1} in
     # registers, so A is never written, zero-filled or re-read and k is read once.
     SGLANG_ROCM_GDN_PREFILL_FUSED_INTRA = EnvBool(False)
+    # With SGLANG_ROCM_GDN_PREFILL_GLUON_H_O: the chunk q k^T runs on a stream restricted
+    # to a quarter of the CUs (hipExtStreamCreateWithCUMask) while the h+o kernel, on a
+    # stream with the other CUs, waits per chunk on flags it sets. Long single-sequence
+    # eager batches only (the h+o grid must fit the h+o CUs). Bitwise-equal output.
+    SGLANG_ROCM_GDN_PREFILL_QK_CU_SPLIT = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")

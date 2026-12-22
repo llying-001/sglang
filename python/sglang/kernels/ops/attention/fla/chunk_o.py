@@ -229,7 +229,7 @@ def chunk_fwd_kernel_o_grouped_three_head(
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None])
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "epoch"])
 def chunk_gated_qk_kernel(
     q,
     k,
@@ -237,16 +237,28 @@ def chunk_gated_qk_kernel(
     A,
     cu_seqlens,
     chunk_indices,
+    flags,
+    epoch,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
+    SET_FLAGS: tl.constexpr = False,
+    BHPG: tl.constexpr = 1,
 ):
     # The intra-chunk score of chunk_fwd_kernel_o (BK = K): causal q k^T gated by
     # exp(g_i - g_j), rounded to A's dtype, for every value head of one key head.
     # The raw product is shared by the H // Hg value heads.
-    i_t, i_hg = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    # SET_FLAGS: heads vary fastest across the grid (chunk c of every head before chunk
+    # c + 1), A is stored at device scope and flags[c * H + h] = epoch is published for
+    # the value heads once their A is visible device-wide (BHPG: H // Hg rounded up to
+    # a power of two).
+    if SET_FLAGS:
+        i_hg, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    else:
+        i_t, i_hg = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_c = i_t
     i_n, i_t = (
         tl.load(chunk_indices + i_t * 2).to(tl.int32),
         tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
@@ -274,8 +286,31 @@ def chunk_gated_qk_kernel(
         b_g = tl.load(g + bos * H + i_h + o_t * H, mask=m_t, other=0.0)
         b_A = b_A0 * safe_exp(b_g[:, None] - b_g[None, :])
         b_A = tl.where(o_i[:, None] >= o_i[None, :], b_A, 0)
-        p_A = A + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_i[None, :]
-        tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_t[:, None])
+        if SET_FLAGS:
+            # A scalar base and int32 tile offsets make this a buffer store, which keeps
+            # .cg (device scope); a global store drops it on gfx1250.
+            p_A = A + (bos * H + i_h) * BT + i_t * BT * (H * BT)
+            o_A = o_i[:, None] * (H * BT) + o_i[None, :]
+            tl.store(
+                p_A + o_A,
+                b_A.to(p_A.dtype.element_ty),
+                mask=m_t[:, None],
+                cache_modifier=".cg",
+            )
+        else:
+            p_A = A + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_i[None, :]
+            tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_t[:, None])
+    if SET_FLAGS:
+        # The barrier waits for every warp's store counter to drain, so the device-scope
+        # stores above are visible device-wide before the flags are.
+        tl.debug_barrier()
+        o_f = tl.arange(0, BHPG)
+        tl.store(
+            flags + i_c * H + i_hg * (H // Hg) + o_f,
+            tl.zeros([BHPG], dtype=tl.int32) + epoch,
+            mask=o_f < H // Hg,
+            cache_modifier=".cg",
+        )
 
 
 def chunk_gated_qk(
@@ -285,23 +320,35 @@ def chunk_gated_qk(
     cu_seqlens: torch.LongTensor,
     chunk_indices: torch.LongTensor,
     chunk_size: int = 64,
+    A: Optional[torch.Tensor] = None,
+    flags: Optional[torch.Tensor] = None,
+    epoch: int = 0,
 ) -> torch.Tensor:
-    """[1, T, H, BT] intra-chunk scores of chunk_fwd_o for varlen q / k [1, T, Hg, K]."""
+    """[1, T, H, BT] intra-chunk scores of chunk_fwd_o for varlen q / k [1, T, Hg, K].
+    With `flags` (int32, >= len(chunk_indices) * H), flags[t * H + h] is set to `epoch`
+    once chunk t of value head h is stored (into `A` if given, contiguous)."""
     _, T, Hg, K = q.shape
     H = g.shape[-1]
-    A = q.new_empty(1, T, H, chunk_size)
-    chunk_gated_qk_kernel[(len(chunk_indices), Hg)](
+    if A is None:
+        A = q.new_empty(1, T, H, chunk_size)
+    set_flags = flags is not None
+    NT = len(chunk_indices)
+    chunk_gated_qk_kernel[(Hg, NT) if set_flags else (NT, Hg)](
         q,
         k,
         g,
         A,
         cu_seqlens,
         chunk_indices,
+        flags if set_flags else cu_seqlens,
+        epoch,
         T=T,
         H=H,
         Hg=Hg,
         K=K,
         BT=chunk_size,
+        SET_FLAGS=set_flags,
+        BHPG=triton.next_power_of_2(H // Hg),
         num_warps=4,
         num_stages=1,
     )
