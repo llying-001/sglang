@@ -1437,6 +1437,10 @@ class Envs:
     # 2 warps, 2 stages from 64 chunks) and, with SGLANG_ROCM_GDN_PREFILL_FUSED_IO, the
     # q / k l2norm (32 rows, 4 warps). Bitwise-equal output.
     SGLANG_ROCM_GDN_PREFILL_LAUNCH_CFG = EnvBool(False)
+    # With SGLANG_ROCM_GDN_PREFILL_FUSED_IO: the q / k l2norm runs inside the chunk q k^T
+    # kernel (moved ahead of kkt_solve), which writes the normalized q / k for the later
+    # kernels: one pass over the raw q / k instead of two. Bitwise-equal output.
+    SGLANG_ROCM_GDN_PREFILL_L2NORM_QK = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
