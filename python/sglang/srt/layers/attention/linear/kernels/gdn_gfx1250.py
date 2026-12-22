@@ -27,6 +27,9 @@ a quarter of the CUs and the Gluon h+o on a stream with the other CUs, concurren
 waits per chunk on the flags chunk_gated_qk sets (batches of at least 128 chunks whose
 h+o grid fits its CUs).
 
+SGLANG_ROCM_GDN_PREFILL_LAUNCH_CFG: recompute_w_u, chunk_gated_qk and (with FUSED_IO) the
+q / k l2norm at the launch configs measured fastest on gfx1250 (bitwise-equal output).
+
 Decode and verify stay on the Triton kernels; batches the fused kernel does not
 cover take the stock Triton extend.
 """
@@ -143,7 +146,10 @@ def qk_l2norm_strided(q: torch.Tensor, k: torch.Tensor, eps: float = 1e-6):
     _, T, HG, D = q.shape
     q_out = q.new_empty(q.shape)
     k_out = k.new_empty(k.shape)
-    BT = 16
+    if envs.SGLANG_ROCM_GDN_PREFILL_LAUNCH_CFG.get():
+        BT, num_warps = 32, 4
+    else:
+        BT, num_warps = 16, 8
     qk_l2norm_strided_kernel[(triton.cdiv(T * HG, BT), 2)](
         q,
         k,
@@ -156,7 +162,7 @@ def qk_l2norm_strided(q: torch.Tensor, k: torch.Tensor, eps: float = 1e-6):
         HG=HG,
         D=D,
         BT=BT,
-        num_warps=8,
+        num_warps=num_warps,
         num_stages=3,
     )
     return q_out, k_out

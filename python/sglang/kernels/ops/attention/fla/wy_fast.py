@@ -12,6 +12,13 @@ from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.srt.utils import use_gfx115_kernels
 
 
+def gfx1250_launch_cfg() -> bool:
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import is_gfx1250_supported
+
+    return envs.SGLANG_ROCM_GDN_PREFILL_LAUNCH_CFG.get() and is_gfx1250_supported()
+
+
 # @triton.autotune(
 #     configs=[
 #         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
@@ -142,6 +149,8 @@ def recompute_w_u_fwd(
         u = v.new_empty(v.shape)
     w = k.new_empty(B, T, H, K)
     head_major = use_gfx115_kernels()
+    # The dots reduce over the chunk's BT rows, so warps / stages leave the values unchanged.
+    num_warps, num_stages = (1, 4) if gfx1250_launch_cfg() else (4, 3)
     recompute_w_u_fwd_kernel[(B * H, NT) if head_major else (NT, B * H)](
         HEAD_MAJOR=head_major,
         k=k,
@@ -163,8 +172,8 @@ def recompute_w_u_fwd(
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
         V_ROW_STRIDE=v_row_stride or 0,
-        num_warps=4,
-        num_stages=3,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return w, u
 
