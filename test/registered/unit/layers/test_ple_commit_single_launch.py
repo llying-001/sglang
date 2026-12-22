@@ -113,11 +113,20 @@ def test_falls_back_on_unfit_inputs():
 
     gen = torch.Generator(device=DEVICE).manual_seed(0)
     conv, inter_conv, ctx, inter_ctx = _pools(gen)
-    idx = _indices(gen, 4, torch.int32, False, False)
+    idx = _indices(gen, 4, torch.int32, True, True)
     rows, steps = idx["state_indices_tensor"], idx["last_correct_step_indices"]
     pairs = [(conv, inter_conv), (ctx.unsqueeze(0), inter_ctx.unsqueeze(0))]
-    # three pairs, strided entries, 2-D indices: nothing launched
+    # three pairs, strided entries, 2-D indices, track rows without commit rows
+    # but with source rows: nothing launched
     assert not fused_state_pairs_scatter_with_mask(pairs * 2, rows, steps)
+    assert not fused_state_pairs_scatter_with_mask(
+        pairs,
+        rows[:0],
+        steps[:0],
+        idx["mamba_track_indices"],
+        idx["mamba_steps_to_track"],
+        idx["src_indices_raw"][:0],
+    )
     assert not fused_state_pairs_scatter_with_mask(
         [(conv.transpose(2, 3), inter_conv.transpose(3, 4))], rows, steps
     )
