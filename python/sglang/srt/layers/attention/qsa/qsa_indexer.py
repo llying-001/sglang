@@ -569,6 +569,7 @@ class QSAIndexer(MultiPlatformOp):
         max_row_keys: Optional[int] = None,
         *,
         defer_expansion: bool = False,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
 
@@ -578,18 +579,29 @@ class QSAIndexer(MultiPlatformOp):
         a few dozen rows once a batch holds many long prefixes, so the scoring
         kernel ran as thousands of one-CTA launches. Selection is unchanged: the
         top-k reads only each row's own section and returns indices relative to
-        the row's start either way."""
+        the row's start either way.
+
+        ``out``: an int32 buffer of at least ``rows`` contiguous rows of the
+        output's width; the result is then ``out[:rows]``, written in place."""
         rows = q.shape[0]
-        output = torch.empty(
-            (
-                rows,
-                self.block_topk
-                if defer_expansion
-                else self.token_topk + self.compress_ratio - 1,
-            ),
-            dtype=torch.int32,
-            device=q.device,
+        width = (
+            self.block_topk
+            if defer_expansion
+            else self.token_topk + self.compress_ratio - 1
         )
+        if (
+            out is not None
+            and out.dtype == torch.int32
+            and out.device == q.device
+            and out.dim() == 2
+            and out.shape[0] >= rows
+            and out.shape[1] == width
+            and out.stride(1) == 1
+            and out.stride(0) == width
+        ):
+            output = out[:rows]
+        else:
+            output = torch.empty((rows, width), dtype=torch.int32, device=q.device)
         if rows == 0:
             return output
 
@@ -936,9 +948,12 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Portable orchestration shared by different platforms.
         Fast paths are gated per platforms inside kernel calls.
+        ``out``: a buffer the packed prefill selection may be written into (see
+        ``select_prefill_tokens``); other paths ignore it.
         """
         forward_mode = forward_batch.forward_mode
         is_target_verify = getattr(forward_mode, "is_target_verify", lambda: False)()
@@ -1088,6 +1103,7 @@ class QSAIndexer(MultiPlatformOp):
                 else None
             ),
             defer_expansion=layout is not None,
+            out=out if layout is None else None,
         )
         if layout is not None:
             selected = self._exchange_prefill_blocks(
@@ -1102,6 +1118,7 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._forward_impl(
             hidden_states,
@@ -1109,6 +1126,7 @@ class QSAIndexer(MultiPlatformOp):
             forward_batch,
             indexer_metadata,
             cp_global_rope_positions,
+            out=out,
         )
 
     def forward_xpu(
