@@ -6731,6 +6731,15 @@ def masked_set_kv_buffer_kernel(
 
 
 @triton.jit
+def _fp8_e4m3fn_like_torch(x):
+    # Triton's cast saturates; torch's gives a NaN with x's sign where the rounded
+    # magnitude exceeds 448 (|x| > 464) and for inf / NaN.
+    q = x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    sign = ((x.to(tl.uint32, bitcast=True) >> 24) & 0x80).to(tl.uint8)
+    return tl.where(tl.abs(x) <= 464.0, q, sign | 0x7F).to(tl.float8e4nv, bitcast=True)
+
+
+@triton.jit
 def _fp8_store_kv_kernel(
     k_ptr,
     v_ptr,
@@ -6762,12 +6771,12 @@ def _fp8_store_kv_kernel(
     store = tl.where(loc != skip_loc, mask, False)
     tl.store(
         k_cache_ptr + loc * k_cache_stride + offs,
-        key.to(tl.float32).to(k_cache_ptr.dtype.element_ty),
+        _fp8_e4m3fn_like_torch(key.to(tl.float32)),
         mask=store,
     )
     tl.store(
         v_cache_ptr + loc * v_cache_stride + offs,
-        value.to(tl.float32).to(v_cache_ptr.dtype.element_ty),
+        _fp8_e4m3fn_like_torch(value.to(tl.float32)),
         mask=store,
     )
 
@@ -6809,8 +6818,8 @@ def _fp8_store_kv(
 ) -> None:
     """Cast K / V [T, H, D] (bf16 / fp16) to the FP8 cache dtype and write row loc[t] of
     k_cache / v_cache; loc == skip_loc (store_cache's reserved padding slot) is skipped.
-    Finite values beyond the FP8 range saturate to its largest magnitude (the unfused
-    .to(fp8) gives NaN there)."""
+    The cache bytes are those of the unfused .to(fp8), NaN for out-of-range values
+    included."""
     num_tokens, num_heads, head_dim = cache_k.shape
     assert cache_v.shape == cache_k.shape
     assert cache_k.stride(2) == 1 and cache_v.stride(2) == 1
