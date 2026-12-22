@@ -2347,7 +2347,9 @@ class Qwen4ExpAttentionDecoderLayer(
             # SGLANG_ENABLE_ATTN_GATE_FP8_QUANT its gate kernel also quantized it.
             fp8 = take_per_token_fp8(attn_output)
             if fp8 is not None:
-                return apply_per_token_fp8_linear(*fp8, self.o_proj)
+                return apply_per_token_fp8_linear(
+                    *fp8, self.o_proj, output_dtype=attn_output.dtype
+                )
         if gate is not None:
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the

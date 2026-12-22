@@ -1141,7 +1141,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and use_verify_views
             and self.norm.group_size is None
             and self.norm.norm_before_gate
-            and self.norm.activation in ("sigmoid", "swish", "silu")
+            # The static FP8 scale bounds the gated output only for a gate <= 1.
+            and self.norm.activation == "sigmoid"
             and per_token_fp8_linear_applies(self.out_proj)
         )
         attn_kwargs = {}
@@ -1162,7 +1163,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             **attn_kwargs,
         )
         if use_norm_fusion and isinstance(attn_result, tuple):
-            return apply_per_token_fp8_linear(*attn_result, self.out_proj)
+            return apply_per_token_fp8_linear(
+                *attn_result, self.out_proj, output_dtype=z.dtype
+            )
         if use_fused_proj_conv:
             if not isinstance(attn_result, tuple) or len(attn_result) != 2:
                 raise RuntimeError(
@@ -1226,7 +1229,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 activation=self.norm.activation,
                 quant_heads=nv,
             )
-            return apply_per_token_fp8_linear(q, scale, self.out_proj)
+            return apply_per_token_fp8_linear(
+                q, scale, self.out_proj, output_dtype=z.dtype
+            )
 
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)

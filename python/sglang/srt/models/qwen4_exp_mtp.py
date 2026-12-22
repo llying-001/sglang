@@ -155,6 +155,9 @@ def _mtp_fused_norm_linear_kernel(
         tl.store(part + ACC + acc_offs, acc_e)
         tl.store(part + 2 * ACC + row_offs, ss_h)
         tl.store(part + 2 * ACC + BLOCK_M + row_offs, ss_e)
+        # The atomic below is issued by one thread: the barrier orders every warp's
+        # partial stores before it, so the last program reads complete partials.
+        tl.debug_barrier()
         arrived = tl.atomic_add(counter_ptr + tile, 1, sem="acq_rel", scope="gpu")
         is_last = arrived == SPLIT_K - 1
         if is_last:
