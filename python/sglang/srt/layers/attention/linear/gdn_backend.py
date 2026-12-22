@@ -103,7 +103,7 @@ assert all(
 # out_proj FP8 quant (static scale) itself, when the layer sets
 # `layer.c_gdn_norm_fold`; forward_extend then returns a GdnVerifyNormQuant.
 _OPT_GDN_NORM_FOLD = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_NORM_FOLD")
-# Target verify (not with GDN_CONV_FOLD): the ReplaySSM verify launch goes to the lean
+# Target verify: the ReplaySSM verify launch goes to the lean
 # kernel (same arithmetic; loads in three dependent levels instead of about eight).
 _OPT_GDN_LEAN = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_LEAN")
 

@@ -818,6 +818,71 @@ def gdn_replayssm_spec_circular_kernel(
 
 
 @triton.jit
+def _lean_conv_cm(
+    x, stride_x_t, bos, spec_len, chans, mask_c, conv_w, stride_cw_dim, stride_cw_w,
+    conv_bias, cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS: tl.constexpr,
+    CONV_HAS_BIAS: tl.constexpr, CONV_SILU: tl.constexpr,
+):  # fmt: skip
+    # Width-4 causal Conv1D of `chans` for tokens 0..BS-1 with the operand types, the
+    # input selection and the summation order of _conv_qkv_tile, on [chans, BS] tiles
+    # loaded directly (shifted x rows, conv-state columns, each tap broadcast over the
+    # tokens): no 1D vectors, so no per-load layout conversion through LDS, and every load
+    # is independent of the others. Token lanes >= spec_len hold finite values that the
+    # caller discards (the circular kernel computes token 0 there instead).
+    o_t = tl.arange(0, BS)
+    m_ok = tl.where(conv_ok, mask_c[:, None] & (o_t >= 0)[None, :], False)
+    acc = tl.zeros([chans.shape[0], BS], dtype=tl.float32)
+    if CONV_HAS_BIAS:
+        acc += tl.load(
+            conv_bias + chans[:, None] + 0 * o_t[None, :], mask=mask_c[:, None], other=0.0
+        ).to(tl.float32)
+    u0 = tl.zeros([chans.shape[0], BS], dtype=x.dtype.element_ty)
+    s3 = tl.zeros([chans.shape[0], BS], dtype=x.dtype.element_ty)
+    for kk in tl.static_range(4):
+        # tap kk multiplies u(t - sh): x[t - sh] for t >= sh, else conv-state column t - sh + 3
+        sh = 3 - kk
+        ts = o_t - sh
+        xk = tl.load(
+            x + (bos + tl.maximum(ts, 0)[None, :]) * stride_x_t + chans[:, None],
+            mask=mask_c[:, None] & ((ts >= 0) & (ts < spec_len))[None, :],
+            other=0.0,
+        )
+        sk = tl.load(
+            cs_base + chans[:, None] * stride_cs_dim + tl.maximum(ts + 3, 0)[None, :] * stride_cs_tok,
+            mask=m_ok & (ts < 0)[None, :],
+            other=0.0,
+        )
+        uk = tl.where((ts >= 0)[None, :], xk, sk)
+        wk = tl.load(
+            conv_w + chans[:, None] * stride_cw_dim + kk * stride_cw_w + 0 * o_t[None, :],
+            mask=mask_c[:, None],
+            other=0.0,
+        )
+        acc += uk * wk
+        if sh == 0:
+            u0 = uk
+        if sh == 3:
+            s3 = sk  # columns 0..2 hold the conv state columns 0..2
+    if CONV_SILU:
+        acc = acc / (1 + tl.exp(-acc))
+    return acc.to(x.dtype.element_ty).to(tl.float32), s3, u0
+
+
+@triton.jit
+def _lean_store_window_cm(
+    win_base, chans, mask_c, s3, u0, spec_len, stride_win_dim, stride_win_col, flag, BS: tl.constexpr
+):
+    # The deduplicated window row [state[1], state[2], x_0, ..] from the [chans, BS]
+    # tiles of _lean_conv_cm, under a scalar condition (as masks).
+    o_t = tl.arange(0, BS)
+    w_row = win_base + chans[:, None] * stride_win_dim
+    m_st = tl.where(flag, mask_c[:, None] & ((o_t == 1) | (o_t == 2))[None, :], False)
+    tl.store(w_row + tl.maximum(o_t - 1, 0)[None, :] * stride_win_col, s3, mask=m_st)
+    m_x = tl.where(flag, mask_c[:, None] & (o_t < spec_len)[None, :], False)
+    tl.store(w_row + (2 + o_t)[None, :] * stride_win_col, u0, mask=m_x)
+
+
+@triton.jit
 def _lean_qk_tiles(
     q, k, h0, bos, o_s_safe, stride_q_t, stride_k_t, i_h, sidx, stride_state_slot,
     i_hv, o_v, mask_v, valid, kk: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
@@ -1007,6 +1072,28 @@ def gdn_replayssm_verify_lean_kernel(
     NORM_QUANT: tl.constexpr = False,
     NQ_SIGMOID: tl.constexpr = True,
     NQ_BOUND: tl.constexpr = 1.0,
+    # CONV_FUSED: q/k/v are computed here from the pre-conv rows (as in the circular kernel).
+    conv_x=None,
+    conv_w=None,
+    conv_bias=None,
+    conv_state=None,
+    conv_idx=None,
+    conv_win=None,
+    conv_win_idx=None,
+    stride_x_t: tl.constexpr = 0,
+    stride_cw_dim: tl.constexpr = 0,
+    stride_cw_w: tl.constexpr = 0,
+    stride_cs_slot: tl.constexpr = 0,
+    stride_cs_dim: tl.constexpr = 0,
+    stride_cs_tok: tl.constexpr = 0,
+    stride_cidx: tl.constexpr = 0,
+    stride_win_row: tl.constexpr = 0,
+    stride_win_dim: tl.constexpr = 0,
+    stride_win_col: tl.constexpr = 0,
+    stride_widx: tl.constexpr = 0,
+    CONV_FUSED: tl.constexpr = False,
+    CONV_HAS_BIAS: tl.constexpr = False,
+    CONV_SILU: tl.constexpr = True,
 ):
     # The verify (non-flush) launch of gdn_replayssm_spec_circular_kernel with the same
     # arithmetic, organised for memory latency: every load is issued as soon as its
@@ -1034,6 +1121,10 @@ def gdn_replayssm_verify_lean_kernel(
     dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
     if NORM_QUANT:
         nq_wv = tl.load(nq_w + o_v, mask=mask_v, other=0.0).to(tl.float32)
+    if CONV_FUSED:
+        tl.static_assert(NK == 1, "the fused Conv1D takes K in one tile")
+        conv_slot = tl.load(conv_idx + i_n * stride_cidx).to(tl.int64)
+        win_row = tl.maximum(tl.load(conv_win_idx + i_n * stride_widx).to(tl.int64), 0)
     spec_len = eos - bos
     mask_s = o_s < spec_len
     o_s_safe = tl.where(mask_s, o_s, 0)
@@ -1051,26 +1142,75 @@ def gdn_replayssm_verify_lean_kernel(
     b_s = tl.load(b + (bos + o_s_safe) * stride_b_t + i_hv, mask=mask_s, other=0.0).to(
         tl.float32
     )
-    p_v = v + (bos + o_s_safe[None, :]) * stride_v_t + i_hv * V + o_v[:, None]
-    v_tile = tl.load(p_v, mask=mask_v[:, None] & mask_s[None, :], other=0.0).to(
-        tl.float32
-    )
     if NORM_QUANT:
         nq_zt = tl.load(
             nq_z + (bos + o_s_safe[:, None]) * stride_nqz_t + i_hv * V + o_v[None, :],
             mask=mask_s[:, None],
             other=0.0,
         ).to(tl.float32)
-    tl.static_assert(NK <= 2, "the lean kernel takes K in one or two tiles")
-    q0, k0, sc0 = _lean_qk_tiles(
-        q, k, h0, bos, o_s_safe, stride_q_t, stride_k_t, i_h, sidx, stride_state_slot,
-        i_hv, o_v, mask_v, valid, 0, K, V, BKT,
-    )  # fmt: skip
-    if NK == 2:
-        q1, k1, sc1 = _lean_qk_tiles(
-            q, k, h0, bos, o_s_safe, stride_q_t, stride_k_t, i_h, sidx, stride_state_slot,
-            i_hv, o_v, mask_v, valid, 1, K, V, BKT,
+    if CONV_FUSED:
+        # Width-4 causal Conv1D of this head's q / k channels and value tile from the conv
+        # state (read-only) and the pre-conv rows; the windows are written below.
+        conv_ok = conv_slot != -1
+        cs_base = conv_state + tl.maximum(conv_slot, 0) * stride_cs_slot
+        o_k1 = tl.arange(0, BKT)
+        mask_k1 = o_k1 < K
+        tl.static_assert(BS == 4, "the fused Conv1D takes 4 draft tokens")
+        qT_c, q_s3, q_u0 = _lean_conv_cm(
+            conv_x, stride_x_t, bos, spec_len, i_h * K + o_k1, mask_k1,
+            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS, CONV_HAS_BIAS, CONV_SILU,
         )  # fmt: skip
+        kT_c, k_s3, k_u0 = _lean_conv_cm(
+            conv_x, stride_x_t, bos, spec_len, H * K + i_h * K + o_k1, mask_k1,
+            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS, CONV_HAS_BIAS, CONV_SILU,
+        )  # fmt: skip
+        vT_c, v_s3, v_u0 = _lean_conv_cm(
+            conv_x, stride_x_t, bos, spec_len, 2 * H * K + i_hv * V + o_v, mask_v,
+            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, BS, CONV_HAS_BIAS, CONV_SILU,
+        )  # fmt: skip
+        q0 = tl.trans(qT_c)
+        k0 = tl.trans(kT_c)
+        sc0 = tl.load(
+            h0 + sidx * stride_state_slot + i_hv * V * K + o_v[:, None] * K + o_k1[None, :],
+            mask=tl.where(valid, mask_v[:, None] & mask_k1[None, :], False),
+            other=0.0,
+        )
+        v_tile = tl.where(mask_v[:, None] & mask_s[None, :], vT_c, 0.0)
+        # Each channel's window is written once, whatever the request's state (as the
+        # circular kernel): v channels by their own program, q / k channels by the
+        # program that also stores the keys.
+        win_base = conv_win + win_row * stride_win_row
+        _lean_store_window_cm(
+            win_base, 2 * H * K + i_hv * V + o_v, mask_v, v_s3, v_u0, spec_len,
+            stride_win_dim, stride_win_col, conv_ok, BS,
+        )  # fmt: skip
+        qk_win = conv_ok & ((i_v == 0) and (i_hv == i_h * (HV // H)))
+        _lean_store_window_cm(
+            win_base, i_h * K + o_k1, mask_k1, q_s3, q_u0, spec_len,
+            stride_win_dim, stride_win_col, qk_win, BS,
+        )  # fmt: skip
+        _lean_store_window_cm(
+            win_base, H * K + i_h * K + o_k1, mask_k1, k_s3, k_u0, spec_len,
+            stride_win_dim, stride_win_col, qk_win, BS,
+        )  # fmt: skip
+    else:
+        p_v = v + (bos + o_s_safe[None, :]) * stride_v_t + i_hv * V + o_v[:, None]
+        v_tile = tl.load(p_v, mask=mask_v[:, None] & mask_s[None, :], other=0.0).to(
+            tl.float32
+        )
+        tl.static_assert(NK <= 2, "the lean kernel takes K in one or two tiles")
+        q0, k0, sc0 = _lean_qk_tiles(
+            q, k, h0, bos, o_s_safe, stride_q_t, stride_k_t, i_h, sidx, stride_state_slot,
+            i_hv, o_v, mask_v, valid, 0, K, V, BKT,
+        )  # fmt: skip
+        if NK == 2:
+            q1, k1, sc1 = _lean_qk_tiles(
+                q, k, h0, bos, o_s_safe, stride_q_t, stride_k_t, i_h, sidx, stride_state_slot,
+                i_hv, o_v, mask_v, valid, 1, K, V, BKT,
+            )  # fmt: skip
 
     # --- level 3: committed ring history ---
     b_wp_i = b_write_pos.to(tl.int32)
@@ -1969,7 +2109,7 @@ def _launch_gdn_spec(
     num_slots, HV, V, K = checkpoint_state.shape
     H = k.shape[1]
     B = query_start_loc.shape[0] - 1
-    lean = lean and not is_flush_kernel and conv is None
+    lean = lean and not is_flush_kernel
     conv_kwargs = {}
     if conv is not None:
         conv_kwargs = _conv_fused_kwargs(conv, H, HV, K, V)
@@ -2252,7 +2392,7 @@ def gdn_replayssm_spec_decode(
     # is then not written. Verify launch only; block_v becomes V.
     norm_quant: dict | None = None,
     # Verify launch through gdn_replayssm_verify_lean_kernel (same arithmetic, loads
-    # issued in three dependent levels; not with conv).
+    # issued in three dependent levels).
     lean: bool = False,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
