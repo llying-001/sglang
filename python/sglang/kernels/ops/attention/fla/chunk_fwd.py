@@ -29,6 +29,30 @@ def kkt_no_fill() -> bool:
     return envs.SGLANG_ROCM_GDN_PREFILL_KKT_NO_FILL.get() and is_gfx1250_supported()
 
 
+def kkt_dot_inv() -> bool:
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import is_gfx1250_supported
+
+    return envs.SGLANG_ROCM_GDN_PREFILL_KKT_DOT_INV.get() and is_gfx1250_supported()
+
+
+@triton.jit
+def _tril_inv16(b_A, o_i, m_I, PREC: tl.constexpr):
+    # (I + b_A)^{-1} for a strictly lower [16, 16] b_A: the inverses of the 2 x 2 diagonal
+    # blocks, then merges of b-blocks into 2b-blocks (b = 2, 4, 8) by
+    # [[L11, 0], [L21, L22]]^{-1} = [[L11^{-1}, 0], [-L22^{-1} L21 L11^{-1}, L22^{-1}]].
+    r = o_i[:, None]
+    c = o_i[None, :]
+    b_Ai = tl.where(m_I, 1.0, 0.0) - tl.where(r // 2 == c // 2, b_A, 0.0)
+    b_N = tl.where((r // 4 == c // 4) & (r // 2 != c // 2), b_A, 0.0)
+    b_Ai -= tl.dot(tl.dot(b_Ai, b_N, input_precision=PREC), b_Ai, input_precision=PREC)
+    b_N = tl.where((r // 8 == c // 8) & (r // 4 != c // 4), b_A, 0.0)
+    b_Ai -= tl.dot(tl.dot(b_Ai, b_N, input_precision=PREC), b_Ai, input_precision=PREC)
+    b_N = tl.where(r // 8 != c // 8, b_A, 0.0)
+    b_Ai -= tl.dot(tl.dot(b_Ai, b_N, input_precision=PREC), b_Ai, input_precision=PREC)
+    return b_Ai
+
+
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
@@ -62,7 +86,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     HEAD_MAJOR: tl.constexpr = False,
-    STORE_UPPER: tl.constexpr = False,
+    DOT_INV: tl.constexpr = False,
 ):
     """
     Fused kernel: compute beta * K @ K^T (lower triangular) + solve_tril (I+A)^{-1} in one pass.
@@ -243,36 +267,43 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     # tl.load from HBM.
     ############################################################################
 
-    b_Ai00 = -b_A00
-    b_Ai11 = -b_A11
-    b_Ai22 = -b_A22
-    b_Ai33 = -b_A33
+    if DOT_INV:
+        tl.static_assert(BC == 16)
+        b_Ai00 = _tril_inv16(b_A00, o_i, m_I, _MERGE_DOT_PRECISION)
+        b_Ai11 = _tril_inv16(b_A11, o_i, m_I, _MERGE_DOT_PRECISION)
+        b_Ai22 = _tril_inv16(b_A22, o_i, m_I, _MERGE_DOT_PRECISION)
+        b_Ai33 = _tril_inv16(b_A33, o_i, m_I, _MERGE_DOT_PRECISION)
+    else:
+        b_Ai00 = -b_A00
+        b_Ai11 = -b_A11
+        b_Ai22 = -b_A22
+        b_Ai33 = -b_A33
 
-    for i in range(2, min(BC, T - i_tc0)):
-        b_a00 = tl.sum(tl.where((o_i == i)[:, None], -b_A00, 0.0), 0)
-        b_a00 = tl.where(o_i < i, b_a00, 0.0)
-        b_a00 = b_a00 + tl.sum(b_a00[:, None] * b_Ai00, 0)
-        b_Ai00 = tl.where((o_i == i)[:, None], b_a00, b_Ai00)
-    for i in range(2, min(BC, T - i_tc1)):
-        b_a11 = tl.sum(tl.where((o_i == i)[:, None], -b_A11, 0.0), 0)
-        b_a11 = tl.where(o_i < i, b_a11, 0.0)
-        b_a11 = b_a11 + tl.sum(b_a11[:, None] * b_Ai11, 0)
-        b_Ai11 = tl.where((o_i == i)[:, None], b_a11, b_Ai11)
-    for i in range(2, min(BC, T - i_tc2)):
-        b_a22 = tl.sum(tl.where((o_i == i)[:, None], -b_A22, 0.0), 0)
-        b_a22 = tl.where(o_i < i, b_a22, 0.0)
-        b_a22 = b_a22 + tl.sum(b_a22[:, None] * b_Ai22, 0)
-        b_Ai22 = tl.where((o_i == i)[:, None], b_a22, b_Ai22)
-    for i in range(2, min(BC, T - i_tc3)):
-        b_a33 = tl.sum(tl.where((o_i == i)[:, None], -b_A33, 0.0), 0)
-        b_a33 = tl.where(o_i < i, b_a33, 0.0)
-        b_a33 = b_a33 + tl.sum(b_a33[:, None] * b_Ai33, 0)
-        b_Ai33 = tl.where((o_i == i)[:, None], b_a33, b_Ai33)
+        for i in range(2, min(BC, T - i_tc0)):
+            b_a00 = tl.sum(tl.where((o_i == i)[:, None], -b_A00, 0.0), 0)
+            b_a00 = tl.where(o_i < i, b_a00, 0.0)
+            b_a00 = b_a00 + tl.sum(b_a00[:, None] * b_Ai00, 0)
+            b_Ai00 = tl.where((o_i == i)[:, None], b_a00, b_Ai00)
+        for i in range(2, min(BC, T - i_tc1)):
+            b_a11 = tl.sum(tl.where((o_i == i)[:, None], -b_A11, 0.0), 0)
+            b_a11 = tl.where(o_i < i, b_a11, 0.0)
+            b_a11 = b_a11 + tl.sum(b_a11[:, None] * b_Ai11, 0)
+            b_Ai11 = tl.where((o_i == i)[:, None], b_a11, b_Ai11)
+        for i in range(2, min(BC, T - i_tc2)):
+            b_a22 = tl.sum(tl.where((o_i == i)[:, None], -b_A22, 0.0), 0)
+            b_a22 = tl.where(o_i < i, b_a22, 0.0)
+            b_a22 = b_a22 + tl.sum(b_a22[:, None] * b_Ai22, 0)
+            b_Ai22 = tl.where((o_i == i)[:, None], b_a22, b_Ai22)
+        for i in range(2, min(BC, T - i_tc3)):
+            b_a33 = tl.sum(tl.where((o_i == i)[:, None], -b_A33, 0.0), 0)
+            b_a33 = tl.where(o_i < i, b_a33, 0.0)
+            b_a33 = b_a33 + tl.sum(b_a33[:, None] * b_Ai33, 0)
+            b_Ai33 = tl.where((o_i == i)[:, None], b_a33, b_Ai33)
 
-    b_Ai00 += m_I
-    b_Ai11 += m_I
-    b_Ai22 += m_I
-    b_Ai33 += m_I
+        b_Ai00 += m_I
+        b_Ai11 += m_I
+        b_Ai22 += m_I
+        b_Ai33 += m_I
 
     ############################################################################
     # Step 4: block merge -> full (I + A)^{-1}
@@ -379,16 +410,6 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         b_Ai33.to(p_A33.dtype.element_ty),
         mask=m_tc3[:, None] & ((3 * BC + o_i) < BT)[None, :],
     )
-    if STORE_UPPER:
-        # The zero blocks above the diagonal: every row of A is then written, so A need
-        # not be zero-filled.
-        b_z = tl.zeros([BC, BC], dtype=A.dtype.element_ty)
-        tl.store(p_A00 + BC, b_z, mask=m_tc0[:, None])
-        tl.store(p_A00 + 2 * BC, b_z, mask=m_tc0[:, None])
-        tl.store(p_A00 + 3 * BC, b_z, mask=m_tc0[:, None])
-        tl.store(p_A11 + BC, b_z, mask=m_tc1[:, None])
-        tl.store(p_A11 + 2 * BC, b_z, mask=m_tc1[:, None])
-        tl.store(p_A22 + BC, b_z, mask=m_tc2[:, None])
 
 
 @triton.jit
@@ -825,7 +846,7 @@ def chunk_gated_delta_rule_fwd_intra(
         K=K,
         BT=BT,
         BC=BC,
-        STORE_UPPER=no_fill,
+        DOT_INV=kkt_dot_inv(),
     )
 
     # Step 2: recompute_w_u
@@ -838,5 +859,6 @@ def chunk_gated_delta_rule_fwd_intra(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         v_row_stride=v_row_stride,
+        a_lower_bc=BC if no_fill else 0,
     )
     return w, u, A
