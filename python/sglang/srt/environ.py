@@ -1528,6 +1528,11 @@ class Envs:
     # with MXFP4 activations (the checkpoint's quant scheme) instead of the FP8 that
     # AITER_FORCE_A8W4 selects. Changes precision.
     AITER_QWEN38_PREFILL_A4W4 = EnvBool(False)
+    # Read by aiter (aiter/ops/flydsl/qwen38_prefill_ptpc.py): for more than 256 tokens
+    # on gfx1250 the FP8 per-token projection GEMMs (gemm_a8w8_bpreshuffle) take their
+    # kernel from aiter's qwen38_prefill_ptpc_tiles.csv (cluster multicast tiles) instead
+    # of the tuned bpreshuffle table. Bit-equal output.
+    AITER_QWEN38_PREFILL_PTPC_TILES = EnvBool(False)
     # Set this to 1 to stop sglang from clearing an inherited
     # ROCPROFILER_REGISTER_LIBRARY.
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
