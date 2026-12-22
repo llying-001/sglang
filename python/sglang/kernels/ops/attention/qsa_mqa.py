@@ -76,8 +76,8 @@ def _qsa_mqa_prefill_kernel(
         num_tiles = tl.cdiv(end_max - start_min, BLOCK_N)
         if ALIGNED:
             # Rows of one start share their columns; a key tile inside every row's
-            # window then stores whole tile rows (16-byte vectors with the logits
-            # stride a multiple of 16) under the row mask alone.
+            # window then stores whole tile rows (16-byte vectors, the logits stride
+            # a multiple of 64) under the row mask alone.
             uniform = tl.max(tl.where(row_valid, starts, start_min), axis=0) == start_min
             end_min = tl.min(tl.where(row_valid, ends, keys), axis=0)
         for tile in range(pid_n, num_tiles, tl.num_programs(1)):
@@ -226,8 +226,9 @@ _PREFILL_TILES_CONFIG = (32, 128, 8)
 _PREFILL_TILES_MAX = 8
 _PREFILL_TILES_MIN_PROGRAMS_PER_SM = 7 / 4
 # SGLANG_ROCM_QSA_MQA_PREFILL_ALIGNED_STORE (with ..._TILES): relative logits rows
-# padded to a multiple of this many columns, for the vector stores of whole tiles.
-_PREFILL_ALIGNED_COLUMNS = 16
+# padded to a multiple of this many columns (256-byte rows) for the vector stores of
+# whole tiles, which are slower than the served stores on rows aligned to 64 or 128 bytes.
+_PREFILL_ALIGNED_COLUMNS = 64
 # Keys per decode program.
 _DECODE_BLOCK_N = 64
 

@@ -434,10 +434,11 @@ class Envs:
     # bit-identical; about 1.6x on the scoring kernel at 16K on 96K.
     SGLANG_ROCM_QSA_MQA_PREFILL_TILES = EnvBool(False)
     # With SGLANG_ROCM_QSA_MQA_PREFILL_TILES: relative logits rows padded to a
-    # multiple of 16 columns (consumers take the row stride), and key tiles inside
-    # every row's window of a single-request row block stored under the row mask
-    # alone, as 16-byte vectors, instead of the per-key masked scalar stores.
-    # Same values in the same places: bit-identical.
+    # multiple of 64 columns (256 bytes; consumers take the row stride), and key
+    # tiles inside every row's window of a single-request row block stored under
+    # the row mask alone, as 16-byte vectors, instead of the per-key masked scalar
+    # stores. Same values in the same places: bit-identical; 1.15-1.2x on the
+    # scoring kernel (16K on 96K), more for widths not a multiple of 16.
     SGLANG_ROCM_QSA_MQA_PREFILL_ALIGNED_STORE = EnvBool(False)
     # QSA index-Q prep (qsa_index_q_norm_rope_store: gemma norm + MRoPE of the
     # index heads, raw-K and RoPE-position stores; the prefill path) with one
