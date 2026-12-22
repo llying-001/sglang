@@ -637,7 +637,67 @@ def _hc_mix_up_gfx1250(
     return parts
 
 
-def _mix_lowrank_act(x, w_down, hc, down_alpha):
+@triton.jit
+def _hc_scaled_silu_kernel(y, out, n, scale, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    v = tl.load(y + offs, mask=mask, other=0.0).to(tl.float32) * scale
+    tl.store(out + offs, (v / (1.0 + tl.exp(-v))).to(out.dtype.element_ty), mask=mask)
+
+
+# hipBLASLt kernel for the down GEMM [rows, hc * hs] x [lowrank, hc * hs]^T, found by
+# tile name (solution indices change between hipBLASLt builds). MI455X, K=10240,
+# N=320, bf16: -7% to -10% at 2048-4096 rows, -16% to -19% from 10240 (16000 rows:
+# 65.9 vs 78.4 us), but +17% at 8192, so the default GEMM keeps 4097-10239 rows.
+_DOWN_HIPB_TILE = "_MT160x128x128_"
+_DOWN_HIPB_SKIP_ROWS = (4096, 10240)
+_down_hipb_sols: dict = {}
+
+
+def _down_hipb_solution(x, w_down) -> int:
+    key = (x.device.index, x.dtype, tuple(w_down.shape))
+    sol = _down_hipb_sols.get(key)
+    if sol is None:
+        import aiter
+
+        aiter.hipb_create_extension()
+        sols = aiter.hipb_findallsols(x, w_down.t(), None, x.dtype)
+        sol = next(
+            (s for s in sols if _DOWN_HIPB_TILE in aiter.getHipblasltKernelName(s)),
+            -1,
+        )
+        _down_hipb_sols[key] = sol
+    return sol
+
+
+def _mix_lowrank_act_hipb(x, w_down, hc):
+    rows = x.shape[0]
+    if _DOWN_HIPB_SKIP_ROWS[0] < rows < _DOWN_HIPB_SKIP_ROWS[1] or not (
+        x.is_contiguous() and w_down.is_contiguous()
+    ):
+        return None
+    sol = _down_hipb_solution(x, w_down)
+    if sol < 0:
+        return None
+    import aiter
+
+    down = aiter.hipb_mm(x, w_down.t(), sol, None, x.dtype)
+    # Not in place: at 16K rows a read-modify-write of the GEMM output right after
+    # the GEMM costs ~11 us more than writing a new buffer (MI455X, also for mul_).
+    act = torch.empty_like(down)
+    n = down.numel()
+    block = 2048
+    _hc_scaled_silu_kernel[(triton.cdiv(n, block),)](
+        down, act, n, 1.0 / hc, BLOCK=block, num_warps=4
+    )
+    return act
+
+
+def _mix_lowrank_act(x, w_down, hc, down_alpha, down_hipb=False):
+    if down_hipb:
+        act = _mix_lowrank_act_hipb(x, w_down, hc)
+        if act is not None:
+            return act
     if down_alpha and hc & (hc - 1) == 0:
         # 1 / hc is a power of two, so scaling in the GEMM epilogue rounds exactly
         # like scaling the bf16 product; with beta=0 the input is never read.
@@ -667,10 +727,11 @@ def hc_mix_prefill_inject(
     hs: int,
     gluon_up: bool = False,
     down_alpha: bool = False,
+    down_hipb: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``hc_mix_prefill`` (gfx1250) plus the combine's inject dots per 64-column
     block of the up kernel, [hs // 64, rows, hc] fp32, for ``hc_combine_parts``."""
-    lowrank_act = _mix_lowrank_act(x, w_down, hc, down_alpha)
+    lowrank_act = _mix_lowrank_act(x, w_down, hc, down_alpha, down_hipb)
     out = torch.empty((x.shape[0], hs), dtype=x.dtype, device=x.device)
     parts = _hc_mix_up_gfx1250(
         lowrank_act, w_up, x, out, hc, hs, inject_weight, gluon_up
@@ -686,11 +747,14 @@ def hc_mix_prefill(
     hs: int,
     gluon_up: bool = False,
     down_alpha: bool = False,
+    down_hipb: bool = False,
 ) -> torch.Tensor:
     """``GatedResidual._mix_compute`` for prefill-sized row counts. ``gluon_up``:
     on gfx1250, the persistent Gluon up kernel where it applies. ``down_alpha``:
-    the 1 / hc scale as the down GEMM's alpha instead of a separate multiply."""
-    lowrank_act = _mix_lowrank_act(x, w_down, hc, down_alpha)
+    the 1 / hc scale as the down GEMM's alpha instead of a separate multiply.
+    ``down_hipb``: the down GEMM as a fixed hipBLASLt tile where that is faster,
+    with the 1 / hc scale fused into the SiLU."""
+    lowrank_act = _mix_lowrank_act(x, w_down, hc, down_alpha, down_hipb)
     rows = x.shape[0]
     lowrank = w_down.shape[0]
     out = torch.empty((rows, hs), dtype=x.dtype, device=x.device)
