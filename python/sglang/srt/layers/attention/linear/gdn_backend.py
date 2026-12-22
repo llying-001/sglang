@@ -2320,7 +2320,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             return out.reshape(value.shape)
         nq = None
         launch_cfg = {"num_stages": self._replayssm_verify_num_stages}
-        if _OPT_GDN_LEAN:
+        # Faster at 1-16 requests, slower at 24 (plain kernel, MI455X, cold state).
+        if _OPT_GDN_LEAN and query_start_loc.shape[0] - 1 <= 16:
             launch_cfg["lean"] = True
         if norm_fold is not None:
             nq = dict(
