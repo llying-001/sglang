@@ -1312,6 +1312,15 @@ class Envs:
     # opus kernels for the 248320 x 2560 lm_head at M 17-128 (decode bs 5-8 and >= 17),
     # where aiter's table picks Triton or has no row (117-232 us per call vs 84-100).
     SGLANG_AITER_INTREE_LMHEAD_DECODE_ROWS = EnvBool(False)
+    # Also apply aiter_tuned_configs/a8w8_bpreshuffle/qwen38_prefill_buckets.csv: FP8 rows for the
+    # Qwen3.8 projections (N x K 2560 x 6144, 16384 x 2560, 13312 x 2560) at the prefill graph's
+    # token buckets that are not powers of two (M 320-15872), which otherwise take the next power's
+    # tile and waste a wave (1.05-1.46x per GEMM).
+    SGLANG_AITER_INTREE_PREFILL_FP8_BUCKET_ROWS = EnvBool(False)
+    # Also apply aiter_tuned_configs/bf16/qwen38_prefill_router.csv: opus rows for the MoE router
+    # GEMM (N 512, K 2560) at prefill M 512-16384, which has no row and runs aiter's default
+    # Triton kernel (1.4-1.7x per GEMM).
+    SGLANG_AITER_INTREE_PREFILL_ROUTER_ROWS = EnvBool(False)
     # GDN in_proj (qkvz + ba) as one packed GEMM up to 256 rows instead of 64: covers
     # VERIFY at bs 17-64 on gfx1250, which otherwise runs two quants and two GEMMs.
     SGLANG_ROCM_GDN_FUSED_IN_PROJ_LARGE_M = EnvBool(False)
