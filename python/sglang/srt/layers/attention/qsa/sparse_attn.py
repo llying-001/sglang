@@ -932,6 +932,22 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
     )
+    if (
+        envs.SGLANG_ROCM_QSA_SPARSE_PREFILL_TDM.get()
+        and torch.version.hip is not None
+        and total_q > 512
+        and not is_batch_invariant_mode_enabled()
+        and out.stride(2) == 1
+    ):
+        from sglang.srt.layers.attention.qsa.sparse_prefill_tdm import (
+            sparse_prefill_tdm,
+            sparse_prefill_tdm_supported,
+        )
+
+        if sparse_prefill_tdm_supported(q, k_cache, v_cache, slots):
+            return sparse_prefill_tdm(
+                q, k_cache, v_cache, out, slots, cu_q, kv_lens, scale, max_q=max_q
+            )
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
     if (
