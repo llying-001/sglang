@@ -395,6 +395,12 @@ class Envs:
     # the Q/K/V projection (the overlap CUDA takes with its alt stream), and
     # capture it first: HIP graphs start a branch captured first sooner.
     SGLANG_ROCM_QSA_INDEXER_OVERLAP = EnvBool(False)
+    # With SGLANG_ROCM_QSA_INDEXER_OVERLAP: swap the sides where the indexer
+    # runs for real. The indexer, the longer branch, stays on the current
+    # stream; the Q/K/V projection and the K/V store (decode / target verify)
+    # take the side stream, so neither the fork nor the join waits on the
+    # critical path (a HIP graph cross-queue edge costs ~5 us).
+    SGLANG_ROCM_QSA_INDEXER_OVERLAP_SWAP = EnvBool(False)
     # QSA graph decode q prep + key compression: compress on warps of its own,
     # concurrent with the q prep and without a block barrier (qsa_indexer.cuh
     # qsa_index_prep_compress_v2_kernel; bit-identical outputs).
