@@ -1,5 +1,5 @@
 import time
-from typing import Optional, Tuple, Union
+from typing import NamedTuple, Optional, Tuple, Union
 
 import msgspec
 import torch
@@ -71,7 +71,7 @@ from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_cuda, is_hip, is_npu, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.device import (
     is_gfx95_supported,
@@ -81,6 +81,17 @@ from sglang.srt.utils.device import (
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
+# Target verify: the ReplaySSM kernel applies the layer's gated RMSNorm and the
+# out_proj FP8 quant (static scale) itself, when the layer sets
+# `layer.c_gdn_norm_fold`; forward_extend then returns a GdnVerifyNormQuant.
+_OPT_GDN_NORM_FOLD = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_NORM_FOLD")
+
+
+class GdnVerifyNormQuant(NamedTuple):
+    """GDN target-verify output as the per-token FP8 out_proj input."""
+
+    q: torch.Tensor  # [T, HV * V] FP8
+    scale: torch.Tensor  # [T, 1] fp32
 # Up to this many requests the Triton ReplaySSM verify is faster than the CUDA one (GB300).
 _REPLAYSSM_VERIFY_TRITON_MAX_BATCH = 8
 _use_aiter = use_aiter()
@@ -1751,6 +1762,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     retrieve_parent_token=retrieve_parent_token,
                 )
             elif use_replayssm_spec:
+                norm_fold = getattr(layer, "c_gdn_norm_fold", None)
+                if not (
+                    _OPT_GDN_NORM_FOLD
+                    and norm_fold is not None
+                    and not self._replayssm_verify_cuda
+                    and norm_fold["z"].shape[0] == seq_len
+                    and layer.head_v_dim == norm_fold["weight"].shape[0]
+                ):
+                    norm_fold = None
                 core_attn_out = self._replayssm_target_verify(
                     layer=layer,
                     query=query,
@@ -1764,6 +1784,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     replay_indices=self.forward_metadata.request_units,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
+                    norm_fold=norm_fold,
                 )
             else:
                 # Under the lossless tuple verify the pool swaps the
@@ -2193,7 +2214,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replay_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         draft_token_num: int,
-    ) -> torch.Tensor:
+        norm_fold: Optional[dict] = None,
+    ) -> Union[torch.Tensor, GdnVerifyNormQuant]:
         """ReplaySSM GDN spec-verify (Part B of #28511).
 
         Reconstructs the verify output for the whole draft window from the frozen
@@ -2243,6 +2265,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         ):
             return out.reshape(value.shape)
+        nq = None
+        if norm_fold is not None:
+            nq = dict(
+                norm_fold,
+                q=q.new_empty((seq_len, HV * V), dtype=torch.float8_e4m3fn),
+                scale=q.new_empty((seq_len, 1), dtype=torch.float32),
+            )
         gdn_replayssm_spec_decode(
             q=q,
             k=k,
@@ -2281,7 +2310,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # acceptance; the active path is therefore a single launch/layer.
             launch_mode="verify",
             num_stages=self._replayssm_verify_num_stages,
+            norm_quant=nq,
         )
+        if nq is not None:
+            return GdnVerifyNormQuant(nq["q"], nq["scale"])
         # Match the recurrent target_verify output shape (== value.shape).
         return out.reshape(value.shape)
 

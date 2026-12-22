@@ -346,6 +346,7 @@ def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
 
 _OPT_GDN_NORM_QUANT = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_NORM_QUANT")
 _OPT_GDN_VERIFY = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_VERIFY")
+_OPT_GDN_NORM_FOLD = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_NORM_FOLD")
 
 
 def _gdn_verify_projection_views(
@@ -1152,12 +1153,45 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
+        use_norm_fold = (
+            _OPT_GDN_NORM_FOLD
+            and use_verify_views
+            and self.norm.group_size is None
+            and self.norm.norm_before_gate
+            and self.norm.activation in ("sigmoid", "swish", "silu")
+            and _gdn_out_proj_takes_prequant(self.out_proj)
+        )
+        if _OPT_GDN_NORM_FOLD:
+            # Read by the GDN backend's ReplaySSM target verify, which then returns
+            # the out_proj input as a per-token FP8 (q, scale) pair.
+            self.attn.c_gdn_norm_fold = (
+                dict(
+                    z=z,
+                    weight=self.norm.weight,
+                    eps=self.norm.eps,
+                    activation=self.norm.activation,
+                )
+                if use_norm_fold
+                else None
+            )
         attn_result = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
         )
+        if use_norm_fold and isinstance(attn_result, tuple):
+            from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
+
+            q, scale = attn_result
+            return apply_fp8_linear(
+                q,
+                self.out_proj.weight,
+                self.out_proj.weight_scale,
+                input_scale=scale,
+                cutlass_fp8_supported=self.out_proj.scheme.cutlass_fp8_supported,
+                use_per_token_if_dynamic=True,
+            )
         if use_fused_proj_conv:
             if not isinstance(attn_result, tuple) or len(attn_result) != 2:
                 raise RuntimeError(
