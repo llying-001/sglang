@@ -1330,6 +1330,10 @@ class Envs:
     # commit and track slots into their main slots in one launch, reading the indices in place,
     # instead of one scatter (plus index conversions) per state and index set.
     SGLANG_PLE_COMMIT_SINGLE_LAUNCH = EnvBool(False)
+    # GDN ReplaySSM verify commit: roll back the conv state of the commit slots and snapshot
+    # the track slots' crossing window in one launch, reading the indices in place, instead
+    # of one scatter per index set (each with index conversions and an arange).
+    SGLANG_GDN_CONV_COMMIT_SINGLE_LAUNCH = EnvBool(False)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint

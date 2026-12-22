@@ -1853,6 +1853,7 @@ def commit_gdn_replayssm_after_verify(
     """
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
+        fused_conv_window_sets_scatter,
     )
 
     commit_gdn_replayssm_spec(
@@ -1887,9 +1888,21 @@ def commit_gdn_replayssm_after_verify(
         null_block_id=null_block_id,
     )
     # Roll back the active conv state and snapshot its interval-crossing window.
-    for conv_states, intermediate_conv_window in zip(
-        spec_state.conv, spec_state.intermediate_conv_window
+    conv_pairs = list(zip(spec_state.conv, spec_state.intermediate_conv_window))
+    if (
+        envs.SGLANG_GDN_CONV_COMMIT_SINGLE_LAUNCH.get()
+        and len(conv_pairs) == 1
+        and fused_conv_window_sets_scatter(
+            *conv_pairs[0],
+            state_batch_indices,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            src_indices_raw,
+        )
     ):
+        return
+    for conv_states, intermediate_conv_window in conv_pairs:
         fused_conv_window_scatter_with_mask(
             conv_states,
             intermediate_conv_window,
