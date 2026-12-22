@@ -1,7 +1,7 @@
 """Fused FP8 KV write of MHATokenToKVPool.set_kv_buffer (taken on gfx1250 for a plain
 float8_e4m3fn NHD cache): the cache bytes must equal the unfused path (K / V cast with .to(fp8) + store_cache),
-including store_cache's skip of the reserved CUDA-graph padding slot 0, for values inside the
-FP8 range; finite values beyond it saturate (the unfused cast gives NaN)."""
+including store_cache's skip of the reserved CUDA-graph padding slot 0, for every bf16 and
+fp16 value (NaN for values beyond the FP8 range, inf and NaN)."""
 
 import pytest
 import torch
@@ -103,13 +103,14 @@ def test_applies_only_to_plain_fp8_rows() -> None:
     )
 
 
-def test_out_of_range_values_saturate() -> None:
-    # Finite values beyond the FP8 range saturate to +-448 (the unfused .to(fp8) gives NaN).
-    vals = torch.tensor([300.0, 448.0, 449.0, 500.0, 1e4, -500.0, -1e4], device="cuda")
-    n = vals.numel()
-    k = torch.zeros(n, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
-    k[:, 0, 0] = vals.bfloat16()
-    kf, _ = _fused(k, k.clone(), torch.arange(1, n + 1, device="cuda"))
-    got = kf.view(FP8)[1 : n + 1, 0, 0].float()
-    expect = vals.bfloat16().float().clamp(-448.0, 448.0).to(FP8).float()
-    assert torch.equal(got, expect)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_every_value_equals_unfused(dtype: torch.dtype) -> None:
+    # All 65536 bit patterns: in range, rounding ties, subnormals, beyond the FP8 range
+    # (NaN with the sign in torch's cast), inf and NaN.
+    bits = torch.arange(-32768, 32768, dtype=torch.int32, device="cuda")
+    k = bits.to(torch.int16).view(dtype).view(-1, HEADS, DIM)
+    v = k.flip(0).contiguous()
+    loc = torch.arange(1, k.shape[0] + 1, device="cuda")
+    kr, vr = _reference(k, v, loc)
+    kf, vf = _fused(k, v, loc)
+    assert torch.equal(kr, kf) and torch.equal(vr, vf)

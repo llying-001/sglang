@@ -75,6 +75,34 @@ def test_fused_input_proj_shape_guard() -> None:
     assert not mtp_fused_norm_linear_supported(H, HC, 97, torch.bfloat16)
 
 
+def test_fused_input_proj_counters_per_stream_and_graph_replay() -> None:
+    # split-K at every row count: the tile counters are reused by the next launch.
+    from sglang.srt.models import qwen4_exp_mtp as m
+
+    ge, gh, we, wh = _weights(0)
+    g = torch.Generator(device="cuda").manual_seed(7)
+    xe = torch.randn(4, H, device="cuda", generator=g).bfloat16()
+    xh = torch.randn(4, HC * H, device="cuda", generator=g).bfloat16()
+    args = (xe, xh, ge, gh, we, wh, EPS, EPS, HC)
+    device = xe.device
+    first = m._mtp_fused_counters(device)
+    eager = mtp_fused_norm_linear(*args)
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        assert m._mtp_fused_counters(device).data_ptr() != first.data_ptr()
+        assert torch.equal(mtp_fused_norm_linear(*args), eager)
+    torch.cuda.current_stream().wait_stream(side)
+    # A capture on a stream without counters takes the device's first set.
+    graph, capture = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    with torch.cuda.graph(graph, stream=capture):
+        assert m._mtp_fused_counters(device).data_ptr() == first.data_ptr()
+        out = mtp_fused_norm_linear(*args)
+    for _ in range(3):
+        graph.replay()
+        assert torch.equal(out, eager)
+    assert not first.any()
+
+
 @pytest.mark.parametrize("n", [1, 4, 16, 48])
 def test_embed_gather_matches_embedding(n: int) -> None:
     g = torch.Generator(device="cuda").manual_seed(n)

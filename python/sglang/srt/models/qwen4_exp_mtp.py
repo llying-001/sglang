@@ -197,17 +197,24 @@ def _mtp_fused_norm_linear_kernel(
         )
 
 
-# Tile counters of the split-K path, per device; every launch leaves them at zero, so
-# launches on one device must not overlap (the MTP draft issues them on one stream).
+# Tile counters of the split-K path. Every launch leaves them at zero, so launches that
+# share them must not overlap: one set per (device, stream), as launches on one stream are
+# ordered. A zero fill inside a graph capture would run only at that graph's replays, so a
+# capture on a stream without counters takes the device's first set (allocated at model
+# init); replays of graphs that share a set must not overlap either.
 _MTP_FUSED_COUNTERS: dict = {}
 _MTP_FUSED_MAX_TILES = 4096
 
 
 def _mtp_fused_counters(device: torch.device) -> torch.Tensor:
-    counters = _MTP_FUSED_COUNTERS.get(device)
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    counters = _MTP_FUSED_COUNTERS.get(key)
     if counters is None:
+        if torch.cuda.is_current_stream_capturing():
+            return _MTP_FUSED_COUNTERS[device]
         counters = torch.zeros(_MTP_FUSED_MAX_TILES, dtype=torch.int32, device=device)
-        _MTP_FUSED_COUNTERS[device] = counters
+        _MTP_FUSED_COUNTERS[key] = counters
+        _MTP_FUSED_COUNTERS.setdefault(device, counters)
     return counters
 
 
