@@ -84,6 +84,32 @@ class TestHcMixPrefillHip(CustomTestCase):
             # Same MMA partial sums in both kernels.
             torch.testing.assert_close(outs[True], outs[False], rtol=0, atol=0)
 
+    def test_down_alpha(self):
+        for rows in (2048, 3001):
+            x = self._x(rows)
+            # beta=0 must ignore the input, even NaN.
+            nan_in = torch.full((), float("nan"), device="cuda", dtype=x.dtype)
+            act = torch.addmm(nan_in, x, self.w_down.t(), beta=0, alpha=1.0 / HC)
+            ref_act = F.linear(x, self.w_down).mul_(1.0 / HC)
+            torch.testing.assert_close(act, ref_act, rtol=0, atol=0)
+            for gluon_up in (False, True):
+                with self.subTest(rows=rows, gluon_up=gluon_up):
+                    ref = hc_triton.hc_mix_prefill(
+                        x, self.w_down, self.w_up, HC, HS, gluon_up
+                    )
+                    got = hc_triton.hc_mix_prefill(
+                        x, self.w_down, self.w_up, HC, HS, gluon_up, True
+                    )
+                    torch.testing.assert_close(got, ref, rtol=0, atol=0)
+                    ref_o, ref_p = hc_triton.hc_mix_prefill_inject(
+                        x, self.w_down, self.w_up, self.inject, HC, HS, gluon_up
+                    )
+                    got_o, got_p = hc_triton.hc_mix_prefill_inject(
+                        x, self.w_down, self.w_up, self.inject, HC, HS, gluon_up, True
+                    )
+                    torch.testing.assert_close(got_o, ref_o, rtol=0, atol=0)
+                    torch.testing.assert_close(got_p, ref_p, rtol=0, atol=0)
+
     def test_combine_parts(self):
         for rows in (1, 7, 2048):
             with self.subTest(rows=rows):

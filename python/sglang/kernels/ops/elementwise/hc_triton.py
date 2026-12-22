@@ -516,6 +516,16 @@ def _hc_mix_up_gfx1250(
     return parts
 
 
+def _mix_lowrank_act(x, w_down, hc, down_alpha):
+    if down_alpha and hc & (hc - 1) == 0:
+        # 1 / hc is a power of two, so scaling in the GEMM epilogue rounds exactly
+        # like scaling the bf16 product; with beta=0 the input is never read.
+        down = torch.addmm(x.new_empty(()), x, w_down.t(), beta=0, alpha=1.0 / hc)
+    else:
+        down = F.linear(x, w_down).mul_(1.0 / hc)
+    return F.silu(down)
+
+
 def hc_mix_prefill_inject_supported(
     x: torch.Tensor, inject_weight: torch.Tensor, hc: int, hs: int
 ) -> bool:
@@ -535,10 +545,11 @@ def hc_mix_prefill_inject(
     hc: int,
     hs: int,
     gluon_up: bool = False,
+    down_alpha: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``hc_mix_prefill`` (gfx1250) plus the combine's inject dots per 64-column
     block of the up kernel, [hs // 64, rows, hc] fp32, for ``hc_combine_parts``."""
-    lowrank_act = F.silu(F.linear(x, w_down).mul_(1.0 / hc))
+    lowrank_act = _mix_lowrank_act(x, w_down, hc, down_alpha)
     out = torch.empty((x.shape[0], hs), dtype=x.dtype, device=x.device)
     parts = _hc_mix_up_gfx1250(
         lowrank_act, w_up, x, out, hc, hs, inject_weight, gluon_up
@@ -553,10 +564,12 @@ def hc_mix_prefill(
     hc: int,
     hs: int,
     gluon_up: bool = False,
+    down_alpha: bool = False,
 ) -> torch.Tensor:
     """``GatedResidual._mix_compute`` for prefill-sized row counts. ``gluon_up``:
-    on gfx1250, the persistent Gluon up kernel where it applies."""
-    lowrank_act = F.silu(F.linear(x, w_down).mul_(1.0 / hc))
+    on gfx1250, the persistent Gluon up kernel where it applies. ``down_alpha``:
+    the 1 / hc scale as the down GEMM's alpha instead of a separate multiply."""
+    lowrank_act = _mix_lowrank_act(x, w_down, hc, down_alpha)
     rows = x.shape[0]
     lowrank = w_down.shape[0]
     out = torch.empty((rows, hs), dtype=x.dtype, device=x.device)

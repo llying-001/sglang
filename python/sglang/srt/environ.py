@@ -1339,6 +1339,10 @@ class Envs:
     # SGLANG_ROCM_HC_PREFILL_COMBINE at no extra cost; ~1 bf16 ulp from the Triton
     # kernel.
     SGLANG_ROCM_HC_PREFILL_GLUON_UP = EnvBool(False)
+    # HIP HC prefill mix path, power-of-two hc: the 1 / hc scale after the down
+    # projection as the GEMM's alpha, saving one elementwise pass over the
+    # low-rank activation per site; bitwise equal (measured on MI455X).
+    SGLANG_ROCM_HC_PREFILL_DOWN_ALPHA = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.
