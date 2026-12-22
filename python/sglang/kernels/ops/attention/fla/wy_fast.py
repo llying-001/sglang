@@ -43,9 +43,11 @@ def recompute_w_u_fwd_kernel(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     HEAD_MAJOR: tl.constexpr = False,
+    V_ROW_STRIDE: tl.constexpr = 0,
 ):
     # HEAD_MAJOR: heads vary fastest across the grid, so the programs running at once read
     # the same token rows ([T, H, D] puts each head's row of a chunk 4 KB apart)
+    # V_ROW_STRIDE: v's token stride when v is a view (head stride V); 0: contiguous v.
     if HEAD_MAJOR:
         i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     else:
@@ -113,7 +115,10 @@ def recompute_w_u_fwd(
     A: torch.Tensor,
     cu_seqlens: Optional[torch.LongTensor],
     chunk_indices: torch.LongTensor | None = None,
+    v_row_stride: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """v_row_stride: v is a [1, T, H, V] view with this token stride (head stride V,
+    unit inner stride) instead of a contiguous tensor."""
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]
@@ -150,6 +155,7 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
+        V_ROW_STRIDE=v_row_stride or 0,
         num_warps=4,
         num_stages=3,
     )

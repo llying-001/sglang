@@ -1,15 +1,23 @@
-"""GDN chunked prefill for gfx1250 (SGLANG_ROCM_GDN_PREFILL_FUSED_O).
+"""GDN chunked prefill for gfx1250.
 
-The Triton chain of chunk_gated_delta_rule with the h recurrence and chunk_fwd_o
-merged into one kernel (fla/chunk_delta_h.py: chunk_gated_delta_rule_fwd_kernel_h_o):
-the per-chunk states h and v_new stay on chip, and h is written only when radix
-tracking reads it. Decode and verify stay on the Triton kernels; batches the fused
-kernel does not cover take the stock Triton extend.
+SGLANG_ROCM_GDN_PREFILL_FUSED_O: the Triton chain of chunk_gated_delta_rule with the
+h recurrence and chunk_fwd_o merged into one kernel (fla/chunk_delta_h.py:
+chunk_gated_delta_rule_fwd_kernel_h_o): the per-chunk states h and v_new stay on
+chip, and h is written only when radix tracking reads it.
+
+SGLANG_ROCM_GDN_PREFILL_FUSED_IO (with FUSED_O): q and k are l2-normalized and v is
+read where the qkv split leaves them (no contiguous copies), the gates are computed
+inside the chunk-local cumsum, and o is written into the caller's output buffer.
+
+Decode and verify stay on the Triton kernels; batches the fused kernel does not
+cover take the stock Triton extend.
 """
 
 from typing import Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import (
     chunk_gated_delta_rule_fwd_h_o,
@@ -22,18 +30,148 @@ from sglang.kernels.ops.attention.fla.cumsum import chunk_local_cumsum
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.kernels.ops.attention.fla.utils import has_packed_slots
+from sglang.kernels.ops.attention.linear.fused_gdn_gating import (
+    _gdn_gating_values,
+    fused_gdn_gating,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 
 CHUNK_SIZE = 64
+
+
+@triton.jit(do_not_specialize=["T"])
+def qk_l2norm_strided_kernel(
+    q,
+    k,
+    q_out,
+    k_out,
+    stride_q,
+    stride_k,
+    eps,
+    T,
+    HG: tl.constexpr,
+    D: tl.constexpr,
+    BT: tl.constexpr,
+):
+    # l2norm_fwd_kernel over the [T * HG, D] rows of q (program_id(1) == 0) or k, read
+    # with a token stride (head stride D, unit inner stride) and written contiguous.
+    # Same block, warps and expressions, so the same reduction.
+    i_t = tl.program_id(0).to(tl.int64)
+    if tl.program_id(1) == 0:
+        x, y, stride_x = q, q_out, stride_q
+    else:
+        x, y, stride_x = k, k_out, stride_k
+    o_r = i_t * BT + tl.arange(0, BT)
+    o_d = tl.arange(0, D)
+    m_x = (o_r[:, None] < T * HG) & (o_d[None, :] < D)
+    p_x = x + ((o_r // HG) * stride_x + (o_r % HG) * D)[:, None] + o_d[None, :]
+    p_y = y + o_r[:, None] * D + o_d[None, :]
+    b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
+    b_var = tl.sum(b_x * b_x, axis=1)
+    b_y = b_x / tl.sqrt(b_var + eps)[:, None]
+    tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=m_x)
+
+
+@triton.jit(do_not_specialize=["T"])
+def gdn_gate_cumsum_kernel(
+    a,
+    b,
+    A_log,
+    dt_bias,
+    g,
+    beta,
+    cu_seqlens,
+    chunk_indices,
+    stride_a,
+    stride_b,
+    H: tl.constexpr,
+    BT: tl.constexpr,
+    SOFTPLUS_BETA: tl.constexpr,
+    THRESHOLD: tl.constexpr,
+):
+    # fused_gdn_gating's g and beta for one chunk and head, then
+    # chunk_local_cumsum_scalar_kernel's cumsum of g (same block and warps).
+    i_t, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    i_n, i_t = (
+        tl.load(chunk_indices + i_t * 2).to(tl.int32),
+        tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+    )
+    bos, eos = (
+        tl.load(cu_seqlens + i_n).to(tl.int32),
+        tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+    )
+    T = eos - bos
+    o_t = i_t * BT + tl.arange(0, BT)
+    m_t = o_t < T
+    b_a = tl.load(a + (bos + o_t) * stride_a + i_h, mask=m_t, other=0.0)
+    b_b = tl.load(b + (bos + o_t) * stride_b + i_h, mask=m_t, other=0.0)
+    b_g, b_beta = _gdn_gating_values(
+        tl.load(A_log + i_h), b_a, b_b, tl.load(dt_bias + i_h), SOFTPLUS_BETA, THRESHOLD
+    )
+    p_o = bos * H + i_h + o_t * H
+    tl.store(beta + p_o, b_beta.to(b.dtype.element_ty), mask=m_t)
+    b_g = tl.where(m_t, b_g.to(g.dtype.element_ty), 0.0)
+    tl.store(g + p_o, tl.cumsum(b_g, axis=0), mask=m_t)
+
+
+def qk_l2norm_strided(q: torch.Tensor, k: torch.Tensor, eps: float = 1e-6):
+    """l2norm_fwd(q), l2norm_fwd(k) for [1, T, HG, D] views with a token stride."""
+    _, T, HG, D = q.shape
+    q_out = q.new_empty(q.shape)
+    k_out = k.new_empty(k.shape)
+    BT = 16
+    qk_l2norm_strided_kernel[(triton.cdiv(T * HG, BT), 2)](
+        q,
+        k,
+        q_out,
+        k_out,
+        q.stride(1),
+        k.stride(1),
+        eps,
+        T,
+        HG=HG,
+        D=D,
+        BT=BT,
+        num_warps=8,
+        num_stages=3,
+    )
+    return q_out, k_out
+
+
+def gdn_gate_cumsum(A_log, a, b, dt_bias, cu_seqlens, chunk_indices):
+    """(chunk_local_cumsum(g), beta) for (g, beta) = fused_gdn_gating(A_log, a, b, dt_bias)."""
+    T, H = a.shape
+    g = torch.empty(1, T, H, dtype=torch.float32, device=a.device)
+    beta = torch.empty(1, T, H, dtype=torch.float32, device=a.device)
+    gdn_gate_cumsum_kernel[(len(chunk_indices), H)](
+        a,
+        b,
+        A_log,
+        dt_bias,
+        g,
+        beta,
+        cu_seqlens,
+        chunk_indices,
+        a.stride(0),
+        b.stride(0),
+        H=H,
+        BT=CHUNK_SIZE,
+        SOFTPLUS_BETA=1.0,
+        THRESHOLD=20.0,
+        num_warps=8,
+        num_stages=3,
+    )
+    return g, beta
 
 
 def chunk_gated_delta_rule_fused_o(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
+    g: Optional[torch.Tensor],
+    beta: Optional[torch.Tensor],
     *,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
@@ -42,20 +180,39 @@ def chunk_gated_delta_rule_fused_o(
     save_h: bool,
     track_state: Optional[torch.Tensor],
     track_chunk_idx: Optional[torch.Tensor],
+    gates: Optional[tuple] = None,
+    o: Optional[torch.Tensor] = None,
 ):
     """chunk_gated_delta_rule(..., use_qk_l2norm_in_kernel=True) for varlen bf16
-    inputs with K = V = 128; returns (o, h or None)."""
-    q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
+    inputs with K = V = 128; returns (o, h or None).
+
+    With `gates` = (A_log, a, b, dt_bias) instead of g and beta, q / k / v may be
+    views with a token stride (head stride 128, unit inner stride), the gates are
+    computed with the cumsum, and `o` (contiguous [1, T, H, V]) receives the output.
+    """
     if not has_packed_slots(initial_state):
         initial_state = initial_state.contiguous()
-    q = l2norm_fwd(q)
-    k = l2norm_fwd(k)
     chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
-    g = chunk_local_cumsum(
-        g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
-    )
+    v_row_stride = None
+    if gates is None:
+        q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
+        q = l2norm_fwd(q)
+        k = l2norm_fwd(k)
+        g = chunk_local_cumsum(
+            g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+        )
+    else:
+        q, k = qk_l2norm_strided(q, k)
+        g, beta = gdn_gate_cumsum(*gates, cu_seqlens, chunk_indices)
+        v_row_stride = v.stride(1)
     w, u, A = chunk_gated_delta_rule_fwd_intra(
-        k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        v_row_stride=v_row_stride,
     )
     del A
     A_qk = chunk_gated_qk(q, k, g, cu_seqlens, chunk_indices, CHUNK_SIZE)
@@ -75,12 +232,22 @@ def chunk_gated_delta_rule_fused_o(
         save_h=save_h,
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
+        o=o,
     )
     return o, h
 
 
+def _token_strided(x: torch.Tensor) -> bool:
+    # [1, T, heads, 128] with unit inner stride and head stride 128.
+    return x.stride(-1) == 1 and x.stride(-2) == x.shape[-1]
+
+
 class Gfx1250GDNKernel(TritonGDNKernel):
     """TritonGDNKernel whose extend runs chunk_gated_delta_rule_fused_o."""
+
+    @property
+    def defers_prefill_gates(self) -> bool:
+        return envs.SGLANG_ROCM_GDN_PREFILL_FUSED_IO.get()
 
     def _fused_supported(self, q, k, v, ssm_states, query_start_loc, kwargs) -> bool:
         return (
@@ -100,13 +267,39 @@ class Gfx1250GDNKernel(TritonGDNKernel):
             and not is_batch_invariant_mode_enabled()
         )
 
+    def _io_gates(self, q, k, v, kwargs) -> Optional[tuple]:
+        a, b = kwargs.get("a"), kwargs.get("b")
+        A_log, dt_bias = kwargs.get("A_log"), kwargs.get("dt_bias")
+        if any(t is None for t in (a, b, A_log, dt_bias)):
+            return None
+        if not (
+            a.dim() == 2
+            and a.shape == b.shape == (q.shape[1], v.shape[-2])
+            and a.stride(1) == 1
+            and b.stride(1) == 1
+            and all(_token_strided(t) for t in (q, k, v))
+        ):
+            return None
+        return A_log, a, b, dt_bias
+
+    def _io_output(self, v, kwargs) -> Optional[torch.Tensor]:
+        out = kwargs.get("output")
+        if (
+            out is not None
+            and out.dtype == v.dtype
+            and out.shape == v.shape
+            and out[0].is_contiguous()
+        ):
+            return out
+        return None
+
     def extend(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
+        g: Optional[torch.Tensor],
+        beta: Optional[torch.Tensor],
         *,
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
@@ -115,10 +308,19 @@ class Gfx1250GDNKernel(TritonGDNKernel):
         use_qk_l2norm_in_kernel: bool = True,
         **kwargs,
     ) -> tuple:
-        if not (
-            use_qk_l2norm_in_kernel
-            and self._fused_supported(q, k, v, ssm_states, query_start_loc, kwargs)
-        ):
+        fused = use_qk_l2norm_in_kernel and self._fused_supported(
+            q, k, v, ssm_states, query_start_loc, kwargs
+        )
+        gates = o = None
+        if g is None:
+            gates = self._io_gates(q, k, v, kwargs) if fused else None
+            if gates is None:
+                g, beta = fused_gdn_gating(
+                    kwargs["A_log"], kwargs["a"], kwargs["b"], kwargs["dt_bias"]
+                )
+            else:
+                o = self._io_output(v, kwargs)
+        if not fused:
             return super().extend(
                 q,
                 k,
@@ -145,5 +347,7 @@ class Gfx1250GDNKernel(TritonGDNKernel):
             save_h=bool(kwargs.get("needs_track_state", False)),
             track_state=kwargs.get("track_state"),
             track_chunk_idx=kwargs.get("track_chunk_idx"),
+            gates=gates,
+            o=o,
         )
-        return o.to(q.dtype), None, h
+        return o, None, h

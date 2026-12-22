@@ -1491,6 +1491,11 @@ class Envs:
     # gdn_gfx1250.py), so v_new and the per-chunk states h (unless radix tracking
     # reads them) stay on chip. Decode and verify are unchanged.
     SGLANG_ROCM_GDN_PREFILL_FUSED_O = EnvBool(False)
+    # With SGLANG_ROCM_GDN_PREFILL_FUSED_O: that extend also l2-normalizes q / k and
+    # reads v where the qkv split leaves them (no contiguous copies), computes the
+    # gates inside the chunk-local cumsum, and writes o into the layer's output
+    # buffer. Bitwise-equal output.
+    SGLANG_ROCM_GDN_PREFILL_FUSED_IO = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
