@@ -1519,6 +1519,11 @@ class Envs:
     # stream with the other CUs, waits per chunk on flags it sets. Long single-sequence
     # eager batches only (the h+o grid must fit the h+o CUs). Bitwise-equal output.
     SGLANG_ROCM_GDN_PREFILL_QK_CU_SPLIT = EnvBool(False)
+    # GDN chunked prefill on gfx1250: launch configs measured fastest there for
+    # recompute_w_u (fla/wy_fast.py: 1 warp, 4 stages), chunk_gated_qk (fla/chunk_o.py:
+    # 2 warps, 2 stages from 64 chunks) and, with SGLANG_ROCM_GDN_PREFILL_FUSED_IO, the
+    # q / k l2norm (32 rows, 4 warps). Bitwise-equal output.
+    SGLANG_ROCM_GDN_PREFILL_LAUNCH_CFG = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")

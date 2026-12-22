@@ -11,6 +11,7 @@ import triton.language as tl
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import exp, safe_exp
 from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
+from sglang.kernels.ops.attention.fla.wy_fast import gfx1250_launch_cfg
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_gfx1250_supported, use_gfx115_kernels
 
@@ -333,6 +334,11 @@ def chunk_gated_qk(
         A = q.new_empty(1, T, H, chunk_size)
     set_flags = flags is not None
     NT = len(chunk_indices)
+    # 2 warps / 2 stages are slower below 64 chunks; the dot's K chain is the same.
+    if not set_flags and NT >= 64 and gfx1250_launch_cfg():
+        num_warps, num_stages = 2, 2
+    else:
+        num_warps, num_stages = 4, 1
     chunk_gated_qk_kernel[(Hg, NT) if set_flags else (NT, Hg)](
         q,
         k,
@@ -349,8 +355,8 @@ def chunk_gated_qk(
         BT=chunk_size,
         SET_FLAGS=set_flags,
         BHPG=triton.next_power_of_2(H // Hg),
-        num_warps=4,
-        num_stages=1,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return A
 
