@@ -9,7 +9,11 @@ import torch.nn.functional as F
 from sglang.kernels.ops.elementwise.hc_triton import (
     hc_combine_norm,
     hc_combine_norm_supported,
+    hc_combine_parts,
+    hc_combine_parts_supported,
     hc_mix_prefill,
+    hc_mix_prefill_inject,
+    hc_mix_prefill_inject_supported,
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
@@ -102,6 +106,17 @@ class _InjectLogits(NamedTuple):
     def tensor_split(self, sections: int) -> list["_InjectLogits"]:
         """Row slices that follow the residual through attention-TP scatter."""
         return [_InjectLogits(g) for g in self.logits.tensor_split(sections)]
+
+
+class _PrefillInject(NamedTuple):
+    """This stage's inject dots as [rows, hc_count, column blocks] fp32 partials,
+    from the prefill mix-up kernel."""
+
+    parts: torch.Tensor
+
+    def tensor_split(self, sections: int) -> list["_PrefillInject"]:
+        """Row slices that follow the residual through attention-TP scatter."""
+        return [_PrefillInject(p) for p in self.parts.tensor_split(sections)]
 
 
 class _PendingInject(NamedTuple):
@@ -693,6 +708,7 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
+        prefill_parts = None
         if _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
@@ -775,13 +791,33 @@ class GatedResidual(nn.Module):
                 self.hidden_size,
             )
         ):
-            mixed_input = hc_mix_prefill(
-                hyper_input_normed,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
-                self.hc_count,
-                self.hidden_size,
-            ).to(self.params_dtype)
+            if (
+                self._use_combine
+                and envs.SGLANG_ROCM_HC_PREFILL_COMBINE.get()
+                and hc_mix_prefill_inject_supported(
+                    hyper_input_normed,
+                    self.block_inject_weight.weight,
+                    self.hc_count,
+                    self.hidden_size,
+                )
+            ):
+                mixed_input, prefill_parts = hc_mix_prefill_inject(
+                    hyper_input_normed,
+                    self.input_mix_weight_down.weight,
+                    self.input_mix_weight_up.weight,
+                    self.block_inject_weight.weight,
+                    self.hc_count,
+                    self.hidden_size,
+                )
+                mixed_input = mixed_input.to(self.params_dtype)
+            else:
+                mixed_input = hc_mix_prefill(
+                    hyper_input_normed,
+                    self.input_mix_weight_down.weight,
+                    self.input_mix_weight_up.weight,
+                    self.hc_count,
+                    self.hidden_size,
+                ).to(self.params_dtype)
         else:
             mixed_input = self._mix_compute(
                 hyper_input_normed,
@@ -790,7 +826,7 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
-        partials = None
+        partials = None if prefill_parts is None else _PrefillInject(prefill_parts)
         stream = self._gate_stream
         if (
             stream is not None
@@ -822,6 +858,27 @@ class GatedResidual(nn.Module):
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
         hyper_input, _, partials = residuals
+        if isinstance(partials, _PrefillInject):
+            if hc_combine_parts_supported(
+                block_output,
+                hyper_input,
+                partials.parts,
+                self.hc_count,
+                self.hidden_size,
+            ):
+                fuse_norm = (
+                    next_norm is not None and next_norm.group_size == self.hidden_size
+                )
+                return hc_combine_parts(
+                    block_output,
+                    hyper_input,
+                    partials.parts,
+                    self.hc_count,
+                    self.hidden_size,
+                    norm_weight=next_norm.weight if fuse_norm else None,
+                    eps=next_norm.variance_epsilon if fuse_norm else 0.0,
+                )
+            return self.combine(block_output, residuals), None
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
         # This check tells them apart only because ROCm never sets _gate_stream.
         if self._fused_hc_ok and partials is not None:
@@ -902,6 +959,24 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        if isinstance(partials, _PrefillInject):
+            if hc_combine_parts_supported(
+                block_output,
+                hyper_input,
+                partials.parts,
+                self.hc_count,
+                self.hidden_size,
+            ):
+                return hc_combine_parts(
+                    block_output,
+                    hyper_input,
+                    partials.parts,
+                    self.hc_count,
+                    self.hidden_size,
+                )[0]
+            return hc_twopass_apply_inject(
+                hyper_input, block_output, partials.parts.sum(-1), self.hc_count
+            )
         if self._fused_hc_ok and partials is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 
