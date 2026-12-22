@@ -35,6 +35,10 @@ QK_CU_SPLIT, which compute the q k^T their own way): the q / k l2norm and chunk_
 run as one kernel right after the gates, writing the normalized q / k for kkt_solve,
 recompute_w_u and h+o.
 
+SGLANG_ROCM_GDN_PREFILL_FUSED_KKT_W_U (not with FUSED_INTRA): kkt_solve and recompute_w_u
+run as one kernel (chunk_gated_delta_rule_fwd_intra_qk_kernel without the q k^T part), so
+the A tensor is never written or re-read.
+
 Decode and verify stay on the Triton kernels; batches the fused kernel does not
 cover take the stock Triton extend.
 """
@@ -52,6 +56,7 @@ from sglang.kernels.ops.attention.fla.chunk_fwd import (
     chunk_gated_delta_rule_fwd_intra,
     chunk_gated_delta_rule_fwd_intra_qk,
     chunk_gated_delta_rule_fwd_kkt_solve_kernel,
+    chunk_gated_delta_rule_fwd_kkt_w_u,
 )
 from sglang.kernels.ops.attention.fla.chunk_o import chunk_gated_qk
 from sglang.kernels.ops.attention.fla.cumsum import chunk_local_cumsum
@@ -588,6 +593,12 @@ def chunk_gated_delta_rule_fused_o(
         w, u, A_qk = chunk_gated_delta_rule_fwd_intra_qk(
             q, k, v, g, beta, cu_seqlens, chunk_indices, v_row_stride
         )
+    elif envs.SGLANG_ROCM_GDN_PREFILL_FUSED_KKT_W_U.get():
+        w, u = chunk_gated_delta_rule_fwd_kkt_w_u(
+            k, v, g, beta, cu_seqlens, chunk_indices, v_row_stride
+        )
+        if A_qk is None:
+            A_qk = chunk_gated_qk(q, k, g, cu_seqlens, chunk_indices, CHUNK_SIZE)
     else:
         w, u, A = chunk_gated_delta_rule_fwd_intra(
             k=k,
