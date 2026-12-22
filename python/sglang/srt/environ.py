@@ -422,6 +422,11 @@ class Envs:
     # into the output rows; drops 5 small kernels per row chunk (14 chunks per
     # layer at 16K). Same kernels on the same values: bit-identical.
     SGLANG_ROCM_QSA_PREFILL_TOPK_GLUE = EnvBool(False)
+    # With SGLANG_ROCM_QSA_PREFILL_TOPK_GLUE: the prefill top-k of every logits
+    # row chunk writes its rows of one [rows, block_topk] buffer and a single
+    # block-to-token expansion covers all rows after the loop (14 launches per
+    # layer at 16K on 96K before). Same kernel on the same values: bit-identical.
+    SGLANG_ROCM_QSA_PREFILL_EXPAND_ONCE = EnvBool(False)
     # QSA indexer prefill scoring with request-relative logits
     # (triton_qsa_mqa_prefill_relative): 8 warps, one stage, and up to 8 key
     # tiles per program (the q tile loaded once per program) while the grid
