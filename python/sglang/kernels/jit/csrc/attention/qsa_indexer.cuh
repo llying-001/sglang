@@ -417,6 +417,123 @@ __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPr
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
+struct QsaIndexQPrepV2Params {
+  QsaIndexQPrepParams prep;
+  int32_t num_tokens;
+};
+
+constexpr int kQsaQPrepV2MaxHeads = 4;
+constexpr int kQsaQPrepV2TokensPerCta = 8;
+constexpr uint32_t kQsaQPrepV2Threads = kQsaQPrepV2TokensPerCta * device::kWarpThreads;
+
+/**
+ * \brief `qsa_index_q_prep_kernel` with one warp per token (8 tokens per CTA)
+ * and at most `kQsaQPrepV2MaxHeads` output heads: the lane's axis-map entries
+ * and cos/sin values are loaded once per token for all heads, and every head's
+ * row loads (plus the raw-K row) are issued before the first norm reduction.
+ * Per row the arithmetic of `qsa_gemma_norm_row` (partial layout, butterfly) and
+ * `qsa_mrope_apply` (via `qsa_mrope_apply_coef`) is unchanged: bit-identical.
+ */
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
+__global__ __launch_bounds__(kQsaQPrepV2Threads) void qsa_index_q_prep_v2_kernel(
+    const QsaIndexQPrepV2Params __grid_constant__ params) {
+  using namespace device;
+  constexpr int kPerLane = kHeadDim / kWarpThreads;
+  constexpr int kHeads = kQsaQPrepV2MaxHeads;
+  static_assert(kHeadDim % 8 == 0);
+  constexpr uint32_t kNormThreads = kHeadDim / 8;
+  using vec_t = AlignedVector<T, kPerLane>;
+  using out_vec_t = AlignedVector<TOut, kPerLane>;
+  const QsaIndexQPrepParams& p = params.prep;
+  const uint32_t warp = threadIdx.x / kWarpThreads;
+  const uint32_t lane = threadIdx.x % kWarpThreads;
+  const int32_t token = static_cast<int32_t>(blockIdx.x * kQsaQPrepV2TokensPerCta + warp);
+  __shared__ T smem_rows[kQsaQPrepV2TokensPerCta][kHeads][kHeadDim];
+
+  device::PDLWaitPrimary<kUsePDL>();
+
+  // Warp-uniform: every lane of a warp has the same token.
+  if (token < params.num_tokens) {
+    const T* qk_row = static_cast<const T*>(p.qk) + static_cast<int64_t>(token) * (p.num_q_heads + 1) * kHeadDim;
+    const int64_t loc = p.cache_loc[token];
+    int64_t pos[3];
+#pragma unroll
+    for (int a = 0; a < 3; ++a) {
+      const int64_t ax = a < p.num_axes ? a : 0;
+      pos[a] = p.positions[ax * p.positions_stride + token];
+    }
+    int32_t rope_ax[kPerLane];
+    qsa_mrope_load_axes<kHeadDim, kIsNeox>(p.axis_map, p.rotary_dim, rope_ax);
+
+    // Row loads of every head before any reduction; heads past num_q_heads read
+    // head 0's row (a valid address) and are not used.
+    const bool norm_lane = lane < kNormThreads;
+    const uint32_t nl = norm_lane ? lane : 0;
+    vec_t wv, kv;
+    vec_t xv[kHeads];
+    AlignedVector<T, 4> va[kHeads], vb[kHeads];
+    wv.load(static_cast<const T*>(p.weight), lane);
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h) {
+      const T* x_row = qk_row + (h < p.num_q_heads ? h : 0) * kHeadDim;
+      xv[h].load(x_row, lane);      // offset is in vector units
+      va[h].load(x_row, nl * 2);      // elements [8*lane, 8*lane+4)
+      vb[h].load(x_row, nl * 2 + 1);  // elements [8*lane+4, 8*lane+8)
+    }
+    kv.load(qk_row + p.num_q_heads * kHeadDim, lane);
+    float rope_c[kPerLane], rope_s[kPerLane];
+    qsa_mrope_load_coef<T, kHeadDim, kIsNeox>(
+        p.cos_sin_cache, rope_ax, pos[0], pos[1], pos[2], p.rotary_dim, rope_c, rope_s);
+
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h) {
+      if (h < p.num_q_heads) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float f = static_cast<float>(va[h][i]);
+          ss += f * f;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float f = static_cast<float>(vb[h][i]);
+          ss += f * f;
+        }
+        ss = norm_lane ? ss : 0.0f;
+        ss = warp::reduce_sum(ss);
+        const float nf = math::rsqrt(ss / kHeadDim + p.eps);
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+          const float xf = static_cast<float>(xv[h][i]);
+          const float wf = static_cast<float>(wv[i]);
+          smem_rows[warp][h][lane * kPerLane + i] = DTypeTrait<T>::from(xf * nf * (1.0f + wf));
+        }
+      }
+    }
+    __syncwarp();
+
+    TOut* out_base = static_cast<TOut*>(p.q_out) + static_cast<int64_t>(token) * p.q_heads_padded * kHeadDim;
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h) {
+      if (h < p.num_q_heads) {
+        qsa_mrope_apply_coef<T, TOut, kHeadDim, kIsNeox>(
+            smem_rows[warp][h], out_base + h * kHeadDim, rope_c, rope_s, p.rotary_dim);
+      } else if (h < p.q_heads_padded) {
+        out_vec_t zv;
+        zv.fill(DTypeTrait<TOut>::from(0.0f));
+        zv.store(out_base + h * kHeadDim, lane);  // offset is in vector units
+      }
+    }
+
+    kv.store(static_cast<T*>(p.key_state_buffer) + loc * kHeadDim, lane);
+    if (lane < 3) {
+      p.rope_position_buffer[loc * 3 + lane] = pos[lane];
+    }
+  }
+
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
 struct QsaIndexKCompressParams {
   const void* key_state_buffer;         // [slots, kHeadDim]
   const int32_t* group_locs;            // [groups, compress_ratio]
@@ -881,7 +998,9 @@ __global__ __launch_bounds__(640) void qsa_index_prep_compress_v2_kernel(
 }
 
 /**
- * \brief Validate inputs and launch `qsa_index_q_prep_kernel` (one CTA per token).
+ * \brief Validate inputs and launch `qsa_index_q_prep_kernel` (one CTA per token),
+ * or with kV2 `qsa_index_q_prep_v2_kernel` (one warp per token, at most
+ * `kQsaQPrepV2MaxHeads` padded heads).
  *
  * \tparam T         Input/ring element type: bf16_t | fp16_t.
  * \tparam TOut      Output storage type: T, or fp8_e4m3_t (fp8 indexer cache).
@@ -889,7 +1008,7 @@ __global__ __launch_bounds__(640) void qsa_index_prep_compress_v2_kernel(
  * \tparam kIsNeox   RoPE pairing style.
  * \tparam kUsePDL   Whether to launch with PDL enabled.
  */
-template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL, bool kV2 = false>
 void qsa_index_q_prep(
     tvm::ffi::TensorView qk,
     tvm::ffi::TensorView q_out,
@@ -949,8 +1068,20 @@ void qsa_index_q_prep(
       .rotary_dim = static_cast<int32_t>(rotary_dim),
       .eps = eps,
   };
-  LaunchKernel(static_cast<uint32_t>(num_tokens), 128, device.unwrap())
-      .enable_pdl(kUsePDL)(qsa_index_q_prep_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
+  if constexpr (kV2) {
+    CHECK_HOST(num_q_heads >= 1 && q_heads_padded <= kQsaQPrepV2MaxHeads)
+        << "qsa_index_q_prep v2: needs 1 to " << kQsaQPrepV2MaxHeads << " heads, got " << num_q_heads << " padded to "
+        << q_heads_padded;
+    const auto v2_params = QsaIndexQPrepV2Params{.prep = params, .num_tokens = static_cast<int32_t>(num_tokens)};
+    LaunchKernel(
+        static_cast<uint32_t>(div_ceil(num_tokens, int64_t{kQsaQPrepV2TokensPerCta})),
+        kQsaQPrepV2Threads,
+        device.unwrap())
+        .enable_pdl(kUsePDL)(qsa_index_q_prep_v2_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, v2_params);
+  } else {
+    LaunchKernel(static_cast<uint32_t>(num_tokens), 128, device.unwrap())
+        .enable_pdl(kUsePDL)(qsa_index_q_prep_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
+  }
 }
 
 /**
