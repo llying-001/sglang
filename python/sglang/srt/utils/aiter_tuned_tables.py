@@ -47,7 +47,21 @@ class AiterTable(msgspec.Struct, frozen=True):
         return self.env + "_FILE"
 
     def csv_paths(self) -> list:
-        return sorted(glob.glob(os.path.join(CONFIG_DIR, self.name, "*.csv")))
+        paths = sorted(glob.glob(os.path.join(CONFIG_DIR, self.name, "*.csv")))
+        return [p for p in paths if _csv_enabled(os.path.basename(p))]
+
+
+# In-tree CSVs that apply only with their switch on: file name -> srt/environ.py switch.
+GATED_CSVS = {"qwen38_lm_head_decode.csv": "SGLANG_AITER_INTREE_LMHEAD_DECODE_ROWS"}
+
+
+def _csv_enabled(name: str) -> bool:
+    switch = GATED_CSVS.get(name)
+    if switch is None:
+        return True
+    from sglang.srt.environ import envs
+
+    return getattr(envs, switch).get()
 
 
 _GEMM_KERNEL_COLS = ("libtype", "kernelId", "splitK", "kernelName")
