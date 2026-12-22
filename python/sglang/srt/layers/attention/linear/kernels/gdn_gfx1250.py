@@ -12,6 +12,10 @@ inside the chunk-local cumsum, and o is written into the caller's output buffer.
 SGLANG_ROCM_GDN_PREFILL_GLUON_H_O (with FUSED_O): the h+o kernel is the Gluon one in
 gdn_gfx1250_gluon.py (not with a track snapshot, which only batch-invariant mode asks for).
 
+SGLANG_ROCM_GDN_PREFILL_OVERLAP (with GLUON_H_O): kkt_solve and then the Gluon
+recompute_w_u + q k^T kernel run on a side stream; the h+o kernel starts after kkt_solve
+and waits per chunk on the flags the side kernel publishes.
+
 Decode and verify stay on the Triton kernels; batches the fused kernel does not
 cover take the stock Triton extend.
 """
@@ -27,6 +31,7 @@ from sglang.kernels.ops.attention.fla.chunk_delta_h import (
 )
 from sglang.kernels.ops.attention.fla.chunk_fwd import (
     chunk_gated_delta_rule_fwd_intra,
+    chunk_gated_delta_rule_fwd_kkt_solve_kernel,
 )
 from sglang.kernels.ops.attention.fla.chunk_o import chunk_gated_qk
 from sglang.kernels.ops.attention.fla.cumsum import chunk_local_cumsum
@@ -40,6 +45,7 @@ from sglang.kernels.ops.attention.linear.fused_gdn_gating import (
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+from sglang.srt.utils import use_gfx115_kernels
 
 CHUNK_SIZE = 64
 
@@ -169,6 +175,116 @@ def gdn_gate_cumsum(A_log, a, b, dt_bias, cu_seqlens, chunk_indices):
     return g, beta
 
 
+# device -> [side stream, int32 flags, last epoch, kkt-done event]
+_overlap_state = {}
+
+
+def _overlap_ok(q, k, v, g, beta, initial_state, cu_seqlens, o) -> bool:
+    from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon as glu
+
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    # The h+o programs spin on the flags, so they must leave every XCD compute units
+    # for the side kernel: (round-robin) at most 3/4 of the CUs.
+    bv = glu._GLUON_H_O_CONFIG[0]
+    grid = (len(cu_seqlens) - 1) * v.shape[-2] * (v.shape[-1] // bv)
+    cus = torch.cuda.get_device_properties(k.device).multi_processor_count
+    if 4 * grid > 3 * cus:
+        return False
+    # w / u / A_qk are allocated contiguous; the rest of gluon_h_o_supported:
+    s = initial_state
+    return (
+        glu.gluon_w_u_qk_supported(q, k, v, beta, g)
+        and (o is None or (o.is_contiguous() and o.dtype == v.dtype))
+        and s.dim() == 4
+        and s.stride()[1:] == (s.shape[2] * s.shape[3], s.shape[3], 1)
+    )
+
+
+def _intra_h_o_overlapped(
+    q, k, v, g, beta, initial_state, initial_state_indices, cu_seqlens, chunk_indices,
+    inplace_update, save_h, o,
+):  # fmt: skip
+    """chunk_gated_delta_rule_fwd_intra + chunk_gated_qk + the Gluon h+o, with
+    recompute_w_u + q k^T on a side stream overlapping h+o."""
+    from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon as glu
+
+    B, T, Hg, K = k.shape
+    H, V = v.shape[-2], v.shape[-1]
+    NT = len(chunk_indices)
+    dev = k.device
+    st = _overlap_state.get(dev)
+    if st is None:
+        st = _overlap_state[dev] = [
+            torch.cuda.Stream(dev),
+            torch.zeros(0, dtype=torch.int32, device=dev),
+            0,
+            torch.cuda.Event(),
+        ]
+    side, flags, epoch, kkt_done = st
+    # Earlier calls' kernels are ordered before this point (the final wait_stream), so
+    # the flags can be replaced or reset here; a stale flag never equals the new epoch.
+    if flags.numel() < NT * H or epoch >= 2**30:
+        flags = st[1] = torch.zeros(
+            max(NT * H, 2 * flags.numel()), dtype=torch.int32, device=dev
+        )
+        epoch = 0
+    epoch = st[2] = epoch + 1
+
+    A = torch.zeros(B, T, H, CHUNK_SIZE, device=dev, dtype=k.dtype)
+    w = k.new_empty(B, T, H, K)
+    u = v.new_empty(v.shape)
+    A_qk = q.new_empty(1, T, H, CHUNK_SIZE)
+    main = torch.cuda.current_stream(dev)
+    side.wait_stream(main)
+    with torch.cuda.stream(side):
+        head_major = use_gfx115_kernels()
+        chunk_gated_delta_rule_fwd_kkt_solve_kernel[
+            (B * H, NT) if head_major else (NT, B * H)
+        ](
+            HEAD_MAJOR=head_major,
+            k=k,
+            g=g,
+            beta=beta,
+            A=A,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            BT=CHUNK_SIZE,
+            BC=16,
+        )
+        kkt_done.record(side)
+        # Launched before h+o: on a shared hardware queue the spinning h+o then
+        # cannot be ahead of it.
+        glu.recompute_w_u_qk_gluon(
+            q, k, v, beta, A, g, cu_seqlens, chunk_indices, w, u, A_qk, flags, epoch
+        )
+    main.wait_event(kkt_done)
+    o, h = glu.chunk_gated_delta_rule_fwd_h_o_gluon(
+        q=q,
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        A_qk=A_qk,
+        scale=K**-0.5,
+        initial_state=initial_state,
+        initial_state_indices=initial_state_indices,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        inplace_update=inplace_update,
+        save_h=save_h,
+        o=o,
+        flags=flags,
+        epoch=epoch,
+    )
+    main.wait_stream(side)
+    return o, h
+
+
 def chunk_gated_delta_rule_fused_o(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -208,6 +324,16 @@ def chunk_gated_delta_rule_fused_o(
         q, k = qk_l2norm_strided(q, k)
         g, beta = gdn_gate_cumsum(*gates, cu_seqlens, chunk_indices)
         v_row_stride = v.stride(1)
+    if (
+        track_state is None
+        and envs.SGLANG_ROCM_GDN_PREFILL_GLUON_H_O.get()
+        and envs.SGLANG_ROCM_GDN_PREFILL_OVERLAP.get()
+        and _overlap_ok(q, k, v, g, beta, initial_state, cu_seqlens, o)
+    ):
+        return _intra_h_o_overlapped(
+            q, k, v, g, beta, initial_state, initial_state_indices, cu_seqlens,
+            chunk_indices, inplace_update, save_h, o,
+        )  # fmt: skip
     w, u, A = chunk_gated_delta_rule_fwd_intra(
         k=k,
         v=v,

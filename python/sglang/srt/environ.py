@@ -1414,6 +1414,11 @@ class Envs:
     # WMMA accumulators and streams the chunk tiles in with the tensor data mover.
     # Bitwise-equal output.
     SGLANG_ROCM_GDN_PREFILL_GLUON_H_O = EnvBool(False)
+    # With SGLANG_ROCM_GDN_PREFILL_GLUON_H_O: recompute_w_u and the chunk q k^T run as one
+    # Gluon kernel on a side stream, concurrently with the h+o kernel, which waits per
+    # chunk on flags the side kernel sets. Single-sequence (small-grid) eager batches
+    # only. Bitwise-equal output.
+    SGLANG_ROCM_GDN_PREFILL_OVERLAP = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")

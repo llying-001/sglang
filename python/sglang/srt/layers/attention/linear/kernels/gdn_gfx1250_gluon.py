@@ -24,6 +24,7 @@ CHUNK_SIZE = 64
 
 # (BV, num_warps, num_stages) measured at Qwen3.8's shape (H 48, Hg 16, K = V = 128).
 _GLUON_H_O_CONFIG = (32, 2, 2)
+_GLUON_W_U_QK_WARPS = 4
 
 _tdm = gl.amd.gfx1250.tdm
 
@@ -41,11 +42,18 @@ def _load_chunk(
     u_s,
     a_s,
     i,
+    flag_p,
+    epoch,
     BT: gl.constexpr,
     NUM_STAGES: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    FLAG_STRIDE: gl.constexpr,
+    WAIT_FLAGS: gl.constexpr,
 ):
     s = i % NUM_STAGES
+    if WAIT_FLAGS:
+        # chunk i's w / u / A_qk are written by the side-stream kernel, which sets the flag
+        gl.atomic_poll(flag_p + i * FLAG_STRIDE, epoch, sem="acquire", scope="gpu")
     uw = _tdm.update_tensor_descriptor(dw, add_offsets=[i * BT, 0], clamp_bounds=True)
     uq = _tdm.update_tensor_descriptor(dq, add_offsets=[i * BT, 0], clamp_bounds=True)
     uk = _tdm.update_tensor_descriptor(dk, add_offsets=[i * BT, 0], clamp_bounds=True)
@@ -190,6 +198,8 @@ def chunk_gdn_h_o_gluon_kernel(
     cu_ptr,
     chunk_off_ptr,
     scale,
+    flag_ptr,
+    epoch,
     H: gl.constexpr,
     HG: gl.constexpr,
     K: gl.constexpr,
@@ -201,8 +211,10 @@ def chunk_gdn_h_o_gluon_kernel(
     FP_FUSION: gl.constexpr,
     SAVE_H: gl.constexpr,
     INPLACE_UPDATE: gl.constexpr,
+    WAIT_FLAGS: gl.constexpr = False,
 ):
-    """One (sequence, value head, BV rows of V) per program."""
+    """One (sequence, value head, BV rows of V) per program. WAIT_FLAGS: before loading a
+    chunk, wait until flag_ptr[chunk, head] == epoch (chunk numbered as in chunk_indices)."""
     gl.static_assert(BT == 64 and K == 128 and V == 128)
     gl.static_assert(BV % (16 * NUM_WARPS) == 0, "warps split the state rows")
     if NUM_WARPS == 1:
@@ -306,11 +318,16 @@ def chunk_gdn_h_o_gluon_kernel(
         layout=SL_A,
     )
     o_p = o_ptr + tok * (H * V) + i_h * V + i_v * BV
-    if SAVE_H:
+    if SAVE_H or WAIT_FLAGS:
         boh = gl.load(chunk_off_ptr + i_n).to(gl.int64)
+    if SAVE_H:
         h_p = h_ptr + (boh * H + i_h) * (V * K) + i_v * BV * K
     else:
         h_p = h_ptr
+    if WAIT_FLAGS:
+        flag_p = flag_ptr + boh * H + i_h
+    else:
+        flag_p = flag_ptr
     g_p = g_ptr + tok * H + i_h
     rt = gl.arange(0, BT, G1)
     g_c = gl.load(g_p + rt.to(gl.int64) * H, mask=rt < T_n, other=0.0)
@@ -323,12 +340,14 @@ def chunk_gdn_h_o_gluon_kernel(
     for j in gl.static_range(P):
         if j < nc:
             _load_chunk(
-                dw, dq, dk, du, da, w_s, q_s, k_s, u_s, a_s, j, BT, NUM_STAGES, NUM_WARPS
-            )
+                dw, dq, dk, du, da, w_s, q_s, k_s, u_s, a_s, j, flag_p, epoch, BT,
+                NUM_STAGES, NUM_WARPS, H, WAIT_FLAGS,
+            )  # fmt: skip
     for i in range(nc - P):
         _load_chunk(
-            dw, dq, dk, du, da, w_s, q_s, k_s, u_s, a_s, i + P, BT, NUM_STAGES, NUM_WARPS
-        )
+            dw, dq, dk, du, da, w_s, q_s, k_s, u_s, a_s, i + P, flag_p, epoch, BT,
+            NUM_STAGES, NUM_WARPS, H, WAIT_FLAGS,
+        )  # fmt: skip
         _tdm.async_wait(P * STAGE_OPS)
         S0, S1, S2, S3, g_c, gl_c = _step(
             S0, S1, S2, S3, g_c, gl_c, i, g_p, w_s, q_s, k_s, u_s, a_s, o_s, o_p, h_p,
@@ -348,6 +367,164 @@ def chunk_gdn_h_o_gluon_kernel(
         gl.amd.gfx1250.buffer_store(S1.to(state_ptr.dtype.element_ty), s_p + 32, s_off)
         gl.amd.gfx1250.buffer_store(S2.to(state_ptr.dtype.element_ty), s_p + 64, s_off)
         gl.amd.gfx1250.buffer_store(S3.to(state_ptr.dtype.element_ty), s_p + 96, s_off)
+
+
+@gluon.jit
+def chunk_gdn_w_u_qk_gluon_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    beta_ptr,
+    w_ptr,
+    u_ptr,
+    a_ptr,
+    g_ptr,
+    aqk_ptr,
+    cu_ptr,
+    ci_ptr,
+    stride_v,
+    flag_ptr,
+    epoch,
+    H: gl.constexpr,
+    HG: gl.constexpr,
+    K: gl.constexpr,
+    V: gl.constexpr,
+    BT: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    SET_FLAGS: gl.constexpr,
+):
+    """recompute_w_u_fwd_kernel and chunk_gated_qk_kernel for one (head, chunk): A, v, k and
+    q tiles by TDM, v / k read as WMMA B operands and scaled in registers, warps split the
+    output columns. Heads vary fastest across the grid, so chunks complete in order.
+    SET_FLAGS: then flag_ptr[chunk, head] = epoch (release), for the h+o kernel."""
+    gl.static_assert(BT == 64 and K == 128 and V == 128)
+    if NUM_WARPS == 1:
+        warp_bases: gl.constexpr = []
+    elif NUM_WARPS == 2:
+        warp_bases: gl.constexpr = [[0, 1]]
+    elif NUM_WARPS == 4:
+        warp_bases: gl.constexpr = [[0, 1], [0, 2]]
+    else:
+        warp_bases: gl.constexpr = [[0, 1], [0, 2], [0, 4]]
+    MMA: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=3, transposed=True, warp_bases=warp_bases, instr_shape=[16, 16, 32]
+    )
+    A_OP: gl.constexpr = gl.DotOperandLayout(0, MMA, 8)
+    B_OP: gl.constexpr = gl.DotOperandLayout(1, MMA, 8)
+    G1: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+
+    i_h = gl.program_id(0)
+    i_c = gl.program_id(1)
+    i_n = gl.load(ci_ptr + i_c * 2).to(gl.int32)
+    i_t = gl.load(ci_ptr + i_c * 2 + 1).to(gl.int32)
+    bos = gl.load(cu_ptr + i_n).to(gl.int32)
+    T_n = gl.load(cu_ptr + i_n + 1).to(gl.int32) - bos
+    # A captured prefill graph pads the chunk table past the sequence.
+    if i_t * BT < T_n:
+        tok = bos.to(gl.int64)
+        t0 = i_t * BT
+        i_hg = i_h // (H // HG)
+        SL_A: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[BT, 8]], [BT, BT], [1, 0]
+        )
+        SL_K: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[K, 8]], [BT, K], [1, 0]
+        )
+        a_s = gl.allocate_shared_memory(a_ptr.dtype.element_ty, [BT, BT], SL_A)
+        v_s = gl.allocate_shared_memory(v_ptr.dtype.element_ty, [BT, V], SL_K)
+        k_s = gl.allocate_shared_memory(k_ptr.dtype.element_ty, [BT, K], SL_K)
+        q_s = gl.allocate_shared_memory(q_ptr.dtype.element_ty, [BT, K], SL_K)
+        # One descriptor per sequence: the clamp zero-fills the rows past T_n.
+        da = _tdm.make_tensor_descriptor(
+            base=a_ptr + tok * (H * BT) + i_h * BT,
+            shape=(T_n, BT),
+            strides=(H * BT, 1),
+            block_shape=(BT, BT),
+            layout=SL_A,
+        )
+        dv = _tdm.make_tensor_descriptor(
+            base=v_ptr + tok * stride_v + i_h * V,
+            shape=(T_n, V),
+            strides=(stride_v, 1),
+            block_shape=(BT, V),
+            layout=SL_K,
+        )
+        dk = _tdm.make_tensor_descriptor(
+            base=k_ptr + tok * (HG * K) + i_hg * K,
+            shape=(T_n, K),
+            strides=(HG * K, 1),
+            block_shape=(BT, K),
+            layout=SL_K,
+        )
+        dq = _tdm.make_tensor_descriptor(
+            base=q_ptr + tok * (HG * K) + i_hg * K,
+            shape=(T_n, K),
+            strides=(HG * K, 1),
+            block_shape=(BT, K),
+            layout=SL_K,
+        )
+        _tdm.async_load(
+            _tdm.update_tensor_descriptor(da, add_offsets=[t0, 0], clamp_bounds=True), dest=a_s
+        )
+        _tdm.async_load(
+            _tdm.update_tensor_descriptor(dv, add_offsets=[t0, 0], clamp_bounds=True), dest=v_s
+        )
+        _tdm.async_load(
+            _tdm.update_tensor_descriptor(dk, add_offsets=[t0, 0], clamp_bounds=True), dest=k_s
+        )
+        _tdm.async_load(
+            _tdm.update_tensor_descriptor(dq, add_offsets=[t0, 0], clamp_bounds=True), dest=q_s
+        )
+
+        # the chunk's beta / g, one per lane, 0 past the sequence (the stock masks)
+        rt = t0 + gl.arange(0, BT, G1)
+        m_t = rt < T_n
+        p_r = (tok + rt) * H + i_h
+        g_raw = gl.load(g_ptr + p_r, mask=m_t, other=0.0)
+        ROW_B: gl.constexpr = gl.SliceLayout(1, B_OP)
+        b_beta = gl.convert_layout(gl.load(beta_ptr + p_r, mask=m_t, other=0.0), ROW_B)
+        b_g = gl.convert_layout(gl.exp(g_raw), ROW_B)
+
+        _tdm.async_wait(0)
+        a = a_s.load(A_OP)
+        zero = gl.zeros([BT, V], gl.float32, MMA)
+        # recompute_w_u: u = A (v * beta), w = A (k * beta * exp(g)), bf16 operands
+        vb = (v_s.load(B_OP) * b_beta[:, None]).to(v_ptr.dtype.element_ty)
+        u = gl.amd.gfx1250.wmma(a, vb, zero)
+        kb = (k_s.load(B_OP) * b_beta[:, None] * b_g[:, None]).to(k_ptr.dtype.element_ty)
+        w = gl.amd.gfx1250.wmma(a, kb, zero)
+        r = gl.arange(0, BT, gl.SliceLayout(1, MMA))[:, None]
+        c = gl.arange(0, V, gl.SliceLayout(0, MMA))[None, :]
+        m = r < T_n - t0
+        base = (tok + t0) * (H * V) + i_h * V
+        gl.amd.gfx1250.buffer_store(
+            u.to(u_ptr.dtype.element_ty), u_ptr + base, r * (H * V) + c, mask=m
+        )
+        gl.amd.gfx1250.buffer_store(
+            w.to(w_ptr.dtype.element_ty), w_ptr + base, r * (H * K) + c, mask=m
+        )
+        # chunk_gated_qk: causal q k^T * safe_exp(g_i - g_j), bf16
+        s_qk = gl.amd.gfx1250.wmma(
+            q_s.load(A_OP),
+            k_s.permute([1, 0]).load(B_OP),
+            gl.zeros([BT, BT], gl.float32, MMA),
+        )
+        g_r = gl.convert_layout(g_raw, gl.SliceLayout(1, MMA))
+        g_c = gl.convert_layout(g_raw, gl.SliceLayout(0, MMA))
+        d = g_r[:, None] - g_c[None, :]
+        s_qk = s_qk * gl.exp(gl.where(d <= 0, d, float("-inf")))
+        rj = gl.arange(0, BT, gl.SliceLayout(0, MMA))[None, :]
+        s_qk = gl.where(r >= rj, s_qk, 0)
+        gl.amd.gfx1250.buffer_store(
+            s_qk.to(aqk_ptr.dtype.element_ty),
+            aqk_ptr + (tok + t0) * (H * BT) + i_h * BT,
+            r * (H * BT) + rj,
+            mask=m,
+        )
+    if SET_FLAGS:
+        # every warp's stores complete before the barrier; the release store publishes them
+        gl.barrier()
+        gl.atomic_store(flag_ptr + i_c * H + i_h, epoch, sem="release", scope="gpu")
 
 
 def gluon_h_o_supported(
@@ -391,8 +568,11 @@ def chunk_gated_delta_rule_fwd_h_o_gluon(
     inplace_update: bool = True,
     save_h: bool = False,
     o: Optional[torch.Tensor] = None,
+    flags: Optional[torch.Tensor] = None,
+    epoch: int = 0,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """chunk_gated_delta_rule_fwd_h_o without track_state, on the Gluon kernel."""
+    """chunk_gated_delta_rule_fwd_h_o without track_state, on the Gluon kernel. With
+    `flags`, chunk t of head h is loaded once flags[t * H + h] == epoch."""
     _, T, Hg, K = k.shape
     H, V = u.shape[-2], u.shape[-1]
     N, NT = len(cu_seqlens) - 1, len(chunk_indices)
@@ -400,6 +580,7 @@ def chunk_gated_delta_rule_fwd_h_o_gluon(
     if o is None:
         o = torch.empty_like(u)
     bv, num_warps, num_stages = _GLUON_H_O_CONFIG
+    wait = flags is not None
     chunk_gdn_h_o_gluon_kernel[(N * H * (V // bv),)](
         q,
         k,
@@ -413,8 +594,14 @@ def chunk_gated_delta_rule_fwd_h_o_gluon(
         initial_state_indices,
         initial_state.stride(0),
         cu_seqlens,
-        prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE) if save_h else cu_seqlens,
+        (
+            prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE)
+            if save_h or wait
+            else cu_seqlens
+        ),
         scale,
+        flags if wait else cu_seqlens,
+        epoch,
         H=H,
         HG=Hg,
         K=K,
@@ -426,6 +613,76 @@ def chunk_gated_delta_rule_fwd_h_o_gluon(
         FP_FUSION=_fp_fusion_enabled(),
         SAVE_H=save_h,
         INPLACE_UPDATE=inplace_update,
+        WAIT_FLAGS=wait,
         num_warps=num_warps,
     )
     return o, h
+
+
+def gluon_w_u_qk_supported(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    g: torch.Tensor,
+) -> bool:
+    """Contiguous [1, T, Hg, 128] bf16 q / k, [1, T, H, 128] bf16 v with unit inner and
+    128 head stride (token stride free), contiguous [1, T, H] g (fp32) and beta."""
+    return (
+        q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and g.dtype == torch.float32
+        and beta.dtype in (torch.float32, torch.bfloat16)
+        and k.shape[-1] == 128
+        and v.shape[-1] == 128
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and g.is_contiguous()
+        and beta.is_contiguous()
+        and v.stride(-1) == 1
+        and v.stride(-2) == v.shape[-1]
+        and v.stride(1) % 8 == 0
+    )
+
+
+def recompute_w_u_qk_gluon(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    g: torch.Tensor,
+    cu_seqlens: torch.LongTensor,
+    chunk_indices: torch.LongTensor,
+    w: torch.Tensor,
+    u: torch.Tensor,
+    A_qk: torch.Tensor,
+    flags: Optional[torch.Tensor] = None,
+    epoch: int = 0,
+) -> None:
+    """recompute_w_u_fwd + chunk_gated_qk into w / u / A_qk; with `flags`, sets
+    flags[t * H + h] = epoch once chunk t of head h is written."""
+    H = v.shape[-2]
+    chunk_gdn_w_u_qk_gluon_kernel[(H, len(chunk_indices))](
+        q,
+        k,
+        v,
+        beta,
+        w,
+        u,
+        A,
+        g,
+        A_qk,
+        cu_seqlens,
+        chunk_indices,
+        v.stride(1),
+        flags if flags is not None else cu_seqlens,
+        epoch,
+        H=H,
+        HG=k.shape[-2],
+        K=k.shape[-1],
+        V=v.shape[-1],
+        BT=CHUNK_SIZE,
+        NUM_WARPS=_GLUON_W_U_QK_WARPS,
+        SET_FLAGS=flags is not None,
+        num_warps=_GLUON_W_U_QK_WARPS,
+    )
