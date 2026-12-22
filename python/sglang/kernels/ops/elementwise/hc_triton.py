@@ -6,6 +6,10 @@ and 2560-wide branches; this kernel covers any power-of-two branch width. One
 program per (row, branch): the branch's gate is its own dot product over the
 whole normed row, so programs never exchange partial sums.
 
+``hc_combine_parts``: the same (norm optional) for prefill-sized row counts,
+with the inject dots summed from partials that the prefill mix-up kernel
+computes from the normed tile it already holds.
+
 ``hc_mix_prefill``: the low-rank mix at prefill sizes, a BLAS down projection
 and one kernel for the up projection with the gate and the branch mean in its
 epilogue, so the [rows, HC * HS] gate never reaches memory.
@@ -186,9 +190,14 @@ def _hc_mix_up_branches_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_J: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    inject=None,
+    parts=None,
+    INJ: tl.constexpr = False,
 ):
     """``_hc_mix_up_kernel`` with all HC branches in one [BLOCK_M, HC * BLOCK_J]
-    accumulator, so each lowrank_act chunk is loaded once rather than per branch."""
+    accumulator, so each lowrank_act chunk is loaded once rather than per branch.
+    With INJ, also this column block's share of the combine's inject dots:
+    parts[m, c, j_block] = sum_{b, j} x[m, b * HS + j] * inject[c, b * HS + j]."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.program_id(1) * BLOCK_J + tl.arange(0, BLOCK_J)
     row_mask = rows < n_rows
@@ -217,6 +226,203 @@ def _hc_mix_up_branches_kernel(
         (tl.sum(gate * xx, axis=1) * inv_hc).to(out.dtype.element_ty),
         mask=row_mask[:, None],
     )
+    if INJ:
+        # The tile again as [BLOCK_M, HC * BLOCK_J] (an L2 hit) for one MMA with the
+        # inject rows, padded to the 16-wide minimum N.
+        NJ: tl.constexpr = HS // BLOCK_J
+        oc = tl.arange(0, 16)
+        x2 = tl.load(
+            x + rows[:, None] * s_x + up_rows[None, :],
+            mask=row_mask[:, None],
+            other=0.0,
+        )
+        wi = tl.load(
+            inject + oc[None, :] * (HC * HS) + up_rows[:, None],
+            mask=(oc < HC)[None, :],
+            other=0.0,
+        )
+        p = tl.dot(x2, wi)
+        tl.store(
+            parts + (rows[:, None] * HC + oc[None, :]) * NJ + tl.program_id(1),
+            p,
+            mask=row_mask[:, None] & (oc < HC)[None, :],
+        )
+
+
+@triton.jit
+def _hc_combine_parts_kernel(
+    block,
+    residual,
+    parts,
+    norm_weight,
+    combined,
+    normalized,
+    n_rows,
+    s_block,
+    s_residual,
+    s_combined,
+    s_normalized,
+    eps,
+    inv_hc,
+    HC: tl.constexpr,
+    HS: tl.constexpr,
+    HS_A: tl.constexpr,
+    HS_B: tl.constexpr,
+    NJ: tl.constexpr,
+    NJ_P2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    NORM: tl.constexpr,
+):
+    """``_hc_combine_norm_kernel`` for BLOCK_M rows per program, with the inject
+    dots summed from the mix-up kernel's partials, so the normed residual is not
+    read again. A branch row is held as [BLOCK_M, HS_A] + [BLOCK_M, HS_B] tiles
+    (HS_A + HS_B == HS): every element is read once and written once (twice
+    with NORM)."""
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = (rows < n_rows)[:, None]
+    rows = rows.to(tl.int64)
+    oj = tl.arange(0, NJ_P2)
+    ja = tl.arange(0, HS_A)
+    ya = tl.load(
+        block + rows[:, None] * s_block + ja[None, :], mask=row_mask, other=0.0
+    ).to(tl.float32)
+    if HS_B > 0:
+        jb = HS_A + tl.arange(0, HS_B)
+        yb = tl.load(
+            block + rows[:, None] * s_block + jb[None, :], mask=row_mask, other=0.0
+        ).to(tl.float32)
+    for c in tl.static_range(HC):
+        p = tl.load(
+            parts + (rows[:, None] * HC + c) * NJ + oj[None, :],
+            mask=row_mask & (oj < NJ)[None, :],
+            other=0.0,
+        )
+        g = (2.0 * tl.sigmoid(tl.sum(p, axis=1) * inv_hc))[:, None]
+        base = rows[:, None] * s_residual + c * HS
+        ra = tl.load(residual + base + ja[None, :], mask=row_mask, other=0.0)
+        ma = (ra.to(tl.float32) + g * ya).to(combined.dtype.element_ty)
+        tl.store(
+            combined + rows[:, None] * s_combined + c * HS + ja[None, :],
+            ma,
+            mask=row_mask,
+        )
+        if HS_B > 0:
+            rb = tl.load(residual + base + jb[None, :], mask=row_mask, other=0.0)
+            mb = (rb.to(tl.float32) + g * yb).to(combined.dtype.element_ty)
+            tl.store(
+                combined + rows[:, None] * s_combined + c * HS + jb[None, :],
+                mb,
+                mask=row_mask,
+            )
+        if NORM:
+            fa = ma.to(tl.float32)
+            ss = tl.sum(fa * fa, axis=1)
+            if HS_B > 0:
+                fb = mb.to(tl.float32)
+                ss += tl.sum(fb * fb, axis=1)
+            inv_rms = tl.rsqrt(ss / HS + eps)[:, None]
+            nwa = tl.load(norm_weight + c * HS + ja).to(tl.float32)
+            tl.store(
+                normalized + rows[:, None] * s_normalized + c * HS + ja[None, :],
+                (fa * inv_rms * (1.0 + nwa[None, :])).to(normalized.dtype.element_ty),
+                mask=row_mask,
+            )
+            if HS_B > 0:
+                nwb = tl.load(norm_weight + c * HS + jb).to(tl.float32)
+                tl.store(
+                    normalized + rows[:, None] * s_normalized + c * HS + jb[None, :],
+                    (fb * inv_rms * (1.0 + nwb[None, :])).to(
+                        normalized.dtype.element_ty
+                    ),
+                    mask=row_mask,
+                )
+
+
+# By NORM; MI455 at 16000 rows: 54 us (combine), 92 us (with the norm).
+_COMBINE_PARTS_CFG = {
+    False: dict(BLOCK_M=2, num_warps=4),
+    True: dict(BLOCK_M=8, num_warps=8),
+}
+
+
+def _split_pow2(n: int) -> tuple[int, int]:
+    """n = a + b with a the largest power of two <= n and b a power of two or 0."""
+    a = 1 << (n.bit_length() - 1)
+    b = n - a
+    return (a, b) if b & (b - 1) == 0 else (0, 0)
+
+
+def hc_combine_parts_supported(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    parts: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+) -> bool:
+    return (
+        hc_count & (hc_count - 1) == 0
+        and _split_pow2(hidden_size)[0] > 0
+        and block_output.dtype == residual.dtype
+        and block_output.dtype in (torch.bfloat16, torch.float16)
+        and block_output.ndim == residual.ndim == 2
+        and block_output.shape == (residual.shape[0], hidden_size)
+        and residual.shape[1] == hc_count * hidden_size
+        and block_output.stride(-1) == 1
+        and residual.stride(-1) == 1
+        and parts.dtype == torch.float32
+        and parts.ndim == 3
+        and parts.shape[:2] == (residual.shape[0], hc_count)
+        and parts.is_contiguous()
+    )
+
+
+def hc_combine_parts(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    parts: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    norm_weight: torch.Tensor | None = None,
+    eps: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``GatedResidual.combine`` with the inject dots given as the mix-up
+    kernel's [rows, hc, column blocks] partials (``hc_mix_prefill(...,
+    inject_weight=...)``) and, given ``norm_weight``, the per-branch Gemma
+    RMSNorm of the result (else None)."""
+    rows = residual.shape[0]
+    combined = torch.empty_like(residual)
+    normalized = None if norm_weight is None else torch.empty_like(residual)
+    if rows == 0:
+        return combined, normalized
+    cfg = _COMBINE_PARTS_CFG[norm_weight is not None]
+    hs_a, hs_b = _split_pow2(hidden_size)
+    nj = parts.shape[2]
+    out_n = combined if normalized is None else normalized
+    _hc_combine_parts_kernel[(triton.cdiv(rows, cfg["BLOCK_M"]),)](
+        block_output,
+        residual,
+        parts,
+        block_output if norm_weight is None else norm_weight,
+        combined,
+        out_n,
+        rows,
+        block_output.stride(0),
+        residual.stride(0),
+        combined.stride(0),
+        out_n.stride(0),
+        eps,
+        1.0 / hc_count,
+        HC=hc_count,
+        HS=hidden_size,
+        HS_A=hs_a,
+        HS_B=hs_b,
+        NJ=nj,
+        NJ_P2=triton.next_power_of_2(nj),
+        BLOCK_M=cfg["BLOCK_M"],
+        NORM=norm_weight is not None,
+        num_warps=cfg["num_warps"],
+    )
+    return combined, normalized
 
 
 def _is_gfx1250() -> bool:
@@ -244,6 +450,66 @@ def hc_mix_prefill_supported(
     )
 
 
+def _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs, inject_weight=None):
+    rows, lowrank = lowrank_act.shape
+    block_m, block_j = 64, 64
+    parts = None
+    if inject_weight is not None:
+        parts = torch.empty(
+            (rows, hc, hs // block_j), dtype=torch.float32, device=x.device
+        )
+    _hc_mix_up_branches_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
+        lowrank_act,
+        w_up,
+        x,
+        out,
+        rows,
+        lowrank_act.stride(0),
+        w_up.stride(0),
+        x.stride(0),
+        out.stride(0),
+        1.0 / hc,
+        HC=hc,
+        HS=hs,
+        LOWRANK=lowrank,
+        BLOCK_M=block_m,
+        BLOCK_J=block_j,
+        BLOCK_R=64,
+        num_warps=8,
+        inject=inject_weight,
+        parts=parts,
+        INJ=parts is not None,
+    )
+    return parts
+
+
+def hc_mix_prefill_inject_supported(
+    x: torch.Tensor, inject_weight: torch.Tensor, hc: int, hs: int
+) -> bool:
+    return (
+        _is_gfx1250()
+        and inject_weight.dtype == x.dtype
+        and inject_weight.shape == (hc, hc * hs)
+        and inject_weight.is_contiguous()
+    )
+
+
+def hc_mix_prefill_inject(
+    x: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    inject_weight: torch.Tensor,
+    hc: int,
+    hs: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``hc_mix_prefill`` (gfx1250) plus the combine's inject dots per 64-column
+    block of the up kernel, [rows, hc, hs // 64] fp32, for ``hc_combine_parts``."""
+    lowrank_act = F.silu(F.linear(x, w_down).mul_(1.0 / hc))
+    out = torch.empty((x.shape[0], hs), dtype=x.dtype, device=x.device)
+    parts = _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs, inject_weight)
+    return out, parts
+
+
 def hc_mix_prefill(
     x: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor, hc: int, hs: int
 ) -> torch.Tensor:
@@ -254,26 +520,7 @@ def hc_mix_prefill(
     out = torch.empty((rows, hs), dtype=x.dtype, device=x.device)
     if _is_gfx1250():
         # 274 vs 343 us for torch.compile at 16384 rows (K=10240, R=320) on MI455.
-        block_m, block_j = 64, 64
-        _hc_mix_up_branches_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
-            lowrank_act,
-            w_up,
-            x,
-            out,
-            rows,
-            lowrank_act.stride(0),
-            w_up.stride(0),
-            x.stride(0),
-            out.stride(0),
-            1.0 / hc,
-            HC=hc,
-            HS=hs,
-            LOWRANK=lowrank,
-            BLOCK_M=block_m,
-            BLOCK_J=block_j,
-            BLOCK_R=64,
-            num_warps=8,
-        )
+        _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs)
         return out
     block_m, block_j = 64, 64
     _hc_mix_up_kernel[(triton.cdiv(rows, block_m), hs // block_j)](

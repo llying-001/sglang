@@ -1241,6 +1241,11 @@ class Envs:
     # HC mix sites with >= 2048 rows on HIP: a BLAS down projection and a Triton up
     # projection with the gate in its epilogue, instead of torch.compile.
     SGLANG_HIP_HC_MIX_PREFILL = EnvBool(True)
+    # gfx1250 HC sites on the prefill mix path (>= 2048 rows): the mix-up kernel
+    # also emits the combine's inject dots, so the combine streams the residual
+    # once, with the next sublayer's per-branch norm fused, instead of the per-row
+    # JIT combine plus a separate norm; ~1 bf16 ulp from unfused.
+    SGLANG_ROCM_HC_PREFILL_COMBINE = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.
