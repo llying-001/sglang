@@ -93,6 +93,7 @@ from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_pl
 from sglang.srt.utils import (
     ceil_align,
     cpu_has_amx_support,
+    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
@@ -121,6 +122,8 @@ logger = logging.getLogger(__name__)
 # the scheduler under load. Off by default; set SGLANG_MAMBA_DEBUG_ASSERTS=1 to
 # re-enable for debugging.
 _MAMBA_DEBUG_ASSERTS = os.environ.get("SGLANG_MAMBA_DEBUG_ASSERTS", "0") == "1"
+# One kernel for the FP8 KV write of MHATokenToKVPool.set_kv_buffer (cast + scatter).
+_OPT_ATTN_GLUE = get_bool_env_var("SGLANG_QWEN38_OPT_ATTN_GLUE")
 
 GB = 1024 * 1024 * 1024
 # Arbitrary; no evidence this is the best chunk size for temporal state copies.
@@ -3460,6 +3463,23 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             )
             return
 
+        if (
+            _OPT_ATTN_GLUE
+            and dcp_kv_mask is None
+            and k_scale is None
+            and v_scale is None
+            and _fp8_store_kv_applies(self, cache_k, cache_v)
+        ):
+            layer_idx = layer_id - self.start_layer
+            _fp8_store_kv(
+                cache_k,
+                cache_v,
+                self.k_buffer[layer_idx].view(self.dtype),
+                self.v_buffer[layer_idx].view(self.dtype),
+                loc,
+            )
+            return
+
         if cache_k.dtype != self.dtype:
             if k_scale is not None:
                 cache_k.div_(k_scale)
@@ -6710,6 +6730,94 @@ def masked_set_kv_buffer_kernel(
 
         value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
         tl.store(v_buffer_ptr + loc * v_buffer_stride + idx, value, mask=mask)
+
+
+@triton.jit
+def _fp8_store_kv_kernel(
+    k_ptr,
+    v_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    loc_ptr,
+    k_stride_t,
+    k_stride_h,
+    v_stride_t,
+    v_stride_h,
+    k_cache_stride,
+    v_cache_stride,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    t = tl.program_id(0)
+    loc = tl.load(loc_ptr + t).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < H * D
+    head = offs // D
+    col = offs % D
+    key = tl.load(k_ptr + t * k_stride_t + head * k_stride_h + col, mask=mask)
+    value = tl.load(v_ptr + t * v_stride_t + head * v_stride_h + col, mask=mask)
+    tl.store(
+        k_cache_ptr + loc * k_cache_stride + offs,
+        key.to(tl.float32).to(k_cache_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        v_cache_ptr + loc * v_cache_stride + offs,
+        value.to(tl.float32).to(v_cache_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _fp8_store_kv_applies(pool, cache_k: torch.Tensor, cache_v: torch.Tensor) -> bool:
+    # Row-major NHD slots of one K and one V row per token, cast from bf16/fp16.
+    return (
+        (_is_hip or _is_cuda)
+        and not pool.use_hnd
+        and pool.kv_cache_layout != "vectorized_5d"
+        and type(pool)._store_kv_layer is MHATokenToKVPool._store_kv_layer
+        and pool.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        and cache_k.dtype in (torch.bfloat16, torch.float16)
+        and cache_v.dtype == cache_k.dtype
+        and cache_k.dim() == 3
+        and cache_v.shape == cache_k.shape
+        and cache_k.shape[1] * cache_k.shape[2] == pool.row_dim
+        and pool.v_row_dim == pool.row_dim
+        and cache_k.stride(2) == 1
+        and cache_v.stride(2) == 1
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _fp8_store_kv(
+    cache_k: torch.Tensor,
+    cache_v: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    loc: torch.Tensor,
+) -> None:
+    num_tokens, num_heads, head_dim = cache_k.shape
+    if num_tokens == 0:
+        return
+    k_cache = k_cache.view(k_cache.shape[0], -1)
+    v_cache = v_cache.view(v_cache.shape[0], -1)
+    _fp8_store_kv_kernel[(num_tokens,)](
+        cache_k,
+        cache_v,
+        k_cache,
+        v_cache,
+        loc,
+        cache_k.stride(0),
+        cache_k.stride(1),
+        cache_v.stride(0),
+        cache_v.stride(1),
+        k_cache.stride(0),
+        v_cache.stride(0),
+        H=num_heads,
+        D=head_dim,
+        BLOCK=next_power_of_2(num_heads * head_dim),
+        num_warps=4,
+    )
 
 
 class MHATokenToKOnlyPool(KVCache):
