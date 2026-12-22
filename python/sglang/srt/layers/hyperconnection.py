@@ -548,7 +548,6 @@ class GatedResidual(nn.Module):
             self.hc_norm.variance_epsilon,
             inject_weight=inject,
             pending=pending,
-            cache_layouts=envs.SGLANG_ROCM_HC_GLUON_LAYOUT_CACHE.get(),
         )
         # The inject combine never reads the normed slot.
         return mixed_input, (
