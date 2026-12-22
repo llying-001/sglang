@@ -2329,10 +2329,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 q=q.new_empty((seq_len, HV * V), dtype=torch.float8_e4m3fn),
                 scale=q.new_empty((seq_len, 1), dtype=torch.float32),
             )
-            # With whole value heads (the fold's block_v), K in one tile is faster
-            # up to 16 requests and much slower at 24 (MI455X, cold state).
-            if query_start_loc.shape[0] - 1 <= 16:
-                launch_cfg["nk"] = 1
         launch_cfg.update(_OPT_GDN_RSSM_CFGS[layer.layer_id % len(_OPT_GDN_RSSM_CFGS)])
         gdn_replayssm_spec_decode(
             q=q,
