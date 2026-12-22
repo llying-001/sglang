@@ -357,6 +357,7 @@ struct QsaIndexQPrepParams {
   int32_t q_heads_padded;
   int32_t rotary_dim;
   float eps;
+  int64_t store_from = 0;  // raw-K / RoPE stores only to slots >= this (q prep kernels)
 };
 
 /**
@@ -402,15 +403,16 @@ __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPr
   }
 
   // Raw token-K and RoPE coordinates are stored for every token, whether or
-  // not the token completes a compression group.
-  if (warp == 0) {
+  // not the token completes a compression group (slots below store_from
+  // excepted).
+  if (warp == 0 && loc >= params.store_from) {
     vec_t kv;
     kv.load(
         static_cast<const T*>(params.qk) + qk_row + params.num_q_heads * kHeadDim,
         lane);  // offset is in vector units
     kv.store(static_cast<T*>(params.key_state_buffer) + loc * kHeadDim, lane);
   }
-  if (warp == 1 && lane < 3) {
+  if (warp == 1 && lane < 3 && loc >= params.store_from) {
     params.rope_position_buffer[loc * 3 + lane] = pos[lane];
   }
 
@@ -525,9 +527,11 @@ __global__ __launch_bounds__(kQsaQPrepV2Threads) void qsa_index_q_prep_v2_kernel
       }
     }
 
-    kv.store(static_cast<T*>(p.key_state_buffer) + loc * kHeadDim, lane);
-    if (lane < 3) {
-      p.rope_position_buffer[loc * 3 + lane] = pos[lane];
+    if (loc >= p.store_from) {
+      kv.store(static_cast<T*>(p.key_state_buffer) + loc * kHeadDim, lane);
+      if (lane < 3) {
+        p.rope_position_buffer[loc * 3 + lane] = pos[lane];
+      }
     }
   }
 
@@ -1022,7 +1026,8 @@ void qsa_index_q_prep(
     tvm::ffi::TensorView rope_position_buffer,
     int64_t num_q_heads,
     int64_t rotary_dim,
-    float eps) {
+    float eps,
+    int64_t store_from) {
   using namespace host;
   auto tokens = SymbolicSize{"tokens"};
   auto device = SymbolicDevice{};
@@ -1067,6 +1072,7 @@ void qsa_index_q_prep(
       .q_heads_padded = static_cast<int32_t>(q_heads_padded),
       .rotary_dim = static_cast<int32_t>(rotary_dim),
       .eps = eps,
+      .store_from = store_from,
   };
   if constexpr (kV2) {
     CHECK_HOST(num_q_heads >= 1 && q_heads_padded <= kQsaQPrepV2MaxHeads)

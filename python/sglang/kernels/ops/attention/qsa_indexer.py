@@ -203,6 +203,7 @@ def qsa_index_q_norm_rope_store(
     q_heads_padded: Optional[int] = None,
     out_dtype: Optional[torch.dtype] = None,
     v2: bool = False,
+    store_from: int = 0,
 ) -> torch.Tensor:
     """
     Per-token fused index-Q prep.
@@ -230,6 +231,8 @@ def qsa_index_q_norm_rope_store(
     v2              : one warp per token (all heads, cos/sin loaded once) when
                       q_heads_padded <= 4 and there are at least 3072 tokens;
                       bit-identical outputs
+    store_from      : raw-K / RoPE stores only to slots >= store_from (the
+                      extend dump rows [0, ring_size) are owned by no request)
 
     Returns
     -------
@@ -270,6 +273,7 @@ def qsa_index_q_norm_rope_store(
         num_q_heads,
         rotary_dim,
         eps,
+        store_from,
     )
     return q_out
 
