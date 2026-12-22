@@ -51,10 +51,13 @@ def recompute_w_u_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     HEAD_MAJOR: tl.constexpr = False,
     V_ROW_STRIDE: tl.constexpr = 0,
+    A_LOWER_BC: tl.constexpr = 0,
 ):
     # HEAD_MAJOR: heads vary fastest across the grid, so the programs running at once read
     # the same token rows ([T, H, D] puts each head's row of a chunk 4 KB apart)
     # V_ROW_STRIDE: v's token stride when v is a view (head stride V); 0: contiguous v.
+    # A_LOWER_BC > 0: only A's [A_LOWER_BC, A_LOWER_BC] blocks on or below the diagonal were
+    # written (A not zero-filled); the others are read as 0.
     if HEAD_MAJOR:
         i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     else:
@@ -86,6 +89,10 @@ def recompute_w_u_fwd_kernel(
     p_A = A + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_A[None, :]
     b_beta = tl.load(p_beta, mask=m_t, other=0.0)
     b_A = tl.load(p_A, mask=m_A, other=0.0)
+    if A_LOWER_BC > 0:
+        o_r = tl.arange(0, BT)
+        m_low = (o_A[None, :] // A_LOWER_BC) <= (o_r[:, None] // A_LOWER_BC)
+        b_A = tl.where(m_low, b_A, 0.0).to(b_A.dtype)
     b_g = tl.exp(tl.load(p_g, mask=m_t, other=0.0))
 
     for i_v in range(tl.cdiv(V, BV)):
@@ -123,9 +130,11 @@ def recompute_w_u_fwd(
     cu_seqlens: Optional[torch.LongTensor],
     chunk_indices: torch.LongTensor | None = None,
     v_row_stride: Optional[int] = None,
+    a_lower_bc: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """v_row_stride: v is a [1, T, H, V] view with this token stride (head stride V,
-    unit inner stride) instead of a contiguous tensor."""
+    unit inner stride) instead of a contiguous tensor. a_lower_bc > 0: only A's blocks
+    of that size on or below the diagonal hold values (the rest is not initialized)."""
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]
@@ -165,6 +174,7 @@ def recompute_w_u_fwd(
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
         V_ROW_STRIDE=v_row_stride or 0,
+        A_LOWER_BC=a_lower_bc,
         num_warps=num_warps,
         num_stages=num_stages,
     )
