@@ -335,168 +335,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
 
 @triton.jit(do_not_specialize=["T"])
-def chunk_gated_delta_rule_fwd_kernel_h_prefetch(
-    k,
-    v,
-    w,
-    v_new,
-    g,
-    h,
-    initial_state,
-    initial_state_indices,
-    stride_init_state,
-    cu_seqlens,
-    chunk_offsets,
-    track_state,
-    track_chunk_idx,
-    stride_track_state,
-    T,
-    H: tl.constexpr,
-    Hg: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BT: tl.constexpr,
-    BV: tl.constexpr,
-    USE_INITIAL_STATE: tl.constexpr,
-    INPLACE_UPDATE: tl.constexpr,
-    SAVE_NEW_VALUE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-    TRACK_STATE: tl.constexpr,
-):
-    # chunk_gated_delta_rule_fwd_kernel_h_blockdim64 for K = 128 with a scalar gate,
-    # with every expression of the recurrence unchanged (bitwise-equal output). The
-    # step is latency bound (one program walks all chunks of its sequence), so the
-    # w / k / u / g tiles of chunk t + 1 are loaded during step t: the global-load
-    # latency overlaps the two dependent dots instead of preceding them.
-    i_nh, i_v = tl.program_id(0), tl.program_id(1)
-    i_n, i_h = i_nh // H, i_nh % H
-    if IS_VARLEN:
-        bos, eos = (
-            tl.load(cu_seqlens + i_n).to(tl.int32),
-            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
-        )
-        T = eos - bos
-        NT = tl.cdiv(T, BT)
-        boh = tl.load(chunk_offsets + i_n).to(tl.int32)
-    else:
-        bos, eos = i_n * T, i_n * T + T
-        NT = tl.cdiv(T, BT)
-        boh = i_n * NT
-
-    b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
-    b_h2 = tl.zeros([BV, 64], dtype=tl.float32)
-
-    bos, boh = bos.to(tl.int64), boh.to(tl.int64)
-    h += (boh * H + i_h) * V * K
-    v += (bos * H + i_h) * V
-    k += (bos * Hg + i_h // (H // Hg)) * K
-    w += (bos * H + i_h) * K
-    g += bos * H + i_h
-    if SAVE_NEW_VALUE:
-        v_new += (bos * H + i_h) * V
-    stride_v = H * V
-    stride_h = H * V * K
-    stride_k = Hg * K
-    stride_w = H * K
-
-    index = tl.load(initial_state_indices + i_n).to(tl.int64)
-    valid_state = index >= 0
-    h0 = initial_state + index * stride_init_state
-    ht = initial_state + index * stride_init_state
-    if USE_INITIAL_STATE:
-        h0 = h0 + i_h * V * K
-    if INPLACE_UPDATE:
-        ht = ht + i_h * V * K
-
-    if TRACK_STATE:
-        i_track = tl.load(track_chunk_idx + i_n).to(tl.int32)
-        p_track_base = track_state + i_n.to(tl.int64) * stride_track_state + i_h * V * K
-    else:
-        i_track = -1
-        p_track_base = track_state
-
-    o_v = i_v * BV + tl.arange(0, BV)
-    m_v = o_v < V
-    o_k1 = tl.arange(0, 64)
-    o_k2 = 64 + o_k1
-    m_h = m_v[:, None] & (o_k1 < 64)[None, :]
-
-    if USE_INITIAL_STATE and valid_state:
-        b_h1 += tl.load(h0 + o_v[:, None] * K + o_k1[None, :], mask=m_h, other=0.0).to(
-            tl.float32
-        )
-        b_h2 += tl.load(h0 + o_v[:, None] * K + o_k2[None, :], mask=m_h, other=0.0).to(
-            tl.float32
-        )
-
-    # Operands of chunk 0. A chunk past the sequence is fully masked (no access).
-    o_i = tl.arange(0, BT).to(tl.int64)
-    m_t = o_i < T
-    n_w1 = tl.load(w + o_i[:, None] * stride_w + o_k1[None, :], mask=m_t[:, None], other=0.0)
-    n_w2 = tl.load(w + o_i[:, None] * stride_w + o_k2[None, :], mask=m_t[:, None], other=0.0)
-    n_k1 = tl.load(k + o_k1[:, None] + o_i[None, :] * stride_k, mask=m_t[None, :], other=0.0)
-    n_k2 = tl.load(k + o_k2[:, None] + o_i[None, :] * stride_k, mask=m_t[None, :], other=0.0)
-    n_u = tl.load(
-        v + o_i[:, None] * stride_v + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0
-    )
-    n_g = tl.load(g + o_i * H, mask=m_t, other=0.0)
-    # An empty sequence (T = 0) runs no step; its row -1 must not be read.
-    n_g_last = tl.load(g + (min(BT, T) - 1) * H, mask=T > 0, other=0.0)
-
-    for i_t in range(NT):
-        b_w1, b_w2, b_k1, b_k2, b_u, b_g, b_g_last = n_w1, n_w2, n_k1, n_k2, n_u, n_g, n_g_last
-        o_t = i_t * BT + o_i
-        m_t = o_t < T
-        o_tn = o_t + BT
-        m_tn = o_tn < T
-        n_w1 = tl.load(w + o_tn[:, None] * stride_w + o_k1[None, :], mask=m_tn[:, None], other=0.0)
-        n_w2 = tl.load(w + o_tn[:, None] * stride_w + o_k2[None, :], mask=m_tn[:, None], other=0.0)
-        n_k1 = tl.load(k + o_k1[:, None] + o_tn[None, :] * stride_k, mask=m_tn[None, :], other=0.0)
-        n_k2 = tl.load(k + o_k2[:, None] + o_tn[None, :] * stride_k, mask=m_tn[None, :], other=0.0)
-        n_u = tl.load(
-            v + o_tn[:, None] * stride_v + o_v[None, :],
-            mask=m_tn[:, None] & m_v[None, :],
-            other=0.0,
-        )
-        n_g = tl.load(g + o_tn * H, mask=m_tn, other=0.0)
-        n_g_last = tl.load(g + (min((i_t + 2) * BT, T) - 1) * H)
-
-        p_h1 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k1[None, :]
-        tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h)
-        p_h2 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k2[None, :]
-        tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h)
-
-        if TRACK_STATE:
-            if i_t == i_track:
-                tl.store(p_track_base + o_v[:, None] * K + o_k1[None, :], b_h1, mask=m_h)
-                tl.store(p_track_base + o_v[:, None] * K + o_k2[None, :], b_h2, mask=m_h)
-
-        b_v = tl.dot(b_w1, tl.trans(b_h1).to(b_w1.dtype))
-        b_v += tl.dot(b_w2, tl.trans(b_h2).to(b_w2.dtype))
-        m_tv = m_t[:, None] & m_v[None, :]
-        b_v = b_u - b_v
-
-        if SAVE_NEW_VALUE:
-            p_vn = v_new + o_t[:, None] * stride_v + o_v[None, :]
-            tl.store(p_vn, b_v.to(p_vn.dtype.element_ty), mask=m_tv)
-
-        b_v = b_v * safe_exp(b_g_last - b_g)[:, None]
-        b_g_last = exp(b_g_last)
-        b_h1 = b_h1 * b_g_last
-        b_h2 = b_h2 * b_g_last
-        b_v = b_v.to(k.dtype.element_ty)
-
-        b_h1 += tl.trans(tl.dot(b_k1, b_v))
-        b_h2 += tl.trans(tl.dot(b_k2, b_v))
-
-    if INPLACE_UPDATE and valid_state:
-        p_ht = ht + o_v[:, None] * K + o_k1[None, :]
-        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_h)
-        p_ht = ht + o_v[:, None] * K + o_k2[None, :]
-        tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), mask=m_h)
-
-
-@triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_o(
     q,
     k,
@@ -515,6 +353,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_o(
     track_chunk_idx,
     stride_track_state,
     scale,
+    T,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,
@@ -524,36 +363,39 @@ def chunk_gated_delta_rule_fwd_kernel_h_o(
     USE_INITIAL_STATE: tl.constexpr,
     INPLACE_UPDATE: tl.constexpr,
     SAVE_H: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
     TRACK_STATE: tl.constexpr,
     FP_FUSION: tl.constexpr,
 ):
-    # chunk_gated_delta_rule_fwd_kernel_h_prefetch (varlen, K = 128, scalar g) that
-    # also computes chunk_fwd_kernel_o's output for its (head, V tile) from the state
-    # it holds, so neither v_new nor (unless tracking needs it) h goes through HBM.
-    # A_qk is chunk_gated_qk's intra-chunk score. Every expression follows the two
-    # stock kernels.
+    # chunk_gated_delta_rule_fwd_kernel_h_blockdim64 for K = 128 with a scalar gate
+    # that also computes chunk_fwd_kernel_o's output from the state it holds, so
+    # neither v_new nor (unless SAVE_H) h goes through memory. A_qk is
+    # chunk_gated_qk's intra-chunk score. Every value equals the stock kernels' bit
+    # for bit.
     i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
-    bos, eos = (
-        tl.load(cu_seqlens + i_n).to(tl.int32),
-        tl.load(cu_seqlens + i_n + 1).to(tl.int32),
-    )
-    T = eos - bos
-    NT = tl.cdiv(T, BT)
-    boh = tl.load(chunk_offsets + i_n).to(tl.int32)
-
-    b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
-    b_h2 = tl.zeros([BV, 64], dtype=tl.float32)
+    if IS_VARLEN:
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
+        T = eos - bos
+        NT = tl.cdiv(T, BT)
+        boh = tl.load(chunk_offsets + i_n).to(tl.int32)
+    else:
+        bos, eos = i_n * T, i_n * T + T
+        NT = tl.cdiv(T, BT)
+        boh = i_n * NT
 
     bos, boh = bos.to(tl.int64), boh.to(tl.int64)
     if SAVE_H:
         h += (boh * H + i_h) * V * K
-    v += (bos * H + i_h) * V
-    o += (bos * H + i_h) * V
     q += (bos * Hg + i_h // (H // Hg)) * K
     k += (bos * Hg + i_h // (H // Hg)) * K
+    v += (bos * H + i_h) * V
     w += (bos * H + i_h) * K
     g += bos * H + i_h
+    o += (bos * H + i_h) * V
     A_qk += (bos * H + i_h) * BT
     stride_v = H * V
     stride_h = H * V * K
@@ -581,88 +423,56 @@ def chunk_gated_delta_rule_fwd_kernel_h_o(
     m_v = o_v < V
     o_k1 = tl.arange(0, 64)
     o_k2 = 64 + o_k1
-    m_h = m_v[:, None] & (o_k1 < 64)[None, :]
-
-    if USE_INITIAL_STATE and valid_state:
-        b_h1 += tl.load(h0 + o_v[:, None] * K + o_k1[None, :], mask=m_h, other=0.0).to(
-            tl.float32
-        )
-        b_h2 += tl.load(h0 + o_v[:, None] * K + o_k2[None, :], mask=m_h, other=0.0).to(
-            tl.float32
-        )
-
-    o_i = tl.arange(0, BT).to(tl.int64)
     o_c = tl.arange(0, BT)
-    m_t = o_i < T
-    n_w1 = tl.load(w + o_i[:, None] * stride_w + o_k1[None, :], mask=m_t[:, None], other=0.0)
-    n_w2 = tl.load(w + o_i[:, None] * stride_w + o_k2[None, :], mask=m_t[:, None], other=0.0)
-    n_q1 = tl.load(q + o_i[:, None] * stride_k + o_k1[None, :], mask=m_t[:, None], other=0.0)
-    n_q2 = tl.load(q + o_i[:, None] * stride_k + o_k2[None, :], mask=m_t[:, None], other=0.0)
-    n_k1 = tl.load(k + o_k1[:, None] + o_i[None, :] * stride_k, mask=m_t[None, :], other=0.0)
-    n_k2 = tl.load(k + o_k2[:, None] + o_i[None, :] * stride_k, mask=m_t[None, :], other=0.0)
-    n_a = tl.load(A_qk + o_i[:, None] * stride_a + o_c[None, :], mask=m_t[:, None], other=0.0)
-    n_u = tl.load(
-        v + o_i[:, None] * stride_v + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0
-    )
-    n_g = tl.load(g + o_i * H, mask=m_t, other=0.0)
-    # An empty sequence (T = 0) runs no step; its row -1 must not be read.
-    n_g_last = tl.load(g + (min(BT, T) - 1) * H, mask=T > 0, other=0.0)
+    p_s1 = o_v[:, None] * K + o_k1[None, :]
+    p_s2 = o_v[:, None] * K + o_k2[None, :]
+    m_s = m_v[:, None] & (o_k1 < 64)[None, :]
+
+    b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
+    b_h2 = tl.zeros([BV, 64], dtype=tl.float32)
+    if USE_INITIAL_STATE and valid_state:
+        b_h1 += tl.load(h0 + p_s1, mask=m_s, other=0.0).to(tl.float32)
+        b_h2 += tl.load(h0 + p_s2, mask=m_s, other=0.0).to(tl.float32)
 
     for i_t in range(NT):
-        b_w1, b_w2, b_q1, b_q2, b_k1, b_k2 = n_w1, n_w2, n_q1, n_q2, n_k1, n_k2
-        b_a, b_u, b_g, b_g_last = n_a, n_u, n_g, n_g_last
-        o_t = i_t * BT + o_i
+        o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
         m_t = o_t < T
-        o_tn = o_t + BT
-        m_tn = o_tn < T
-        n_w1 = tl.load(w + o_tn[:, None] * stride_w + o_k1[None, :], mask=m_tn[:, None], other=0.0)
-        n_w2 = tl.load(w + o_tn[:, None] * stride_w + o_k2[None, :], mask=m_tn[:, None], other=0.0)
-        n_q1 = tl.load(q + o_tn[:, None] * stride_k + o_k1[None, :], mask=m_tn[:, None], other=0.0)
-        n_q2 = tl.load(q + o_tn[:, None] * stride_k + o_k2[None, :], mask=m_tn[:, None], other=0.0)
-        n_k1 = tl.load(k + o_k1[:, None] + o_tn[None, :] * stride_k, mask=m_tn[None, :], other=0.0)
-        n_k2 = tl.load(k + o_k2[:, None] + o_tn[None, :] * stride_k, mask=m_tn[None, :], other=0.0)
-        n_a = tl.load(
-            A_qk + o_tn[:, None] * stride_a + o_c[None, :], mask=m_tn[:, None], other=0.0
-        )
-        n_u = tl.load(
-            v + o_tn[:, None] * stride_v + o_v[None, :],
-            mask=m_tn[:, None] & m_v[None, :],
-            other=0.0,
-        )
-        n_g = tl.load(g + o_tn * H, mask=m_tn, other=0.0)
-        n_g_last = tl.load(g + (min((i_t + 2) * BT, T) - 1) * H)
-
         if SAVE_H:
-            p_h1 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k1[None, :]
-            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h)
-            p_h2 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k2[None, :]
-            tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h)
-
+            tl.store(h + i_t.to(tl.int64) * stride_h + p_s1, b_h1.to(h.dtype.element_ty), mask=m_s)
+            tl.store(h + i_t.to(tl.int64) * stride_h + p_s2, b_h2.to(h.dtype.element_ty), mask=m_s)
         if TRACK_STATE:
             if i_t == i_track:
-                tl.store(p_track_base + o_v[:, None] * K + o_k1[None, :], b_h1, mask=m_h)
-                tl.store(p_track_base + o_v[:, None] * K + o_k2[None, :], b_h2, mask=m_h)
+                tl.store(p_track_base + p_s1, b_h1, mask=m_s)
+                tl.store(p_track_base + p_s2, b_h2, mask=m_s)
 
-        # Inter-chunk output from the state entering the chunk (chunk_fwd_kernel_o).
-        b_o = tl.zeros([BT, BV], dtype=tl.float32)
-        b_o += tl.dot(b_q1, tl.trans(b_h1).to(b_q1.dtype))
-        b_o += tl.dot(b_q2, tl.trans(b_h2).to(b_q2.dtype))
-
-        b_v = tl.dot(b_w1, tl.trans(b_h1).to(b_w1.dtype))
-        b_v += tl.dot(b_w2, tl.trans(b_h2).to(b_w2.dtype))
+        # h^T as the B operand of `w h^T` and `q h^T`.
+        b_s1 = tl.trans(b_h1).to(k.dtype.element_ty)
+        b_s2 = tl.trans(b_h2).to(k.dtype.element_ty)
+        b_w = tl.load(w + o_t[:, None] * stride_w + o_k1[None, :], mask=m_t[:, None], other=0.0)
+        b_v = tl.dot(b_w, b_s1)
+        b_w = tl.load(w + o_t[:, None] * stride_w + o_k2[None, :], mask=m_t[:, None], other=0.0)
+        b_v += tl.dot(b_w, b_s2)
         m_tv = m_t[:, None] & m_v[None, :]
-        b_v = b_u - b_v
-        b_vn = b_v.to(k.dtype.element_ty)
+        b_v = tl.load(v + o_t[:, None] * stride_v + o_v[None, :], mask=m_tv, other=0.0) - b_v
 
+        b_g_last = tl.load(g + (min((i_t + 1) * BT, T) - 1) * H)
+        b_g = tl.load(g + o_t * H, mask=m_t, other=0.0)
+
+        b_q = tl.load(q + o_t[:, None] * stride_k + o_k1[None, :], mask=m_t[:, None], other=0.0)
+        b_o = tl.zeros([BT, BV], dtype=tl.float32)
+        b_o += tl.dot(b_q, b_s1)
+        b_q = tl.load(q + o_t[:, None] * stride_k + o_k2[None, :], mask=m_t[:, None], other=0.0)
+        b_o += tl.dot(b_q, b_s2)
         b_o = b_o * exp(b_g)[:, None]
+        b_a = tl.load(A_qk + o_t[:, None] * stride_a + o_c[None, :], mask=m_t[:, None], other=0.0)
+        b_vn = b_v.to(k.dtype.element_ty)
         if FP_FUSION:
             # chunk_fwd_kernel_o's `b_o * scale + dot(A, v) * scale` as FP fusion
             # contracts it there; left to the compiler here it contracts the other way.
             b_o = tl.fma(tl.dot(b_a, b_vn), scale, b_o * scale)
         else:
             b_o = b_o * scale + tl.dot(b_a, b_vn) * scale
-        p_o = o + o_t[:, None] * stride_v + o_v[None, :]
-        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_tv)
+        tl.store(o + o_t[:, None] * stride_v + o_v[None, :], b_o.to(o.dtype.element_ty), mask=m_tv)
 
         b_v = b_v * safe_exp(b_g_last - b_g)[:, None]
         b_g_last = exp(b_g_last)
@@ -670,14 +480,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_o(
         b_h2 = b_h2 * b_g_last
         b_v = b_v.to(k.dtype.element_ty)
 
-        b_h1 += tl.trans(tl.dot(b_k1, b_v))
-        b_h2 += tl.trans(tl.dot(b_k2, b_v))
+        b_k = tl.load(k + o_k1[:, None] + o_t[None, :] * stride_k, mask=m_t[None, :], other=0.0)
+        b_h1 += tl.trans(tl.dot(b_k, b_v))
+        b_k = tl.load(k + o_k2[:, None] + o_t[None, :] * stride_k, mask=m_t[None, :], other=0.0)
+        b_h2 += tl.trans(tl.dot(b_k, b_v))
 
     if INPLACE_UPDATE and valid_state:
-        p_ht = ht + o_v[:, None] * K + o_k1[None, :]
-        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_h)
-        p_ht = ht + o_v[:, None] * K + o_k2[None, :]
-        tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), mask=m_h)
+        tl.store(ht + p_s1, b_h1.to(ht.dtype.element_ty), mask=m_s)
+        tl.store(ht + p_s2, b_h2.to(ht.dtype.element_ty), mask=m_s)
 
 
 def chunk_gated_delta_rule_fwd_h_o(
@@ -703,7 +513,6 @@ def chunk_gated_delta_rule_fwd_h_o(
     H, V = u.shape[-2], u.shape[-1]
     assert K == 128 and V == 128 and H % Hg == 0
     N, NT = len(cu_seqlens) - 1, len(chunk_indices)
-    chunk_offsets = prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE)
     h = k.new_empty(1, NT, H, V, K) if save_h else None
     o = torch.empty_like(u)
     bv, num_warps, num_stages = _GFX1250_H_O_CONFIG
@@ -720,11 +529,12 @@ def chunk_gated_delta_rule_fwd_h_o(
         initial_state_indices=initial_state_indices,
         stride_init_state=initial_state.stride(0),
         cu_seqlens=cu_seqlens,
-        chunk_offsets=chunk_offsets,
+        chunk_offsets=prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE),
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
         stride_track_state=(track_state.stride(0) if track_state is not None else 0),
         scale=scale,
+        T=T,
         H=H,
         Hg=Hg,
         K=K,
@@ -734,6 +544,7 @@ def chunk_gated_delta_rule_fwd_h_o(
         USE_INITIAL_STATE=True,
         INPLACE_UPDATE=inplace_update,
         SAVE_H=save_h,
+        IS_VARLEN=True,
         TRACK_STATE=track_state is not None,
         FP_FUSION=_fp_fusion_enabled(),
         num_warps=num_warps,
@@ -759,18 +570,10 @@ def _gfx1250_h_tuned() -> bool:
     return envs.SGLANG_ROCM_GDN_CHUNK_H_TUNED.get() and is_gfx1250_supported()
 
 
-def _gfx1250_h_prefetch() -> bool:
-    from sglang.srt.environ import envs
-    from sglang.srt.utils import is_gfx1250_supported
-
-    return envs.SGLANG_ROCM_GDN_CHUNK_H_PREFETCH.get() and is_gfx1250_supported()
-
-
-# (BV, num_warps, num_stages) of the stock h kernel and of the prefetch kernel on
+# (BV, num_warps, num_stages) of the stock h kernel and of the fused h+o kernel on
 # gfx1250, measured at Qwen3.8's shape (H 48, Hg 16, K = V = 128) for 2K-16K tokens.
-_GFX1250_H_CONFIG = (16, 4, 2)
-_GFX1250_H_PREFETCH_CONFIG = (16, 4, 1)
-_GFX1250_H_O_CONFIG = (16, 4, 1)
+_GFX1250_H_CONFIG = (16, 2, 3)
+_GFX1250_H_O_CONFIG = (32, 2, 3)
 
 
 def chunk_gated_delta_rule_fwd_h(
@@ -830,42 +633,6 @@ def chunk_gated_delta_rule_fwd_h(
             v_new = torch.empty_like(u)
     else:
         v_new = None
-
-    if K == 128 and g is not None and gk is None and _gfx1250_h_prefetch():
-        bv, num_warps, num_stages = _GFX1250_H_PREFETCH_CONFIG
-        chunk_gated_delta_rule_fwd_kernel_h_prefetch[(N * H, triton.cdiv(V, bv))](
-            k=k,
-            v=u,
-            w=w,
-            v_new=v_new,
-            g=g,
-            h=h,
-            initial_state=initial_state,
-            initial_state_indices=initial_state_indices,
-            stride_init_state=(
-                initial_state.stride(0) if initial_state is not None else 0
-            ),
-            cu_seqlens=cu_seqlens,
-            chunk_offsets=chunk_offsets,
-            track_state=track_state,
-            track_chunk_idx=track_chunk_idx,
-            stride_track_state=(track_state.stride(0) if track_state is not None else 0),
-            T=T,
-            H=H,
-            Hg=Hg,
-            K=K,
-            V=V,
-            BT=BT,
-            BV=bv,
-            USE_INITIAL_STATE=initial_state is not None,
-            INPLACE_UPDATE=inplace_update,
-            SAVE_NEW_VALUE=v_new is not None,
-            IS_VARLEN=cu_seqlens is not None,
-            TRACK_STATE=track_state is not None,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        return h, v_new
 
     def grid(meta):
         return (N * H, triton.cdiv(V, meta["BV"]))
