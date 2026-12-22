@@ -263,6 +263,92 @@ def _hc_mix_up_branches_kernel(
 
 
 @triton.jit
+def _hc_combine_parts_branch(
+    c,
+    rows,
+    row_mask,
+    block,
+    s_block,
+    ya,
+    yb,
+    residual,
+    parts,
+    norm_weight,
+    combined,
+    normalized,
+    s_residual,
+    s_pj,
+    s_prow,
+    s_combined,
+    s_normalized,
+    eps,
+    inv_hc,
+    HS: tl.constexpr,
+    HS_A: tl.constexpr,
+    HS_B: tl.constexpr,
+    NJ: tl.constexpr,
+    NJ_P2: tl.constexpr,
+    NORM: tl.constexpr,
+    LOAD_Y: tl.constexpr,
+):
+    # LOAD_Y: load the block output here, after the gate (fewer live registers),
+    # instead of taking ya / yb.
+    oj = tl.arange(0, NJ_P2)
+    ja = tl.arange(0, HS_A)
+    p = tl.load(
+        parts + oj[None, :] * s_pj + rows[:, None] * s_prow + c,
+        mask=row_mask & (oj < NJ)[None, :],
+        other=0.0,
+    )
+    g = (2.0 * tl.sigmoid(tl.sum(p, axis=1) * inv_hc))[:, None]
+    base = rows[:, None] * s_residual + c * HS
+    if LOAD_Y:
+        ya = tl.load(
+            block + rows[:, None] * s_block + ja[None, :], mask=row_mask, other=0.0
+        ).to(tl.float32)
+    ra = tl.load(residual + base + ja[None, :], mask=row_mask, other=0.0)
+    ma = (ra.to(tl.float32) + g * ya).to(combined.dtype.element_ty)
+    tl.store(
+        combined + rows[:, None] * s_combined + c * HS + ja[None, :],
+        ma,
+        mask=row_mask,
+    )
+    if HS_B > 0:
+        jb = HS_A + tl.arange(0, HS_B)
+        if LOAD_Y:
+            yb = tl.load(
+                block + rows[:, None] * s_block + jb[None, :], mask=row_mask, other=0.0
+            ).to(tl.float32)
+        rb = tl.load(residual + base + jb[None, :], mask=row_mask, other=0.0)
+        mb = (rb.to(tl.float32) + g * yb).to(combined.dtype.element_ty)
+        tl.store(
+            combined + rows[:, None] * s_combined + c * HS + jb[None, :],
+            mb,
+            mask=row_mask,
+        )
+    if NORM:
+        fa = ma.to(tl.float32)
+        ss = tl.sum(fa * fa, axis=1)
+        if HS_B > 0:
+            fb = mb.to(tl.float32)
+            ss += tl.sum(fb * fb, axis=1)
+        inv_rms = tl.rsqrt(ss / HS + eps)[:, None]
+        nwa = tl.load(norm_weight + c * HS + ja).to(tl.float32)
+        tl.store(
+            normalized + rows[:, None] * s_normalized + c * HS + ja[None, :],
+            (fa * inv_rms * (1.0 + nwa[None, :])).to(normalized.dtype.element_ty),
+            mask=row_mask,
+        )
+        if HS_B > 0:
+            nwb = tl.load(norm_weight + c * HS + jb).to(tl.float32)
+            tl.store(
+                normalized + rows[:, None] * s_normalized + c * HS + jb[None, :],
+                (fb * inv_rms * (1.0 + nwb[None, :])).to(normalized.dtype.element_ty),
+                mask=row_mask,
+            )
+
+
+@triton.jit
 def _hc_combine_parts_kernel(
     block,
     residual,
@@ -287,70 +373,90 @@ def _hc_combine_parts_kernel(
     NJ_P2: tl.constexpr,
     BLOCK_M: tl.constexpr,
     NORM: tl.constexpr,
+    BRANCH_GRID: tl.constexpr = False,
 ):
     """``_hc_combine_norm_kernel`` for BLOCK_M rows per program, with the inject
     dots summed from the mix-up kernel's partials, so the normed residual is not
     read again. A branch row is held as [BLOCK_M, HS_A] + [BLOCK_M, HS_B] tiles
     (HS_A + HS_B == HS): every element is read once and written once (twice
-    with NORM)."""
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    with NORM). ``BRANCH_GRID``: one program per (row block, branch), branch
+    fastest, instead of one per row block walking the branches."""
+    pid = tl.program_id(0)
+    if BRANCH_GRID:
+        rows = (pid // HC) * BLOCK_M + tl.arange(0, BLOCK_M)
+    else:
+        rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = (rows < n_rows)[:, None]
     rows = rows.to(tl.int64)
-    oj = tl.arange(0, NJ_P2)
-    ja = tl.arange(0, HS_A)
-    ya = tl.load(
-        block + rows[:, None] * s_block + ja[None, :], mask=row_mask, other=0.0
-    ).to(tl.float32)
-    if HS_B > 0:
-        jb = HS_A + tl.arange(0, HS_B)
-        yb = tl.load(
-            block + rows[:, None] * s_block + jb[None, :], mask=row_mask, other=0.0
+    if BRANCH_GRID:
+        _hc_combine_parts_branch(
+            pid % HC,
+            rows,
+            row_mask,
+            block,
+            s_block,
+            0.0,
+            0.0,
+            residual,
+            parts,
+            norm_weight,
+            combined,
+            normalized,
+            s_residual,
+            s_pj,
+            s_prow,
+            s_combined,
+            s_normalized,
+            eps,
+            inv_hc,
+            HS,
+            HS_A,
+            HS_B,
+            NJ,
+            NJ_P2,
+            NORM,
+            True,
+        )
+    else:
+        ja = tl.arange(0, HS_A)
+        ya = tl.load(
+            block + rows[:, None] * s_block + ja[None, :], mask=row_mask, other=0.0
         ).to(tl.float32)
-    for c in tl.static_range(HC):
-        p = tl.load(
-            parts + oj[None, :] * s_pj + rows[:, None] * s_prow + c,
-            mask=row_mask & (oj < NJ)[None, :],
-            other=0.0,
-        )
-        g = (2.0 * tl.sigmoid(tl.sum(p, axis=1) * inv_hc))[:, None]
-        base = rows[:, None] * s_residual + c * HS
-        ra = tl.load(residual + base + ja[None, :], mask=row_mask, other=0.0)
-        ma = (ra.to(tl.float32) + g * ya).to(combined.dtype.element_ty)
-        tl.store(
-            combined + rows[:, None] * s_combined + c * HS + ja[None, :],
-            ma,
-            mask=row_mask,
-        )
+        yb = ya
         if HS_B > 0:
-            rb = tl.load(residual + base + jb[None, :], mask=row_mask, other=0.0)
-            mb = (rb.to(tl.float32) + g * yb).to(combined.dtype.element_ty)
-            tl.store(
-                combined + rows[:, None] * s_combined + c * HS + jb[None, :],
-                mb,
-                mask=row_mask,
+            jb = HS_A + tl.arange(0, HS_B)
+            yb = tl.load(
+                block + rows[:, None] * s_block + jb[None, :], mask=row_mask, other=0.0
+            ).to(tl.float32)
+        for c in tl.static_range(HC):
+            _hc_combine_parts_branch(
+                c,
+                rows,
+                row_mask,
+                block,
+                s_block,
+                ya,
+                yb,
+                residual,
+                parts,
+                norm_weight,
+                combined,
+                normalized,
+                s_residual,
+                s_pj,
+                s_prow,
+                s_combined,
+                s_normalized,
+                eps,
+                inv_hc,
+                HS,
+                HS_A,
+                HS_B,
+                NJ,
+                NJ_P2,
+                NORM,
+                False,
             )
-        if NORM:
-            fa = ma.to(tl.float32)
-            ss = tl.sum(fa * fa, axis=1)
-            if HS_B > 0:
-                fb = mb.to(tl.float32)
-                ss += tl.sum(fb * fb, axis=1)
-            inv_rms = tl.rsqrt(ss / HS + eps)[:, None]
-            nwa = tl.load(norm_weight + c * HS + ja).to(tl.float32)
-            tl.store(
-                normalized + rows[:, None] * s_normalized + c * HS + ja[None, :],
-                (fa * inv_rms * (1.0 + nwa[None, :])).to(normalized.dtype.element_ty),
-                mask=row_mask,
-            )
-            if HS_B > 0:
-                nwb = tl.load(norm_weight + c * HS + jb).to(tl.float32)
-                tl.store(
-                    normalized + rows[:, None] * s_normalized + c * HS + jb[None, :],
-                    (fb * inv_rms * (1.0 + nwb[None, :])).to(
-                        normalized.dtype.element_ty
-                    ),
-                    mask=row_mask,
-                )
 
 
 # By NORM; MI455 at 16000 rows: 54 us (combine), 92 us (with the norm).
@@ -358,6 +464,11 @@ _COMBINE_PARTS_CFG = {
     False: dict(BLOCK_M=2, num_warps=4),
     True: dict(BLOCK_M=8, num_warps=8),
 }
+# MI455 with the norm: 13.8 vs 19.3 us at 2048 rows (only 256 row blocks for 256
+# WGPs), -6.5% at 2999; from 3000 rows no clear winner (-6% to +8%). Without the
+# norm it is slower from 2500 rows.
+_COMBINE_BRANCH_MAX_ROWS = 3000
+_COMBINE_BRANCH_CFG = dict(BLOCK_M=8, num_warps=8)
 
 
 def _split_pow2(n: int) -> tuple[int, int]:
@@ -399,21 +510,30 @@ def hc_combine_parts(
     hidden_size: int,
     norm_weight: torch.Tensor | None = None,
     eps: float = 0.0,
+    branch_grid: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``GatedResidual.combine`` with the inject dots given as the mix-up
     kernel's [column blocks, rows, hc] partials (``hc_mix_prefill_inject``)
     and, given ``norm_weight``, the per-branch Gemma RMSNorm of the result
-    (else None)."""
+    (else None). ``branch_grid``: with the norm and below 3000 rows, one
+    program per row block and branch."""
     rows = residual.shape[0]
     combined = torch.empty_like(residual)
     normalized = None if norm_weight is None else torch.empty_like(residual)
     if rows == 0:
         return combined, normalized
-    cfg = _COMBINE_PARTS_CFG[norm_weight is not None]
+    branch_grid = (
+        branch_grid and norm_weight is not None and rows < _COMBINE_BRANCH_MAX_ROWS
+    )
+    if branch_grid:
+        cfg = _COMBINE_BRANCH_CFG
+    else:
+        cfg = _COMBINE_PARTS_CFG[norm_weight is not None]
     hs_a, hs_b = _split_pow2(hidden_size)
     nj = parts.shape[0]
     out_n = combined if normalized is None else normalized
-    _hc_combine_parts_kernel[(triton.cdiv(rows, cfg["BLOCK_M"]),)](
+    grid = triton.cdiv(rows, cfg["BLOCK_M"]) * (hc_count if branch_grid else 1)
+    _hc_combine_parts_kernel[(grid,)](
         block_output,
         residual,
         parts,
@@ -437,6 +557,7 @@ def hc_combine_parts(
         NJ_P2=triton.next_power_of_2(nj),
         BLOCK_M=cfg["BLOCK_M"],
         NORM=norm_weight is not None,
+        BRANCH_GRID=branch_grid,
         num_warps=cfg["num_warps"],
     )
     return combined, normalized

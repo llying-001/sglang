@@ -1256,6 +1256,10 @@ class Envs:
     # projection as the GEMM's alpha, saving one elementwise pass over the
     # low-rank activation per site; bitwise equal (measured on MI455X).
     SGLANG_ROCM_HC_PREFILL_DOWN_ALPHA = EnvBool(False)
+    # With SGLANG_ROCM_HC_PREFILL_COMBINE, below 3000 rows: the combine with the
+    # fused next norm runs one program per (row block, branch) instead of per row
+    # block, filling the GPU at 2K rows; bitwise equal.
+    SGLANG_ROCM_HC_PREFILL_COMBINE_BRANCH = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.
