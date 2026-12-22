@@ -722,8 +722,8 @@ class QSAIndexer(MultiPlatformOp):
             block_indices = qsa_fast_topk(
                 logits, row_starts, compressed_lengths, topk=self.block_topk
             )
-        if defer_expansion:
-            return block_indices
+        # Ahead of a deferred expansion: where block rows apply (the split-K decode),
+        # the backend only expands deferred blocks.
         if (
             graph_rows
             and use_fast_topk
@@ -732,6 +732,8 @@ class QSAIndexer(MultiPlatformOp):
             and qsa_block_rows_enabled()
         ):
             return qsa_block_rows(block_indices)
+        if defer_expansion:
+            return block_indices
         return expand_qsa_block_indices(
             block_indices,
             query_positions,
