@@ -1,5 +1,6 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+import functools
 import os
 from typing import Optional
 
@@ -696,7 +697,21 @@ _BLOCK_RATIO = 4
 
 
 def qsa_block_rows_enabled() -> bool:
-    return os.environ.get("SGLANG_QWEN38_OPT_SPARSE_BLOCKS", "0") == "1"
+    return (
+        os.environ.get("SGLANG_QWEN38_OPT_SPARSE_BLOCKS", "0") == "1"
+        and _block_rows_reach_splitk()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _block_rows_reach_splitk() -> bool:
+    # Block rows are understood only by sparse_gqa_decode_splitk_triton: the decode
+    # the backend takes on HIP with SGLANG_QSA_HIP_SPLITK_DECODE, unless the fused
+    # FlyDSL decode (gfx950) applies first.
+    from sglang.srt.environ import envs
+    from sglang.srt.utils.device import is_gfx95_supported, is_hip
+
+    return is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get() and not is_gfx95_supported()
 
 
 def qsa_block_rows(block_indices: torch.Tensor) -> torch.Tensor:

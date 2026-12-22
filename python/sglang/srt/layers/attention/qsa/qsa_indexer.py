@@ -469,6 +469,8 @@ class QSAIndexer(MultiPlatformOp):
         key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
         if (
             rows == 0
+            # The kernel's CTA holds at most 4 rows (16 warps).
+            or rows_per_cta > 4
             or rows % rows_per_cta
             or metadata.graph_ring_group_locs.shape[0] != rows
             or not self._use_fused_prep(qk)
