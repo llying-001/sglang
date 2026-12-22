@@ -372,48 +372,50 @@ def gdn_replayssm_spec_circular_kernel(
     p_o = o + (bos + o_s_safe[:, None]) * stride_o_t + i_hv * V + o_v[None, :]
 
     if CONV_FUSED:
-        tl.static_assert(NK == 1, "the fused Conv1D takes K in one tile")
         conv_slot = tl.load(conv_idx + i_n * stride_cidx).to(tl.int64)
         # causal_conv1d_update skips the pad slot (-1): no window, no output.
         conv_ok = conv_slot != -1
         cs_base = conv_state + tl.maximum(conv_slot, 0) * stride_cs_slot
-        o_k1 = tl.arange(0, BKT)
-        mask_k1 = o_k1 < K
-        q_conv, q_st1, q_st2, q_u0 = _conv_qkv_tile(
-            conv_x, stride_x_t, bos, o_s_safe, spec_len, i_h * K + o_k1, mask_k1,
-            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
-            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
-        )  # fmt: skip
-        k_conv, k_st1, k_st2, k_u0 = _conv_qkv_tile(
-            conv_x, stride_x_t, bos, o_s_safe, spec_len, H * K + i_h * K + o_k1, mask_k1,
-            conv_w, stride_cw_dim, stride_cw_w, conv_bias,
-            cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
-        )  # fmt: skip
+        win_row = tl.load(conv_win_idx + i_n * stride_widx).to(tl.int64)
+        win_base = conv_win + tl.maximum(win_row, 0) * stride_win_row
         v_conv, v_st1, v_st2, v_u0 = _conv_qkv_tile(
             conv_x, stride_x_t, bos, o_s_safe, spec_len, 2 * H * K + i_hv * V + o_v, mask_v,
             conv_w, stride_cw_dim, stride_cw_w, conv_bias,
             cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
         )  # fmt: skip
-        # The checkpoint tile, issued before the gate / norm work that precedes its use.
-        sc_pre = tl.load(
-            h0
-            + tl.maximum(state_idx, 0) * stride_state_slot
-            + i_hv * V * K
-            + o_v[:, None] * K
-            + o_k1[None, :],
-            mask=mask_v[:, None] & mask_k1[None, :] & (state_idx > NULL_BLOCK_ID),
-            other=0.0,
-        )
         if conv_ok:
-            win_row = tl.load(conv_win_idx + i_n * stride_widx).to(tl.int64)
-            win_base = conv_win + win_row * stride_win_row
             # Each channel's window is written once: v channels by their own
             # program, q/k channels by the program that also stores the keys.
             _conv_store_window(
                 win_base, 2 * H * K + i_hv * V + o_v, mask_v, v_st1, v_st2, v_u0,
                 o_s, spec_len, stride_win_dim, stride_win_col,
             )  # fmt: skip
-            if (i_v == 0) and (i_hv == i_h * (HV // H)):
+        if NK == 1:
+            # K in one tile: q/k convolved once here; with NK > 1 the K loops
+            # convolve their tile (twice: the norm loop and the main loop).
+            o_k1 = tl.arange(0, BKT)
+            mask_k1 = o_k1 < K
+            q_conv, q_st1, q_st2, q_u0 = _conv_qkv_tile(
+                conv_x, stride_x_t, bos, o_s_safe, spec_len, i_h * K + o_k1, mask_k1,
+                conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+                cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
+            )  # fmt: skip
+            k_conv, k_st1, k_st2, k_u0 = _conv_qkv_tile(
+                conv_x, stride_x_t, bos, o_s_safe, spec_len, H * K + i_h * K + o_k1, mask_k1,
+                conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+                cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
+            )  # fmt: skip
+            # The checkpoint tile, issued before the gate / norm work that precedes its use.
+            sc_pre = tl.load(
+                h0
+                + tl.maximum(state_idx, 0) * stride_state_slot
+                + i_hv * V * K
+                + o_v[:, None] * K
+                + o_k1[None, :],
+                mask=mask_v[:, None] & mask_k1[None, :] & (state_idx > NULL_BLOCK_ID),
+                other=0.0,
+            )
+            if conv_ok and (i_v == 0) and (i_hv == i_h * (HV // H)):
                 _conv_store_window(
                     win_base, i_h * K + o_k1, mask_k1, q_st1, q_st2, q_u0,
                     o_s, spec_len, stride_win_dim, stride_win_col,
@@ -493,8 +495,20 @@ def gdn_replayssm_spec_circular_kernel(
             mask_kt = o_kt < K
             ld = mask_s[:, None] & mask_kt[None, :]
             if CONV_FUSED:
-                qn = q_conv
-                knn = k_conv
+                if NK == 1:
+                    qn = q_conv
+                    knn = k_conv
+                else:
+                    qn, _, _, _ = _conv_qkv_tile(
+                        conv_x, stride_x_t, bos, o_s_safe, spec_len, i_h * K + o_kt, mask_kt,
+                        conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+                        cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
+                    )  # fmt: skip
+                    knn, _, _, _ = _conv_qkv_tile(
+                        conv_x, stride_x_t, bos, o_s_safe, spec_len, H * K + i_h * K + o_kt, mask_kt,
+                        conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+                        cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
+                    )  # fmt: skip
                 qn = tl.where(ld, qn, 0.0)
                 knn = tl.where(ld, knn, 0.0)
             else:
@@ -542,8 +556,29 @@ def gdn_replayssm_spec_circular_kernel(
         # spec_len=2). Loading the full (token-unmasked) tile keeps staging
         # fully written; the result is numerically identical.
         if CONV_FUSED:
-            q_tile = q_conv
-            k_tile = k_conv
+            if NK == 1:
+                q_tile = q_conv
+                k_tile = k_conv
+            else:
+                q_tile, q_st1, q_st2, q_u0 = _conv_qkv_tile(
+                    conv_x, stride_x_t, bos, o_s_safe, spec_len, i_h * K + o_kt, mask_kt,
+                    conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+                    cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
+                )  # fmt: skip
+                k_tile, k_st1, k_st2, k_u0 = _conv_qkv_tile(
+                    conv_x, stride_x_t, bos, o_s_safe, spec_len, H * K + i_h * K + o_kt, mask_kt,
+                    conv_w, stride_cw_dim, stride_cw_w, conv_bias,
+                    cs_base, stride_cs_dim, stride_cs_tok, conv_ok, CONV_HAS_BIAS, CONV_SILU,
+                )  # fmt: skip
+                if conv_ok and write_k:
+                    _conv_store_window(
+                        win_base, i_h * K + o_kt, mask_kt, q_st1, q_st2, q_u0,
+                        o_s, spec_len, stride_win_dim, stride_win_col,
+                    )  # fmt: skip
+                    _conv_store_window(
+                        win_base, H * K + i_h * K + o_kt, mask_kt, k_st1, k_st2, k_u0,
+                        o_s, spec_len, stride_win_dim, stride_win_col,
+                    )  # fmt: skip
         else:
             q_tile = tl.load(
                 q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
@@ -577,7 +612,7 @@ def gdn_replayssm_spec_circular_kernel(
             + o_v[:, None] * K
             + o_kt[None, :]
         )
-        if CONV_FUSED:
+        if CONV_FUSED and NK == 1:
             sc_tile = sc_pre
         else:
             sc_tile = tl.load(
@@ -1530,7 +1565,6 @@ def _launch_gdn_spec(
     conv_kwargs = {}
     if conv is not None:
         conv_kwargs = _conv_fused_kwargs(conv, H, HV, K, V)
-        nk = 1
     if norm_quant is not None:
         conv_kwargs.update(_norm_quant_kwargs(norm_quant, HV, V))
         block_v = V
