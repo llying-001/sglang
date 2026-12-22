@@ -416,6 +416,12 @@ class Envs:
     # bit-identical to the Triton kernel at BLOCK_N 32. Takes precedence over
     # SGLANG_ROCM_QSA_SPARSE_PREFILL_CONFIG where it applies.
     SGLANG_ROCM_QSA_SPARSE_PREFILL_TDM = EnvBool(False)
+    # QSA prefill top-k per logits row chunk (QSAIndexer.select_prefill_tokens,
+    # request-relative logits, FlyDSL top-k): row lengths and top-k row offsets
+    # computed once per layer, the top-k into a reused buffer, the expansion
+    # into the output rows; drops 5 small kernels per row chunk (14 chunks per
+    # layer at 16K). Same kernels on the same values: bit-identical.
+    SGLANG_ROCM_QSA_PREFILL_TOPK_GLUE = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
