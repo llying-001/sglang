@@ -19,6 +19,9 @@ and waits per chunk on the flags the side kernel publishes.
 SGLANG_ROCM_GDN_PREFILL_GLUON_GATE (with FUSED_IO): the gates + cumsum kernel is the Gluon
 one (one program per chunk for all heads).
 
+SGLANG_ROCM_GDN_PREFILL_FUSED_INTRA: kkt_solve, recompute_w_u and chunk_gated_qk run as one
+kernel (fla/chunk_fwd.py: chunk_gated_delta_rule_fwd_intra_qk_kernel).
+
 Decode and verify stay on the Triton kernels; batches the fused kernel does not
 cover take the stock Triton extend.
 """
@@ -34,6 +37,7 @@ from sglang.kernels.ops.attention.fla.chunk_delta_h import (
 )
 from sglang.kernels.ops.attention.fla.chunk_fwd import (
     chunk_gated_delta_rule_fwd_intra,
+    chunk_gated_delta_rule_fwd_intra_qk,
     chunk_gated_delta_rule_fwd_kkt_solve_kernel,
 )
 from sglang.kernels.ops.attention.fla.chunk_o import chunk_gated_qk
@@ -344,17 +348,22 @@ def chunk_gated_delta_rule_fused_o(
             q, k, v, g, beta, initial_state, initial_state_indices, cu_seqlens,
             chunk_indices, inplace_update, save_h, o,
         )  # fmt: skip
-    w, u, A = chunk_gated_delta_rule_fwd_intra(
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        v_row_stride=v_row_stride,
-    )
-    del A
-    A_qk = chunk_gated_qk(q, k, g, cu_seqlens, chunk_indices, CHUNK_SIZE)
+    if envs.SGLANG_ROCM_GDN_PREFILL_FUSED_INTRA.get():
+        w, u, A_qk = chunk_gated_delta_rule_fwd_intra_qk(
+            q, k, v, g, beta, cu_seqlens, chunk_indices, v_row_stride
+        )
+    else:
+        w, u, A = chunk_gated_delta_rule_fwd_intra(
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            v_row_stride=v_row_stride,
+        )
+        del A
+        A_qk = chunk_gated_qk(q, k, g, cu_seqlens, chunk_indices, CHUNK_SIZE)
     if track_state is None and envs.SGLANG_ROCM_GDN_PREFILL_GLUON_H_O.get():
         from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon
 
