@@ -344,6 +344,7 @@ def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
     )
 
 
+_OPT_GDN_NORM_QUANT = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_NORM_QUANT")
 _OPT_GDN_VERIFY = get_bool_env_var("SGLANG_QWEN38_OPT_GDN_VERIFY")
 
 
@@ -364,6 +365,24 @@ def _gdn_verify_projection_views(
     b = mixed_ba[:, :num_heads_v]
     a = mixed_ba[:, num_heads_v : 2 * num_heads_v]
     return mixed_qkv, z, b, a
+
+
+def _gdn_out_proj_takes_prequant(linear: nn.Module) -> bool:
+    """Whether the GDN out_proj GEMM can be fed the per-token FP8 (q, scale) of the
+    gated RMSNorm directly (Quark per-channel FP8 weights, dynamic per-token input)."""
+    scheme = getattr(linear, "scheme", None)
+    return (
+        _use_aiter
+        and type(scheme).__name__ == "QuarkW8A8Fp8"
+        and scheme.per_token
+        and scheme.weight_qscheme == "per_channel"
+        and getattr(linear, "input_scale", None) is None
+        and getattr(linear, "weight_scale", None) is not None
+        and linear.bias is None
+        and not getattr(linear, "use_decode_attn_tp", False)
+        and not torch.compiler.is_compiling()
+        and not get_forward().sp_active
+    )
 
 
 def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
@@ -1165,6 +1184,36 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = core_attn_out_pad
 
         nv = self.num_v_heads // self.attn_tp_size
+        if (
+            _OPT_GDN_NORM_QUANT
+            and not use_strided_prefill_z
+            and core_attn_out.shape[0] > 0
+            and core_attn_out.shape[0] % nv == 0
+            and self.attn_tp_size == 1
+            and self.norm.group_size is None
+            and self.norm.norm_before_gate
+            and _gdn_out_proj_takes_prequant(self.out_proj)
+        ):
+            from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
+
+            (q, scale), _, _ = _layer_norm_fwd(
+                core_attn_out,
+                self.norm.weight,
+                None,
+                self.norm.eps,
+                z=z,
+                is_rms_norm=True,
+                activation=self.norm.activation,
+                quant_heads=nv,
+            )
+            return apply_fp8_linear(
+                q,
+                self.out_proj.weight,
+                self.out_proj.weight_scale,
+                input_scale=scale,
+                cutlass_fp8_supported=self.out_proj.scheme.cutlass_fp8_supported,
+                use_per_token_if_dynamic=True,
+            )
         if (
             not use_strided_prefill_z
             and not use_verify_views
