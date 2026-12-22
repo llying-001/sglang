@@ -99,33 +99,19 @@ def _run(c, norm: bool, nk: int):
     return s, out, z, nq
 
 
-@pytest.mark.parametrize("nk", [2, 1])
 @pytest.mark.parametrize("fp32_state", [False, True])
 @pytest.mark.parametrize("bs", [1, 4, 16, 24])
-def test_norm_fusion_matches_unfused(bs: int, fp32_state: bool, nk: int) -> None:
-    c = _case(bs, fp32_state, 1000 * bs + 10 * nk + fp32_state)
-    sp, out, z, _ = _run(c, norm=False, nk=nk)
-    sf, _, _, nq = _run(c, norm=True, nk=nk)
+def test_norm_fusion_matches_unfused(bs: int, fp32_state: bool) -> None:
+    # K in two tiles (nk 2), as the GDN backend launches it.
+    c = _case(bs, fp32_state, 1000 * bs + fp32_state)
+    sp, out, z, _ = _run(c, norm=False, nk=2)
+    sf, _, _, nq = _run(c, norm=True, nk=2)
     t = c["t"]
 
-    # Ring writes equal the plain kernel's at the same tiling. With K in one tile (nk 1)
-    # the two compiled variants can contract multiply-adds differently: then d may differ
-    # by one bf16 step and d + rawv / k + rawk (about 16 significant bits) by 2^-14.
-    def close(x, y, rel):
-        x, y = x.float(), y.float()
-        return bool(((x - y).abs() <= rel * x.abs() + 1e-6 * x.abs().max()).all())
-
-    exact = ("k", "g", "beta", "h0") + (("d", "rawv", "rawk") if nk == 2 else ())
-    for name in exact:
+    # ring writes of the fused kernel equal the plain kernel's
+    for name in ("d", "k", "g", "rawv", "rawk", "beta", "h0"):
         if sp[name] is not None:
             assert torch.equal(sp[name], sf[name]), name
-    if nk == 1:
-        assert close(sp["d"], sf["d"], 2.0**-7)
-        if sp["beta"] is None:
-            assert close(sp["d"].float() + sp["rawv"].float(), sf["d"].float() + sf["rawv"].float(), 2.0**-14)
-            assert close(sp["k"].float() + sp["rawk"].float(), sf["k"].float() + sf["rawk"].float(), 2.0**-14)
-        else:
-            assert torch.equal(sp["rawv"], sf["rawv"]) and torch.equal(sp["rawk"], sf["rawk"])
 
     s_ref = (math.sqrt(V) * c["w"].float().abs().max()).clamp_min(1e-10) / 448.0
     torch.testing.assert_close(nq["scale"].view(-1), s_ref.expand(t), rtol=1e-6, atol=0)

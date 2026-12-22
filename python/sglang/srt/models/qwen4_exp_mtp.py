@@ -155,6 +155,9 @@ def _mtp_fused_norm_linear_kernel(
         tl.store(part + ACC + acc_offs, acc_e)
         tl.store(part + 2 * ACC + row_offs, ss_h)
         tl.store(part + 2 * ACC + BLOCK_M + row_offs, ss_e)
+        # The atomic below is issued by one thread: the barrier orders every warp's
+        # partial stores before it, so the last program reads complete partials.
+        tl.debug_barrier()
         arrived = tl.atomic_add(counter_ptr + tile, 1, sem="acq_rel", scope="gpu")
         is_last = arrived == SPLIT_K - 1
         if is_last:
@@ -244,12 +247,18 @@ def mtp_fused_norm_linear(
     hc: int,
 ) -> torch.Tensor:
     """fc_embedding(gemma_rms(xe)) broadcast-added to fc_hidden(gemma_rms(xh))
-    viewed as [T, hc, H], in one launch. Returns [T, hc * H]."""
+    viewed as [T, hc, H], in one launch. xe [T, H], xh [T, hc * H] (the hidden norm
+    spans all hc streams), ge [H], gh [hc * H], we / wh [H, H]. Returns [T, hc * H]."""
     assert eps_e == eps_h
     num_tokens, hidden = xe.shape
     assert xh.shape == (num_tokens, hc * hidden)
     assert xe.stride(-1) == 1 and xh.stride(-1) == 1
+    # The kernel reads these without masks: shapes must be exact.
+    assert ge.shape == (hidden,) and gh.shape == (hc * hidden,)
+    assert ge.is_contiguous() and gh.is_contiguous()
+    assert we.shape == (hidden, hidden) and wh.shape == (hidden, hidden)
     assert we.is_contiguous() and wh.is_contiguous()
+    assert mtp_fused_norm_linear_supported(hidden, hc, num_tokens, xh.dtype)
     out = torch.empty((num_tokens, hc * hidden), dtype=xh.dtype, device=xh.device)
     num_rows = num_tokens * hc
     if num_rows == 0:
@@ -396,6 +405,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             and self.fc_hidden.weight.dtype == input_embeds.dtype
             and self.fc_embedding.weight.is_contiguous()
             and self.fc_hidden.weight.is_contiguous()
+            and self.pre_fc_norm_embedding.weight.shape == (input_embeds.shape[1],)
+            and self.pre_fc_norm_hidden.weight.shape == (hidden_states.shape[1],)
             and self.pre_fc_norm_embedding.variance_epsilon
             == self.pre_fc_norm_hidden.variance_epsilon
             and mtp_fused_norm_linear_supported(

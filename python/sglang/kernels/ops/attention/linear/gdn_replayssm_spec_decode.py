@@ -1451,8 +1451,9 @@ def _launch_gdn_spec(
 
 def _norm_quant_kwargs(norm_quant: dict, HV: int, V: int) -> dict:
     """Kernel arguments of the fused gated RMSNorm + FP8 quant: `norm_quant` holds
-    z [T, HV * V] (or [T, HV, V]) gate, weight [V], eps, activation ("sigmoid" or
-    "swish"/"silu"), and the outputs q [T, HV * V] FP8 and scale [T, 1] fp32."""
+    z [T, HV * V] (or [T, HV, V]) gate, weight [V], eps, activation ("sigmoid": the
+    static scale bounds the gated output only for a gate <= 1), and the outputs
+    q [T, HV * V] FP8 and scale [T, 1] fp32."""
     z, weight, q, s = norm_quant["z"], norm_quant["weight"], norm_quant["q"], norm_quant["scale"]
     z = z.flatten(-2) if z.ndim == 3 else z
     assert z.shape[1] == HV * V and z.stride(1) == 1
@@ -1460,7 +1461,7 @@ def _norm_quant_kwargs(norm_quant: dict, HV: int, V: int) -> dict:
     assert q.shape == (z.shape[0], HV * V) and q.stride(1) == 1
     assert s.shape == (z.shape[0], 1) and s.is_contiguous()
     activation = norm_quant.get("activation", "sigmoid")
-    assert activation in ("sigmoid", "swish", "silu"), activation
+    assert activation == "sigmoid", activation
     return dict(
         nq_z=z,
         nq_w=weight,

@@ -6800,8 +6800,15 @@ def _fp8_store_kv(
     skip_loc: int = 0,
 ) -> None:
     """Cast K / V [T, H, D] (bf16 / fp16) to the FP8 cache dtype and write row loc[t] of
-    k_cache / v_cache; loc == skip_loc (store_cache's reserved padding slot) is skipped."""
+    k_cache / v_cache; loc == skip_loc (store_cache's reserved padding slot) is skipped.
+    Finite values beyond the FP8 range saturate to its largest magnitude (the unfused
+    .to(fp8) gives NaN there)."""
     num_tokens, num_heads, head_dim = cache_k.shape
+    assert cache_v.shape == cache_k.shape
+    assert cache_k.stride(2) == 1 and cache_v.stride(2) == 1
+    # One program writes H * D elements of a cache row: rows must be exactly that wide.
+    assert k_cache[0].numel() == num_heads * head_dim == v_cache[0].numel()
+    assert k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
     if num_tokens == 0:
         return
     k_cache = k_cache.view(k_cache.shape[0], -1)

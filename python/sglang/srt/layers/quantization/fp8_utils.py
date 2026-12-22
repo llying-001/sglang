@@ -3757,10 +3757,15 @@ def per_token_fp8_linear_applies(linear: torch.nn.Module) -> bool:
 
 
 def apply_per_token_fp8_linear(
-    q: torch.Tensor, scale: torch.Tensor, linear: torch.nn.Module
+    q: torch.Tensor,
+    scale: torch.Tensor,
+    linear: torch.nn.Module,
+    *,
+    output_dtype: torch.dtype,
 ) -> torch.Tensor:
     """``linear`` on an input that is already per-token FP8: q [T, K] float8_e4m3fn and
-    scale [T, 1] fp32 (see ``per_token_fp8_linear_applies``)."""
+    scale [T, 1] fp32 (see ``per_token_fp8_linear_applies``). The FP8 input carries no
+    activation dtype, so ``output_dtype`` is the model's."""
     return apply_fp8_linear(
         q,
         linear.weight,
@@ -3768,6 +3773,7 @@ def apply_per_token_fp8_linear(
         input_scale=scale,
         cutlass_fp8_supported=linear.scheme.cutlass_fp8_supported,
         use_per_token_if_dynamic=True,
+        pre_quant_output_dtype=output_dtype,
     )
 
 
