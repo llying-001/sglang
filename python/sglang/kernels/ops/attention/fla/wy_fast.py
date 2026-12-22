@@ -41,9 +41,11 @@ def recompute_w_u_fwd_kernel(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     HEAD_MAJOR: tl.constexpr = False,
+    V_ROW_STRIDE: tl.constexpr = 0,
 ):
     # HEAD_MAJOR: heads vary fastest across the grid, so the programs running at once read
     # the same token rows ([T, H, D] puts each head's row of a chunk 4 KB apart)
+    # V_ROW_STRIDE: v's token stride when v is a view (head stride V); 0: contiguous v.
     if HEAD_MAJOR:
         i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     else:
@@ -80,7 +82,16 @@ def recompute_w_u_fwd_kernel(
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = m_t[:, None] & (o_v[None, :] < V)
-        p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+        if V_ROW_STRIDE == 0:
+            p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+        else:
+            p_v = (
+                v
+                + bos.to(tl.int64) * V_ROW_STRIDE
+                + i_h * V
+                + o_t[:, None] * V_ROW_STRIDE
+                + o_v[None, :]
+            )
         p_u = u + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_vb = (b_v * b_beta[:, None]).to(b_v.dtype)
@@ -111,7 +122,10 @@ def recompute_w_u_fwd(
     A: torch.Tensor,
     cu_seqlens: Optional[torch.LongTensor],
     chunk_indices: torch.LongTensor | None = None,
+    v_row_stride: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """v_row_stride: v is a [1, T, H, V] view with this token stride (head stride V,
+    unit inner stride) instead of a contiguous tensor."""
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]
@@ -121,7 +135,11 @@ def recompute_w_u_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     BK = 64
     BV = 64
-    u = torch.empty_like(v)
+    if v_row_stride is None:
+        u = torch.empty_like(v)
+    else:
+        assert B == 1 and v.stride(-1) == 1 and v.stride(-2) == V
+        u = v.new_empty(v.shape)
     w = k.new_empty(B, T, H, K)
     head_major = use_gfx115_kernels()
     recompute_w_u_fwd_kernel[(B * H, NT) if head_major else (NT, B * H)](
@@ -144,6 +162,7 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
+        V_ROW_STRIDE=v_row_stride or 0,
         num_warps=4,
         num_stages=3,
     )

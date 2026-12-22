@@ -381,6 +381,7 @@ def chunk_gated_delta_rule_fwd_intra(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    v_row_stride: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""
     GDN intra-chunk forward: fused kkt + solve_tril + recompute_w_u.
@@ -408,6 +409,9 @@ def chunk_gated_delta_rule_fwd_intra(
             The chunk size. Default: 64.
         chunk_indices (torch.LongTensor):
             Precomputed chunk indices. Default: `None`.
+        v_row_stride (int):
+            v's token stride when v is a `[1, T, H, V]` view (head stride V, unit
+            inner stride) instead of contiguous. Default: `None`.
 
     Returns:
         w (torch.Tensor): shape `[B, T, H, K]`
@@ -453,5 +457,6 @@ def chunk_gated_delta_rule_fwd_intra(
         g_cumsum=g,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        v_row_stride=v_row_stride,
     )
     return w, u, A

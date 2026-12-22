@@ -506,15 +506,19 @@ def chunk_gated_delta_rule_fwd_h_o(
     save_h: bool = False,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    o: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Varlen h recurrence with the chunk output fused in: returns (o, h or None).
-    o matches chunk_fwd_o(q, k, v_new, h, g, scale) for chunk size 64."""
+    o matches chunk_fwd_o(q, k, v_new, h, g, scale) for chunk size 64; it is written
+    into `o` (contiguous, u's shape and dtype) when given."""
     _, T, Hg, K = k.shape
     H, V = u.shape[-2], u.shape[-1]
     assert K == 128 and V == 128 and H % Hg == 0
     N, NT = len(cu_seqlens) - 1, len(chunk_indices)
     h = k.new_empty(1, NT, H, V, K) if save_h else None
-    o = torch.empty_like(u)
+    if o is None:
+        o = torch.empty_like(u)
+    assert o.shape == u.shape and o.dtype == u.dtype and o.is_contiguous()
     bv, num_warps, num_stages = _GFX1250_H_O_CONFIG
     chunk_gated_delta_rule_fwd_kernel_h_o[(N * H, triton.cdiv(V, bv))](
         q=q,
