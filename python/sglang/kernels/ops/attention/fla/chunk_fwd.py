@@ -452,12 +452,18 @@ def chunk_gated_delta_rule_fwd_intra_qk_kernel(
     BC: tl.constexpr,
     BK: tl.constexpr,
     V_ROW_STRIDE: tl.constexpr,
+    QK: tl.constexpr = True,
+    DOT_INV: tl.constexpr = False,
+    BW: tl.constexpr = 64,
 ):
     """chunk_gated_delta_rule_fwd_kkt_solve_kernel, recompute_w_u_fwd_kernel and
     chunk_gated_qk_kernel for one (value head, chunk) of a varlen batch, heads fastest
     across the grid. Each part is the stock kernel's code; (I + A)^{-1} goes from the
     solve to the w / u products in registers, as the bf16 tile recompute_w_u would
-    load (zero above the diagonal blocks and in the rows past the sequence)."""
+    load (zero above the diagonal blocks and in the rows past the sequence).
+    QK=False skips chunk_gated_qk (q and A_qk are not accessed); DOT_INV as in
+    chunk_gated_delta_rule_fwd_kkt_solve_kernel; BW: w / u column block (each dot still
+    reduces over the chunk's BT rows, so the values do not depend on it)."""
     i_h, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_n, i_t = (
         tl.load(chunk_indices + i_t * 2).to(tl.int32),
@@ -472,29 +478,34 @@ def chunk_gated_delta_rule_fwd_intra_qk_kernel(
     if i_t * BT >= T:
         return
 
-    # chunk_gated_qk_kernel, for value head i_h only
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
-    o_kq = tl.arange(0, K)
     o_A = tl.arange(0, BT)
-    p_qh = q + (bos.to(tl.int64) * Hg + i_h // (H // Hg)) * K
-    p_kh = k + (bos.to(tl.int64) * Hg + i_h // (H // Hg)) * K
-    b_q = tl.load(
-        p_qh + o_t[:, None] * (Hg * K) + o_kq[None, :], mask=m_t[:, None], other=0.0
-    )
-    # k^T from row loads: the same operand values as the stock transposed load
-    b_kt = tl.trans(
-        tl.load(
-            p_kh + o_t[:, None] * (Hg * K) + o_kq[None, :], mask=m_t[:, None], other=0.0
+    if QK:
+        # chunk_gated_qk_kernel, for value head i_h only
+        o_kq = tl.arange(0, K)
+        p_qh = q + (bos.to(tl.int64) * Hg + i_h // (H // Hg)) * K
+        p_kh = k + (bos.to(tl.int64) * Hg + i_h // (H // Hg)) * K
+        b_q = tl.load(
+            p_qh + o_t[:, None] * (Hg * K) + o_kq[None, :],
+            mask=m_t[:, None],
+            other=0.0,
         )
-    )
-    b_S = tl.zeros([BT, BT], dtype=tl.float32)
-    b_S += tl.dot(b_q, b_kt)
-    b_gt = tl.load(g + bos * H + i_h + o_t * H, mask=m_t, other=0.0)
-    b_S = b_S * safe_exp(b_gt[:, None] - b_gt[None, :])
-    b_S = tl.where(o_A[:, None] >= o_A[None, :], b_S, 0)
-    p_S = A_qk + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_A[None, :]
-    tl.store(p_S, b_S.to(p_S.dtype.element_ty), mask=m_t[:, None])
+        # k^T from row loads: the same operand values as the stock transposed load
+        b_kt = tl.trans(
+            tl.load(
+                p_kh + o_t[:, None] * (Hg * K) + o_kq[None, :],
+                mask=m_t[:, None],
+                other=0.0,
+            )
+        )
+        b_S = tl.zeros([BT, BT], dtype=tl.float32)
+        b_S += tl.dot(b_q, b_kt)
+        b_gt = tl.load(g + bos * H + i_h + o_t * H, mask=m_t, other=0.0)
+        b_S = b_S * safe_exp(b_gt[:, None] - b_gt[None, :])
+        b_S = tl.where(o_A[:, None] >= o_A[None, :], b_S, 0)
+        p_S = A_qk + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_A[None, :]
+        tl.store(p_S, b_S.to(p_S.dtype.element_ty), mask=m_t[:, None])
 
     # chunk_gated_delta_rule_fwd_kkt_solve_kernel steps 1-4
     i_tc0 = i_t * BT
@@ -601,34 +612,41 @@ def chunk_gated_delta_rule_fwd_intra_qk_kernel(
     b_A31 = b_A31 * b_b3[:, None]
     b_A32 = b_A32 * b_b3[:, None]
 
-    b_Ai00 = -b_A00
-    b_Ai11 = -b_A11
-    b_Ai22 = -b_A22
-    b_Ai33 = -b_A33
-    for i in range(2, min(BC, T - i_tc0)):
-        b_a00 = tl.sum(tl.where((o_i == i)[:, None], -b_A00, 0.0), 0)
-        b_a00 = tl.where(o_i < i, b_a00, 0.0)
-        b_a00 = b_a00 + tl.sum(b_a00[:, None] * b_Ai00, 0)
-        b_Ai00 = tl.where((o_i == i)[:, None], b_a00, b_Ai00)
-    for i in range(2, min(BC, T - i_tc1)):
-        b_a11 = tl.sum(tl.where((o_i == i)[:, None], -b_A11, 0.0), 0)
-        b_a11 = tl.where(o_i < i, b_a11, 0.0)
-        b_a11 = b_a11 + tl.sum(b_a11[:, None] * b_Ai11, 0)
-        b_Ai11 = tl.where((o_i == i)[:, None], b_a11, b_Ai11)
-    for i in range(2, min(BC, T - i_tc2)):
-        b_a22 = tl.sum(tl.where((o_i == i)[:, None], -b_A22, 0.0), 0)
-        b_a22 = tl.where(o_i < i, b_a22, 0.0)
-        b_a22 = b_a22 + tl.sum(b_a22[:, None] * b_Ai22, 0)
-        b_Ai22 = tl.where((o_i == i)[:, None], b_a22, b_Ai22)
-    for i in range(2, min(BC, T - i_tc3)):
-        b_a33 = tl.sum(tl.where((o_i == i)[:, None], -b_A33, 0.0), 0)
-        b_a33 = tl.where(o_i < i, b_a33, 0.0)
-        b_a33 = b_a33 + tl.sum(b_a33[:, None] * b_Ai33, 0)
-        b_Ai33 = tl.where((o_i == i)[:, None], b_a33, b_Ai33)
-    b_Ai00 += m_I
-    b_Ai11 += m_I
-    b_Ai22 += m_I
-    b_Ai33 += m_I
+    if DOT_INV:
+        tl.static_assert(BC == 16)
+        b_Ai00 = _tril_inv16(b_A00, o_i, m_I, _MERGE_DOT_PRECISION)
+        b_Ai11 = _tril_inv16(b_A11, o_i, m_I, _MERGE_DOT_PRECISION)
+        b_Ai22 = _tril_inv16(b_A22, o_i, m_I, _MERGE_DOT_PRECISION)
+        b_Ai33 = _tril_inv16(b_A33, o_i, m_I, _MERGE_DOT_PRECISION)
+    else:
+        b_Ai00 = -b_A00
+        b_Ai11 = -b_A11
+        b_Ai22 = -b_A22
+        b_Ai33 = -b_A33
+        for i in range(2, min(BC, T - i_tc0)):
+            b_a00 = tl.sum(tl.where((o_i == i)[:, None], -b_A00, 0.0), 0)
+            b_a00 = tl.where(o_i < i, b_a00, 0.0)
+            b_a00 = b_a00 + tl.sum(b_a00[:, None] * b_Ai00, 0)
+            b_Ai00 = tl.where((o_i == i)[:, None], b_a00, b_Ai00)
+        for i in range(2, min(BC, T - i_tc1)):
+            b_a11 = tl.sum(tl.where((o_i == i)[:, None], -b_A11, 0.0), 0)
+            b_a11 = tl.where(o_i < i, b_a11, 0.0)
+            b_a11 = b_a11 + tl.sum(b_a11[:, None] * b_Ai11, 0)
+            b_Ai11 = tl.where((o_i == i)[:, None], b_a11, b_Ai11)
+        for i in range(2, min(BC, T - i_tc2)):
+            b_a22 = tl.sum(tl.where((o_i == i)[:, None], -b_A22, 0.0), 0)
+            b_a22 = tl.where(o_i < i, b_a22, 0.0)
+            b_a22 = b_a22 + tl.sum(b_a22[:, None] * b_Ai22, 0)
+            b_Ai22 = tl.where((o_i == i)[:, None], b_a22, b_Ai22)
+        for i in range(2, min(BC, T - i_tc3)):
+            b_a33 = tl.sum(tl.where((o_i == i)[:, None], -b_A33, 0.0), 0)
+            b_a33 = tl.where(o_i < i, b_a33, 0.0)
+            b_a33 = b_a33 + tl.sum(b_a33[:, None] * b_Ai33, 0)
+            b_Ai33 = tl.where((o_i == i)[:, None], b_a33, b_Ai33)
+        b_Ai00 += m_I
+        b_Ai11 += m_I
+        b_Ai22 += m_I
+        b_Ai33 += m_I
 
     b_Ai10 = -tl.dot(
         tl.dot(b_Ai11, b_A10, input_precision=_MERGE_DOT_PRECISION),
@@ -687,13 +705,13 @@ def chunk_gated_delta_rule_fwd_intra_qk_kernel(
     )
     b_A = tl.where(m_t[:, None], b_A, 0.0).to(dt)
 
-    # recompute_w_u_fwd_kernel (BK = BV = 64)
+    # recompute_w_u_fwd_kernel (BK = BV = BW)
     p_beta = beta + bos * H + i_h + o_t * H
     p_g = g + (bos * H + i_h) + o_t * H
     b_beta = tl.load(p_beta, mask=m_t, other=0.0)
     b_g = tl.exp(tl.load(p_g, mask=m_t, other=0.0))
-    for i_v in range(tl.cdiv(V, 64)):
-        o_v = i_v * 64 + tl.arange(0, 64)
+    for i_v in range(tl.cdiv(V, BW)):
+        o_v = i_v * BW + tl.arange(0, BW)
         m_v = m_t[:, None] & (o_v[None, :] < V)
         if V_ROW_STRIDE == 0:
             p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
@@ -710,8 +728,8 @@ def chunk_gated_delta_rule_fwd_intra_qk_kernel(
         b_vb = (b_v * b_beta[:, None]).to(b_v.dtype)
         b_u = tl.dot(b_A, b_vb, allow_tf32=False)
         tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_v)
-    for i_k in range(tl.cdiv(K, 64)):
-        o_k = i_k * 64 + tl.arange(0, 64)
+    for i_k in range(tl.cdiv(K, BW)):
+        o_k = i_k * BW + tl.arange(0, BW)
         m_k = m_t[:, None] & (o_k[None, :] < K)
         p_k = k + o_t[:, None] * (Hg * K) + o_k[None, :]
         p_w = w + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
@@ -768,6 +786,59 @@ def chunk_gated_delta_rule_fwd_intra_qk(
         num_warps=INTRA_QK_WARPS,
     )
     return w, u, A_qk
+
+
+# launch config of chunk_gated_delta_rule_fwd_kkt_w_u (w / u column block BW): gfx1250,
+# 16K tokens, 302 VGPRs, 153 us vs 166-215 for 1 / 2 stages and BW 16 / 64, 188 at 2 warps
+KKT_W_U_WARPS = 1
+KKT_W_U_STAGES = 2
+KKT_W_U_BW = 32
+
+
+def chunk_gated_delta_rule_fwd_kkt_w_u(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.LongTensor,
+    chunk_indices: torch.LongTensor,
+    v_row_stride: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """w, u of chunk_gated_delta_rule_fwd_intra from one kernel without the A tensor, for
+    varlen [1, T, Hg, K] k and [1, T, H, V] v (contiguous, or a view with token stride
+    `v_row_stride`, head stride V and unit inner stride)."""
+    B, T, Hg, K = k.shape
+    H, V = v.shape[-2], v.shape[-1]
+    w = k.new_empty(B, T, H, K)
+    u = v.new_empty(B, T, H, V)
+    # q / A_qk are not accessed with QK=False
+    chunk_gated_delta_rule_fwd_intra_qk_kernel[(H, len(chunk_indices))](
+        k,
+        k,
+        v,
+        g,
+        beta,
+        w,
+        u,
+        w,
+        cu_seqlens,
+        chunk_indices,
+        T,
+        H=H,
+        Hg=Hg,
+        K=K,
+        V=V,
+        BT=64,
+        BC=16,
+        BK=64,
+        V_ROW_STRIDE=v_row_stride or 0,
+        QK=False,
+        DOT_INV=kkt_dot_inv(),
+        BW=KKT_W_U_BW,
+        num_warps=KKT_W_U_WARPS,
+        num_stages=KKT_W_U_STAGES,
+    )
+    return w, u
 
 
 def chunk_gated_delta_rule_fwd_intra(

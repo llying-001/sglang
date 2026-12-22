@@ -1536,6 +1536,11 @@ class Envs:
     # block recursion on fp32 dots instead of row-by-row forward substitution (~1.5x faster
     # kernel). Not bitwise: fp32 rounding differs (A's error vs an fp64 solve unchanged).
     SGLANG_ROCM_GDN_PREFILL_KKT_DOT_INV = EnvBool(False)
+    # With SGLANG_ROCM_GDN_PREFILL_FUSED_O on gfx1250: kkt_solve and recompute_w_u run as one
+    # Triton kernel (fla/chunk_fwd.py) that hands (I + A)^{-1} to the w / u products in
+    # registers: A is never written, zero-filled or re-read. Uses the
+    # SGLANG_ROCM_GDN_PREFILL_KKT_DOT_INV inverse when that is on. Bitwise-equal output.
+    SGLANG_ROCM_GDN_PREFILL_FUSED_KKT_W_U = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
