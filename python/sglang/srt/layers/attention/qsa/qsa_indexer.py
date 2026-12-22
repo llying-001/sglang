@@ -57,6 +57,9 @@ _is_gfx1250 = is_hip() and is_gfx1250_supported()
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+# SGLANG_ROCM_QSA_PREFILL_LARGE_ROW_CHUNKS. A chunk's element and byte offsets
+# must stay within the top-k's int32 row offsets and 32-bit buffer offsets.
+_QSA_PREFILL_LARGE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 
 
 def _prep_compress_enabled() -> bool:
@@ -82,7 +85,12 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
         return max(rows, 1)
     block_q = max(1, 128 // heads)
     bytes_per_row = keys * torch.float32.itemsize
-    max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
+    budget = (
+        _QSA_PREFILL_LARGE_LOGITS_BUDGET_BYTES
+        if envs.SGLANG_ROCM_QSA_PREFILL_LARGE_ROW_CHUNKS.get()
+        else _QSA_PREFILL_LOGITS_BUDGET_BYTES
+    )
+    max_padded_rows = max(block_q, budget // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
 

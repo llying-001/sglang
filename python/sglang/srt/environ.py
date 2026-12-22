@@ -434,6 +434,12 @@ class Envs:
     # selection in (about 48 us per QSA layer at 16K tokens). Same bridge
     # contents: bit-identical.
     SGLANG_ROCM_QSA_PREFILL_TOPK_INTO_BRIDGE = EnvBool(False)
+    # QSA indexer prefill: query rows are scored and selected in chunks whose
+    # logits fit 512 MiB instead of 128 MiB (16K tokens on a 96K prefix: 4672
+    # rows instead of 1152), so the scoring kernel and the FlyDSL top-k run 4x
+    # fewer, larger launches; about -8 to -16% indexer time. Rows are independent:
+    # bit-identical.
+    SGLANG_ROCM_QSA_PREFILL_LARGE_ROW_CHUNKS = EnvBool(False)
     # QSA indexer prefill scoring with request-relative logits
     # (triton_qsa_mqa_prefill_relative): 8 warps, one stage, and up to 8 key
     # tiles per program (the q tile loaded once per program) while the grid
