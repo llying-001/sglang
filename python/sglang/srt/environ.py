@@ -1395,6 +1395,19 @@ class Envs:
     # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
     # after loading. BF16 checkpoints are left alone. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
+    # GDN chunked prefill on gfx1250: run the h-recurrence kernel
+    # (fla/chunk_delta_h.py) at the tile measured fastest there instead of the
+    # SGLANG_GDN_CHUNK_H_* defaults (BV 32). Bitwise-equal output.
+    SGLANG_ROCM_GDN_CHUNK_H_TUNED = EnvBool(False)
+    # GDN chunked prefill on gfx1250: an h-recurrence kernel that loads chunk
+    # t + 1's operands during step t (fla/chunk_delta_h.py, K = 128, scalar gate).
+    # Bitwise-equal output; takes precedence over SGLANG_ROCM_GDN_CHUNK_H_TUNED.
+    SGLANG_ROCM_GDN_CHUNK_H_PREFETCH = EnvBool(False)
+    # GDN chunked prefill on gfx1250: the Triton extend with the h recurrence and
+    # chunk_fwd_o merged into one kernel (layers/attention/linear/kernels/
+    # gdn_gfx1250.py), so v_new and the per-chunk states h (unless radix tracking
+    # reads them) stay on chip. Decode and verify are unchanged.
+    SGLANG_ROCM_GDN_PREFILL_FUSED_O = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")

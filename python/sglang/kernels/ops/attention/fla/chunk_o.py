@@ -224,6 +224,85 @@ def chunk_fwd_kernel_o_grouped_three_head(
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None])
 
 
+@triton.jit(do_not_specialize=["T"])
+def chunk_gated_qk_kernel(
+    q,
+    k,
+    g,
+    A,
+    cu_seqlens,
+    chunk_indices,
+    T,
+    H: tl.constexpr,
+    Hg: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+):
+    # The intra-chunk score of chunk_fwd_kernel_o (BK = K): causal q k^T gated by
+    # exp(g_i - g_j), rounded to A's dtype, for every value head of one key head.
+    # The raw product is shared by the H // Hg value heads.
+    i_t, i_hg = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_n, i_t = (
+        tl.load(chunk_indices + i_t * 2).to(tl.int32),
+        tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+    )
+    bos, eos = (
+        tl.load(cu_seqlens + i_n).to(tl.int64),
+        tl.load(cu_seqlens + i_n + 1).to(tl.int64),
+    )
+    T = eos - bos
+    if i_t * BT >= T:
+        return
+
+    o_t = i_t * BT + tl.arange(0, BT)
+    m_t = o_t < T
+    o_k = tl.arange(0, K)
+    o_i = tl.arange(0, BT)
+    q += (bos * Hg + i_hg) * K
+    k += (bos * Hg + i_hg) * K
+    b_q = tl.load(q + o_t[:, None] * (Hg * K) + o_k[None, :], mask=m_t[:, None], other=0.0)
+    b_k = tl.load(k + o_k[:, None] + o_t[None, :] * (Hg * K), mask=m_t[None, :], other=0.0)
+    b_A0 = tl.zeros([BT, BT], dtype=tl.float32)
+    b_A0 += tl.dot(b_q, b_k)
+    for j in tl.static_range(H // Hg):
+        i_h = i_hg * (H // Hg) + j
+        b_g = tl.load(g + bos * H + i_h + o_t * H, mask=m_t, other=0.0)
+        b_A = b_A0 * safe_exp(b_g[:, None] - b_g[None, :])
+        b_A = tl.where(o_i[:, None] >= o_i[None, :], b_A, 0)
+        p_A = A + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_i[None, :]
+        tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_t[:, None])
+
+
+def chunk_gated_qk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    g: torch.Tensor,
+    cu_seqlens: torch.LongTensor,
+    chunk_indices: torch.LongTensor,
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """[1, T, H, BT] intra-chunk scores of chunk_fwd_o for varlen q / k [1, T, Hg, K]."""
+    _, T, Hg, K = q.shape
+    H = g.shape[-1]
+    A = q.new_empty(1, T, H, chunk_size)
+    chunk_gated_qk_kernel[(len(chunk_indices), Hg)](
+        q,
+        k,
+        g,
+        A,
+        cu_seqlens,
+        chunk_indices,
+        T=T,
+        H=H,
+        Hg=Hg,
+        K=K,
+        BT=chunk_size,
+        num_warps=4,
+        num_stages=1,
+    )
+    return A
+
+
 def _use_grouped_three_head(
     q: torch.Tensor,
     k: torch.Tensor,
