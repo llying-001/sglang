@@ -1318,8 +1318,8 @@ class Envs:
     # and waste a wave (1.05-1.46x per GEMM).
     SGLANG_AITER_INTREE_PREFILL_FP8_BUCKET_ROWS = EnvBool(False)
     # Also apply aiter_tuned_configs/bf16/qwen38_prefill_router.csv: opus rows for the MoE router
-    # GEMM (N 512, K 2560) at prefill M 512-16384, which has no row and runs aiter's default
-    # Triton kernel (1.4-1.7x per GEMM).
+    # GEMM (N 512, K 2560) at M 2048-16384, serving prefill M 1025-16384 by the next-power lookup;
+    # the shape has no row and runs aiter's default Triton kernel (1.4-1.7x per GEMM).
     SGLANG_AITER_INTREE_PREFILL_ROUTER_ROWS = EnvBool(False)
     # GDN in_proj (qkvz + ba) as one packed GEMM up to 256 rows instead of 64: covers
     # VERIFY at bs 17-64 on gfx1250, which otherwise runs two quants and two GEMMs.
