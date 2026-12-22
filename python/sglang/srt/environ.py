@@ -1419,6 +1419,10 @@ class Envs:
     # chunk on flags the side kernel sets. Single-sequence (small-grid) eager batches
     # only. Bitwise-equal output.
     SGLANG_ROCM_GDN_PREFILL_OVERLAP = EnvBool(False)
+    # With SGLANG_ROCM_GDN_PREFILL_FUSED_IO: the gates + chunk-local cumsum run as a Gluon
+    # kernel with one program per chunk for all heads (instead of per chunk and head).
+    # Bitwise-equal output.
+    SGLANG_ROCM_GDN_PREFILL_GLUON_GATE = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")

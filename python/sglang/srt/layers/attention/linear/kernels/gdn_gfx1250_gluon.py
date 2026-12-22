@@ -14,6 +14,7 @@ chains run over the quarters in K order), so the output is bitwise equal.
 from typing import Optional, Tuple
 
 import torch
+import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
@@ -525,6 +526,88 @@ def chunk_gdn_w_u_qk_gluon_kernel(
         # every warp's stores complete before the barrier; the release store publishes them
         gl.barrier()
         gl.atomic_store(flag_ptr + i_c * H + i_h, epoch, sem="release", scope="gpu")
+
+
+@gluon.jit
+def gdn_gate_cumsum_gluon_kernel(
+    a,
+    b,
+    A_log,
+    dt_bias,
+    g,
+    beta,
+    cu_ptr,
+    ci_ptr,
+    stride_a,
+    stride_b,
+    H: gl.constexpr,
+    HP: gl.constexpr,
+    BT: gl.constexpr,
+    SOFTPLUS_BETA: gl.constexpr,
+    THRESHOLD: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """gdn_gfx1250.gdn_gate_cumsum_kernel for one chunk and all heads: a [BT, HP] tile whose
+    token axis is spread as the stock 1-D [BT] block at 8 warps (32 lanes x 2 warps), so
+    each head's cumsum adds in the same order; the gating expressions are the stock ones."""
+    gl.static_assert(BT == 64 and NUM_WARPS % 2 == 0)
+    L: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [2, NUM_WARPS // 2], [0, 1])
+    i_c = gl.program_id(0)
+    i_n = gl.load(ci_ptr + i_c * 2).to(gl.int32)
+    i_t = gl.load(ci_ptr + i_c * 2 + 1).to(gl.int32)
+    bos = gl.load(cu_ptr + i_n).to(gl.int64)
+    T_n = gl.load(cu_ptr + i_n + 1).to(gl.int64) - bos
+    o_t = i_t * BT + gl.arange(0, BT, gl.SliceLayout(1, L))
+    o_h = gl.arange(0, HP, gl.SliceLayout(0, L))
+    m_t = o_t < T_n
+    m_h = o_h < H
+    m = m_t[:, None] & m_h[None, :]
+    row = bos + o_t
+    b_a = gl.load(a + row[:, None] * stride_a + o_h[None, :], mask=m, other=0.0)
+    b_b = gl.load(b + row[:, None] * stride_b + o_h[None, :], mask=m, other=0.0)
+    b_alog = gl.load(A_log + o_h, mask=m_h, other=0.0)
+    b_dt = gl.load(dt_bias + o_h, mask=m_h, other=0.0)
+    # _gdn_gating_values (tl.sigmoid is 1 / (1 + exp(-x)))
+    x = b_a.to(gl.float32) + b_dt.to(gl.float32)[None, :]
+    softplus_x = gl.where(
+        SOFTPLUS_BETA * x <= THRESHOLD,
+        (1 / SOFTPLUS_BETA) * gl.log(1 + gl.exp(SOFTPLUS_BETA * x)),
+        x,
+    )
+    b_g = -gl.exp(b_alog.to(gl.float32))[None, :] * softplus_x
+    b_beta = 1 / (1 + gl.exp(-b_b.to(gl.float32)))
+    p_o = row[:, None] * H + o_h[None, :]
+    gl.store(beta + p_o, b_beta.to(b.dtype.element_ty), mask=m)
+    b_g = gl.where(m_t[:, None], b_g.to(g.dtype.element_ty), 0.0)
+    gl.store(g + p_o, gl.cumsum(b_g, axis=0), mask=m)
+
+
+def gdn_gate_cumsum_gluon(A_log, a, b, dt_bias, cu_seqlens, chunk_indices):
+    """gdn_gfx1250.gdn_gate_cumsum with one program per chunk (all heads)."""
+    T, H = a.shape
+    g = torch.empty(1, T, H, dtype=torch.float32, device=a.device)
+    beta = torch.empty(1, T, H, dtype=torch.float32, device=a.device)
+    nw = 2
+    gdn_gate_cumsum_gluon_kernel[(len(chunk_indices),)](
+        a,
+        b,
+        A_log,
+        dt_bias,
+        g,
+        beta,
+        cu_seqlens,
+        chunk_indices,
+        a.stride(0),
+        b.stride(0),
+        H=H,
+        HP=triton.next_power_of_2(H),
+        BT=CHUNK_SIZE,
+        SOFTPLUS_BETA=1.0,
+        THRESHOLD=20.0,
+        NUM_WARPS=nw,
+        num_warps=nw,
+    )
+    return g, beta
 
 
 def gluon_h_o_supported(

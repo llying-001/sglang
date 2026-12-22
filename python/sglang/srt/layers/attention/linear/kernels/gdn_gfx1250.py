@@ -16,6 +16,9 @@ SGLANG_ROCM_GDN_PREFILL_OVERLAP (with GLUON_H_O): kkt_solve and then the Gluon
 recompute_w_u + q k^T kernel run on a side stream; the h+o kernel starts after kkt_solve
 and waits per chunk on the flags the side kernel publishes.
 
+SGLANG_ROCM_GDN_PREFILL_GLUON_GATE (with FUSED_IO): the gates + cumsum kernel is the Gluon
+one (one program per chunk for all heads).
+
 Decode and verify stay on the Triton kernels; batches the fused kernel does not
 cover take the stock Triton extend.
 """
@@ -322,7 +325,14 @@ def chunk_gated_delta_rule_fused_o(
         )
     else:
         q, k = qk_l2norm_strided(q, k)
-        g, beta = gdn_gate_cumsum(*gates, cu_seqlens, chunk_indices)
+        if envs.SGLANG_ROCM_GDN_PREFILL_GLUON_GATE.get():
+            from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon
+
+            g, beta = gdn_gfx1250_gluon.gdn_gate_cumsum_gluon(
+                *gates, cu_seqlens, chunk_indices
+            )
+        else:
+            g, beta = gdn_gate_cumsum(*gates, cu_seqlens, chunk_indices)
         v_row_stride = v.stride(1)
     if (
         track_state is None
