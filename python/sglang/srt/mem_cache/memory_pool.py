@@ -3460,6 +3460,23 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             )
             return
 
+        if (
+            envs.SGLANG_ENABLE_FUSED_FP8_KV_STORE.get()
+            and dcp_kv_mask is None
+            and k_scale is None
+            and v_scale is None
+            and _fp8_store_kv_applies(self, cache_k, cache_v)
+        ):
+            layer_idx = layer_id - self.start_layer
+            _fp8_store_kv(
+                cache_k,
+                cache_v,
+                self.k_buffer[layer_idx].view(self.dtype),
+                self.v_buffer[layer_idx].view(self.dtype),
+                loc,
+            )
+            return
+
         if cache_k.dtype != self.dtype:
             if k_scale is not None:
                 cache_k.div_(k_scale)
@@ -6710,6 +6727,103 @@ def masked_set_kv_buffer_kernel(
 
         value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
         tl.store(v_buffer_ptr + loc * v_buffer_stride + idx, value, mask=mask)
+
+
+@triton.jit
+def _fp8_store_kv_kernel(
+    k_ptr,
+    v_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    loc_ptr,
+    k_stride_t,
+    k_stride_h,
+    v_stride_t,
+    v_stride_h,
+    k_cache_stride,
+    v_cache_stride,
+    skip_loc,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # One token per program: its K and V rows (H heads x D) cast to the cache dtype and
+    # written to cache row `loc`. Like store_cache, a token whose loc is `skip_loc` (the
+    # reserved CUDA-graph padding slot) writes nothing.
+    t = tl.program_id(0)
+    loc = tl.load(loc_ptr + t).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < H * D
+    head = offs // D
+    col = offs % D
+    key = tl.load(k_ptr + t * k_stride_t + head * k_stride_h + col, mask=mask)
+    value = tl.load(v_ptr + t * v_stride_t + head * v_stride_h + col, mask=mask)
+    store = tl.where(loc != skip_loc, mask, False)
+    tl.store(
+        k_cache_ptr + loc * k_cache_stride + offs,
+        key.to(tl.float32).to(k_cache_ptr.dtype.element_ty),
+        mask=store,
+    )
+    tl.store(
+        v_cache_ptr + loc * v_cache_stride + offs,
+        value.to(tl.float32).to(v_cache_ptr.dtype.element_ty),
+        mask=store,
+    )
+
+
+def _fp8_store_kv_applies(pool, cache_k: torch.Tensor, cache_v: torch.Tensor) -> bool:
+    # Row-major NHD slots of one K and one V row per token, cast from bf16/fp16.
+    return (
+        (_is_hip or _is_cuda)
+        and not pool.use_hnd
+        and pool.kv_cache_layout != "vectorized_5d"
+        and type(pool)._store_kv_layer is MHATokenToKVPool._store_kv_layer
+        and pool.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        and cache_k.dtype in (torch.bfloat16, torch.float16)
+        and cache_v.dtype == cache_k.dtype
+        and cache_k.dim() == 3
+        and cache_v.shape == cache_k.shape
+        and cache_k.shape[1] * cache_k.shape[2] == pool.row_dim
+        and pool.v_row_dim == pool.row_dim
+        and cache_k.stride(2) == 1
+        and cache_v.stride(2) == 1
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _fp8_store_kv(
+    cache_k: torch.Tensor,
+    cache_v: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    loc: torch.Tensor,
+    skip_loc: int = 0,
+) -> None:
+    """Cast K / V [T, H, D] (bf16 / fp16) to the FP8 cache dtype and write row loc[t] of
+    k_cache / v_cache; loc == skip_loc (store_cache's reserved padding slot) is skipped."""
+    num_tokens, num_heads, head_dim = cache_k.shape
+    if num_tokens == 0:
+        return
+    k_cache = k_cache.view(k_cache.shape[0], -1)
+    v_cache = v_cache.view(v_cache.shape[0], -1)
+    _fp8_store_kv_kernel[(num_tokens,)](
+        cache_k,
+        cache_v,
+        k_cache,
+        v_cache,
+        loc,
+        cache_k.stride(0),
+        cache_k.stride(1),
+        cache_v.stride(0),
+        cache_v.stride(1),
+        k_cache.stride(0),
+        v_cache.stride(0),
+        skip_loc,
+        H=num_heads,
+        D=head_dim,
+        BLOCK=next_power_of_2(num_heads * head_dim),
+        num_warps=4,
+    )
 
 
 class MHATokenToKOnlyPool(KVCache):

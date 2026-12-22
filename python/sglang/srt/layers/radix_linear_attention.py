@@ -92,7 +92,12 @@ class RadixLinearAttention(nn.Module):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        norm_fusion: Optional[dict] = None,
     ) -> torch.Tensor:
+        """``norm_fusion`` (GDN target verify, SGLANG_ENABLE_GDN_REPLAYSSM_NORM_FUSION):
+        the inputs of the layer's gated RMSNorm (z, weight, eps, activation); a backend
+        that applies it returns the out_proj input as a per-token FP8 (q, scale) pair,
+        otherwise the usual output."""
         is_extend = forward_batch.forward_mode.is_extend()
         if (
             is_in_prefill_graph_scope()
@@ -148,12 +153,14 @@ class RadixLinearAttention(nn.Module):
             )
             return output
 
+        kwargs = {} if norm_fusion is None else {"norm_fusion": norm_fusion}
         return get_attn_backend().forward(
             layer=self,
             forward_batch=forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            **kwargs,
         )
 
     @eager_on_graph

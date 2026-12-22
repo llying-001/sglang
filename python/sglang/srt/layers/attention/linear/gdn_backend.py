@@ -1,5 +1,5 @@
 import time
-from typing import Optional, Tuple, Union
+from typing import NamedTuple, Optional, Tuple, Union
 
 import msgspec
 import torch
@@ -81,6 +81,15 @@ from sglang.srt.utils.device import (
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
+
+
+class GdnVerifyNormQuant(NamedTuple):
+    """GDN target-verify output as the per-token FP8 out_proj input: what forward_extend
+    returns when the layer passes ``norm_fusion`` (SGLANG_ENABLE_GDN_REPLAYSSM_NORM_FUSION)
+    and the ReplaySSM verify applies the gated RMSNorm and the FP8 quant itself."""
+
+    q: torch.Tensor  # [T, HV * V] FP8
+    scale: torch.Tensor  # [T, 1] fp32
 # Up to this many requests the Triton ReplaySSM verify is faster than the CUDA one (GB300).
 _REPLAYSSM_VERIFY_TRITON_MAX_BATCH = 8
 _use_aiter = use_aiter()
@@ -1751,6 +1760,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     retrieve_parent_token=retrieve_parent_token,
                 )
             elif use_replayssm_spec:
+                norm_fusion = kwargs.get("norm_fusion")
+                if not (
+                    norm_fusion is not None
+                    and not self._replayssm_verify_cuda
+                    and norm_fusion["z"].shape[0] == seq_len
+                    and layer.head_v_dim == norm_fusion["weight"].shape[0]
+                ):
+                    norm_fusion = None
                 core_attn_out = self._replayssm_target_verify(
                     layer=layer,
                     query=query,
@@ -1764,6 +1781,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     replay_indices=self.forward_metadata.request_units,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
+                    norm_fusion=norm_fusion,
                 )
             else:
                 # Under the lossless tuple verify the pool swaps the
@@ -2193,7 +2211,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replay_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         draft_token_num: int,
-    ) -> torch.Tensor:
+        norm_fusion: Optional[dict] = None,
+    ) -> Union[torch.Tensor, GdnVerifyNormQuant]:
         """ReplaySSM GDN spec-verify (Part B of #28511).
 
         Reconstructs the verify output for the whole draft window from the frozen
@@ -2243,6 +2262,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         ):
             return out.reshape(value.shape)
+        nq = None
+        if norm_fusion is not None:
+            nq = dict(
+                norm_fusion,
+                q=q.new_empty((seq_len, HV * V), dtype=torch.float8_e4m3fn),
+                scale=q.new_empty((seq_len, 1), dtype=torch.float32),
+            )
         gdn_replayssm_spec_decode(
             q=q,
             k=k,
@@ -2281,7 +2307,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # acceptance; the active path is therefore a single launch/layer.
             launch_mode="verify",
             num_stages=self._replayssm_verify_num_stages,
+            norm_quant=nq,
         )
+        if nq is not None:
+            return GdnVerifyNormQuant(nq["q"], nq["scale"])
         # Match the recurrent target_verify output shape (== value.shape).
         return out.reshape(value.shape)
 
