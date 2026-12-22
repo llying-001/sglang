@@ -137,6 +137,35 @@ class TestHcMixPrefillHip(CustomTestCase):
                         got.float(), ref.float(), rtol=2e-2, atol=2e-2
                     )
 
+    def test_combine_parts_branch_grid(self):
+        # 3000 rows and up, and the combine without the norm, keep the row-block grid.
+        for rows in (1, 7, 2048, 2999, 3000):
+            with self.subTest(rows=rows):
+                block = torch.randn(rows, HS, device="cuda").to(torch.bfloat16)
+                residual = (torch.randn(rows, HC * HS, device="cuda") * 3).to(
+                    torch.bfloat16
+                )
+                parts = torch.randn(HS // 64, rows, HC, device="cuda") * 0.05
+                weight = (torch.randn(HC * HS, device="cuda") * 0.1).to(torch.bfloat16)
+                ref_c, ref_n = _torch_combine_norm(
+                    block, residual, parts.sum(0), weight
+                )
+                srv_c, srv_n = hc_triton.hc_combine_parts(
+                    block, residual, parts, HC, HS, weight, EPS
+                )
+                got_c, got_n = hc_triton.hc_combine_parts(
+                    block, residual, parts, HC, HS, weight, EPS, branch_grid=True
+                )
+                only_c, _ = hc_triton.hc_combine_parts(
+                    block, residual, parts, HC, HS, branch_grid=True
+                )
+                torch.testing.assert_close(got_c, srv_c, rtol=0, atol=0)
+                torch.testing.assert_close(only_c, srv_c, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    got_n.float(), ref_n.float(), rtol=2e-2, atol=2e-2
+                )
+                torch.testing.assert_close(got_n, srv_n, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

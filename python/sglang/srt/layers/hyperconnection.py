@@ -883,6 +883,7 @@ class GatedResidual(nn.Module):
                     self.hidden_size,
                     norm_weight=next_norm.weight if fuse_norm else None,
                     eps=next_norm.variance_epsilon if fuse_norm else 0.0,
+                    branch_grid=envs.SGLANG_ROCM_HC_PREFILL_COMBINE_BRANCH.get(),
                 )
             return self.combine(block_output, residuals), None
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
