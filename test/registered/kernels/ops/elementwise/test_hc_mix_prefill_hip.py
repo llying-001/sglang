@@ -57,7 +57,7 @@ class TestHcMixPrefillHip(CustomTestCase):
         return torch.randn(rows, HC * HS, device="cuda").to(torch.bfloat16)
 
     def test_mix_prefill(self):
-        for rows in (2048, 3001):
+        for rows in (385, 1000, 2048, 3001):
             x = self._x(rows)
             ref = _torch_mix(x, self.w_down, self.w_up)
             for gluon_up in (False, True):
@@ -68,7 +68,7 @@ class TestHcMixPrefillHip(CustomTestCase):
                     torch.testing.assert_close(got.float(), ref, rtol=2e-2, atol=2e-2)
 
     def test_mix_prefill_inject(self):
-        for rows in (2048, 3001):
+        for rows in (385, 1000, 2048, 3001):
             x = self._x(rows)
             ref = _torch_mix(x, self.w_down, self.w_up)
             ref_p = _torch_parts(x, self.inject)
