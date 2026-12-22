@@ -27,6 +27,10 @@ from sglang.srt.layers.attention.qsa.mqa import (
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
 )
+from sglang.srt.layers.attention.qsa.sparse_attn import (
+    qsa_block_rows,
+    qsa_block_rows_enabled,
+)
 from sglang.srt.layers.attention.qsa.tp_shard import qsa_all_to_all
 from sglang.srt.layers.cp.utils import (
     ContextParallelStrategyKind,
@@ -52,6 +56,7 @@ _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 
 def _prep_compress_enabled() -> bool:
     return os.environ.get("SGLANG_QWEN38_OPT_QSA_INDEXER", "0") == "1"
+
 
 
 def _decode_rows_per_request(
@@ -726,6 +731,7 @@ class QSAIndexer(MultiPlatformOp):
         sequence_lengths: torch.Tensor,
         defer_expansion: bool = False,
         rows_per_request: int = 1,
+        graph_rows: bool = False,
     ) -> torch.Tensor:
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
@@ -784,6 +790,14 @@ class QSAIndexer(MultiPlatformOp):
             )
         if defer_expansion:
             return block_indices
+        if (
+            graph_rows
+            and use_fast_topk
+            and self.compress_ratio == 4
+            and self.token_topk == 4 * self.block_topk
+            and qsa_block_rows_enabled()
+        ):
+            return qsa_block_rows(block_indices)
         return expand_qsa_block_indices(
             block_indices,
             query_positions,
@@ -1008,6 +1022,7 @@ class QSAIndexer(MultiPlatformOp):
                 rows_per_request=_decode_rows_per_request(
                     forward_batch, is_target_verify, is_draft_extend, indexer_metadata
                 ),
+                graph_rows=q.is_cuda and indexer_metadata.is_cuda_graph,
             )
 
         request_ids = indexer_metadata.get_token_to_batch_idx()

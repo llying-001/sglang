@@ -2242,6 +2242,7 @@ class Qwen4ExpAttentionDecoderLayer(
             qsa_mtp_capture,
             qsa_mtp_fused_enabled,
             qsa_mtp_lookup,
+            qsa_token_rows,
         )
 
         sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
@@ -2289,7 +2290,10 @@ class Qwen4ExpAttentionDecoderLayer(
                 )
             ):
                 sparse_backend.capture_mtp_sparse_indices(
-                    topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
+                    qsa_token_rows(topk_indices, indexer_metadata.sequence_lengths),
+                    forward_batch,
+                    self.layer_id,
+                    metadata=indexer_metadata,
                 )
         return topk_indices
 
