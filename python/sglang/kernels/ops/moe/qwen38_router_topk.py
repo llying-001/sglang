@@ -358,6 +358,23 @@ def _gemm_config(m: int):
     ), grid
 
 
+@functools.lru_cache(maxsize=None)
+def _grid_fits(device_index: int, m: int) -> bool:
+    """Whether every program of the m-row launch can be resident at once, as its grid
+    barrier needs: with fewer CUs (a compute partition, CU masking, a smaller part) the
+    programs that never start would leave the others spinning forever."""
+    cfg, grid = _gemm_config(m)
+    props = torch.cuda.get_device_properties(device_index)
+    # A and B tiles of every buffer, with headroom for the shared layouts' padding.
+    lds = cfg["NUM_BUFFERS"] * (cfg["BLOCK_M"] + cfg["BLOCK_N"]) * cfg["BLOCK_K"] * 2
+    lds = lds * 17 // 16
+    per_cu = min(
+        getattr(props, "shared_memory_per_multiprocessor", 0) // lds,
+        props.max_threads_per_multi_processor // (props.warp_size * cfg["NUM_WARPS"]),
+    )
+    return grid <= props.multi_processor_count * per_cu
+
+
 def supported(x: torch.Tensor, gate_weight: torch.Tensor, shared_weight) -> bool:
     return (
         x.dim() == 2
@@ -378,7 +395,8 @@ def supported(x: torch.Tensor, gate_weight: torch.Tensor, shared_weight) -> bool
 def routing_for_block(block, hidden_states: torch.Tensor):
     """The fused routing of a Qwen2MoeSparseMoeBlock as a StandardTopKOutput, or None
     where the served routing must run (prefill rows, select_experts hooks, EP, expert
-    remapping, torch.compile piecewise graphs, unsupported layouts)."""
+    remapping, torch.compile piecewise graphs, unsupported layouts, MoE schemes that route
+    from the router logits, too few CUs for the grid barrier)."""
     from sglang.srt.layers.moe.topk import (
         StandardTopKOutput,
         is_expert_remapping_enabled,
@@ -406,11 +424,19 @@ def routing_for_block(block, hidden_states: torch.Tensor):
             and cfg.custom_routing_function is None
             and cfg.routed_scaling_factor in (None, 1.0)
             and type(gw.data) is torch.Tensor
+            # Schemes that route from the raw router logits read router_logits, which
+            # the fused routing does not return.
+            and not getattr(
+                getattr(block.experts, "scheme", None),
+                "routes_from_router_logits",
+                False,
+            )
         )
     if (
         not ok
         or not supported(hidden_states, gw, sw)
         or is_in_tc_piecewise_cuda_graph()
+        or not _grid_fits(hidden_states.get_device(), hidden_states.shape[0])
     ):
         return None
     if select_experts_hooks_enabled(cfg):
