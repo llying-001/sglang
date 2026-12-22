@@ -2311,9 +2311,19 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        alt_stream = self.alt_stream
+        if (
+            alt_stream is None
+            and self.is_qsa
+            and envs.SGLANG_ROCM_QSA_INDEXER_OVERLAP.get()
+        ):
+            from sglang.srt.runtime_context import get_stream
+
+            # Created by the first call, the eager warmup ahead of any capture.
+            alt_stream = get_stream("qsa_indexer")
         overlap_indexer = (
             self.is_qsa
-            and self.alt_stream is not None
+            and alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
             and not is_in_breakable_cuda_graph()
@@ -2324,7 +2334,7 @@ class Qwen4ExpAttentionDecoderLayer(
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
             current_stream = torch.cuda.current_stream()
-            self.alt_stream.wait_stream(current_stream)
+            alt_stream.wait_stream(current_stream)
 
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
@@ -2336,11 +2346,11 @@ class Qwen4ExpAttentionDecoderLayer(
             v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
-            with torch.cuda.stream(self.alt_stream):
+            with torch.cuda.stream(alt_stream):
                 topk_indices = self._compute_qsa_topk_indices(
                     hidden_states, positions, forward_batch
                 )
-            current_stream.wait_stream(self.alt_stream)
+            current_stream.wait_stream(alt_stream)
             # Allocated on alt_stream, consumed by attention on the current
             # stream; tell the caching allocator before alt_stream is reused.
             topk_indices.record_stream(current_stream)

@@ -390,6 +390,14 @@ class Envs:
     # QSA indexer top-k on HIP: aiter's FlyDSL radix top-k (stable: smallest
     # index among tied scores) instead of the JIT fast_topk.
     SGLANG_QSA_HIP_RADIX_TOPK = EnvBool(True)
+    # Qwen4-Exp QSA layers on ROCm, where the model has no alt stream: run the
+    # indexer of captured decode graphs on a stream of its own, concurrent with
+    # the Q/K/V projection (the overlap CUDA takes with its alt stream).
+    SGLANG_ROCM_QSA_INDEXER_OVERLAP = EnvBool(False)
+    # QSA graph decode q prep + key compression: compress on warps of its own,
+    # concurrent with the q prep and without a block barrier (qsa_indexer.cuh
+    # qsa_index_prep_compress_v2_kernel; bit-identical outputs).
+    SGLANG_ROCM_QSA_PREP_COMPRESS_V2 = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
