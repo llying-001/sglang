@@ -109,14 +109,14 @@ class _InjectLogits(NamedTuple):
 
 
 class _PrefillInject(NamedTuple):
-    """This stage's inject dots as [rows, hc_count, column blocks] fp32 partials,
+    """This stage's inject dots as [column blocks, rows, hc_count] fp32 partials,
     from the prefill mix-up kernel."""
 
     parts: torch.Tensor
 
     def tensor_split(self, sections: int) -> list["_PrefillInject"]:
         """Row slices that follow the residual through attention-TP scatter."""
-        return [_PrefillInject(p) for p in self.parts.tensor_split(sections)]
+        return [_PrefillInject(p) for p in self.parts.tensor_split(sections, dim=1)]
 
 
 class _PendingInject(NamedTuple):
@@ -975,7 +975,7 @@ class GatedResidual(nn.Module):
                     self.hidden_size,
                 )[0]
             return hc_twopass_apply_inject(
-                hyper_input, block_output, partials.parts.sum(-1), self.hc_count
+                hyper_input, block_output, partials.parts.sum(0), self.hc_count
             )
         if self._fused_hc_ok and partials is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
