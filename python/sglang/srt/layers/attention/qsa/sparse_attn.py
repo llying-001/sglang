@@ -957,6 +957,13 @@ def sparse_gqa_paged_prefill_triton(
     )
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
+    if (
+        envs.SGLANG_ROCM_QSA_SPARSE_PREFILL_CONFIG.get()
+        and torch.version.hip is not None
+        and total_q > 512
+        and not is_batch_invariant_mode_enabled()
+    ):
+        block_n, warps, stages = 32, 2, 3
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
