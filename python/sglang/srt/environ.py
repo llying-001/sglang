@@ -440,6 +440,12 @@ class Envs:
     # those few rows, and the colliding stores dominated the kernel (97 us at
     # 16K tokens). Every row anyone reads is unchanged.
     SGLANG_ROCM_QSA_INDEX_Q_PREP_SKIP_DUMP = EnvBool(False)
+    # fused_qk_gemma_rmsnorm_with_gate (qk_norm.py; the q/k gemma norm + gate
+    # split of gated attention on HIP) on gfx1250 for bf16, head_dim 256 and
+    # enough tokens: a Gluon kernel with 8 rows per CTA and 16-byte accesses
+    # instead of one row per CTA. Its sums of squares run in the old kernel's
+    # layout: bit-identical; 184 -> 57 us at 16K tokens of 24 heads.
+    SGLANG_ROCM_QK_NORM_GATE_ROWS = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

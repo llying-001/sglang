@@ -27,8 +27,20 @@ from sglang.kernels.ops.layernorm.norm import (
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_current_device_stream_fast, is_cpu, is_cuda, is_hip
+from sglang.srt.utils import (
+    get_current_device_stream_fast,
+    is_cpu,
+    is_cuda,
+    is_gfx1250_supported,
+    is_hip,
+)
 from sglang.srt.utils.custom_op import register_custom_op
+
+try:
+    from triton.experimental import gluon
+    from triton.experimental.gluon import language as gl
+except ImportError:  # Triton without Gluon
+    gluon = None
 
 if TYPE_CHECKING:
     from sglang.srt.layers.layernorm import RMSNorm
@@ -379,6 +391,101 @@ def _fused_qk_gemma_rmsnorm_gate_kernel(
         tl.store(K_out_ptr + k_out_off, k_normed, mask=mask)
 
 
+# SGLANG_ROCM_QK_NORM_GATE_ROWS: rows (heads of a token) per CTA, and the q-row
+# count from which the kernel below replaces the one-row-per-CTA kernel (24
+# heads: 256 tokens 3.5 -> 3.8 us, 384 tokens 4.2 -> 4.0 us, 16000 tokens
+# 183 -> 57 us).
+_QK_NORM_GATE_ROWS = 8
+_QK_NORM_GATE_ROWS_MIN_Q_ROWS = 9216
+
+if gluon is not None:
+
+    @gluon.jit
+    def _fused_qk_gemma_rmsnorm_gate_rows_kernel(
+        QG_ptr,
+        K_ptr,
+        Q_out_ptr,
+        K_out_ptr,
+        Gate_out_ptr,
+        QW_ptr,
+        KW_ptr,
+        qg_token_stride,
+        qg_head_stride,
+        k_token_stride,
+        k_head_stride,
+        q_rows,
+        num_heads,
+        num_kv_heads,
+        k_rows,
+        HEAD_DIM: gl.constexpr,
+        ROWS: gl.constexpr,
+        EPS: gl.constexpr,
+    ):
+        """_fused_qk_gemma_rmsnorm_gate_kernel for ROWS rows per CTA (wave32, 4
+        warps, HEAD_DIM 256, bf16). Loads, stores and the elementwise math use a
+        warp per row with 16-byte accesses; only the tile being summed moves
+        through LDS to that kernel's row layout (2 elements per thread, 4 warps
+        along the row), so the sums run in its order and every output is
+        bit-identical."""
+        wide: gl.constexpr = gl.BlockedLayout([1, 8], [1, 32], [4, 1], [1, 0])
+        served: gl.constexpr = gl.BlockedLayout([1, 2], [1, 32], [1, 4], [1, 0])
+        pid = gl.program_id(0)
+        rows = pid * ROWS + gl.arange(0, ROWS, layout=gl.SliceLayout(1, wide))
+        cols = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, wide))
+        mask = (rows < q_rows)[:, None] & (cols < HEAD_DIM)[None, :]
+        token = rows // num_heads
+        head = rows % num_heads
+        base = token.to(gl.int64) * qg_token_stride + head * qg_head_stride
+        q = gl.load(QG_ptr + base[:, None] + cols[None, :], mask=mask, other=0.0)
+        gate = gl.load(
+            QG_ptr + base[:, None] + HEAD_DIM + cols[None, :], mask=mask, other=0.0
+        )
+        q_sum = gl.convert_layout(q, served).to(gl.float32)
+        q_var = gl.sum(q_sum * q_sum, axis=1) / HEAD_DIM
+        q_scale = gl.convert_layout(
+            gl.rsqrt(q_var + EPS), gl.SliceLayout(1, wide)
+        )
+        w_q = gl.load(QW_ptr + cols).to(gl.float32)
+        q_normed = q.to(gl.float32) * q_scale[:, None] * (w_q[None, :] + 1.0)
+        out_off = rows.to(gl.int64)[:, None] * HEAD_DIM + cols[None, :]
+        gl.store(Q_out_ptr + out_off, q_normed.to(gl.bfloat16), mask=mask)
+        gl.store(Gate_out_ptr + out_off, gate, mask=mask)
+
+        # Uniform over the CTA: the conversions below synchronize it.
+        if pid * ROWS < k_rows:
+            k_mask = (rows < k_rows)[:, None] & (cols < HEAD_DIM)[None, :]
+            token_k = rows // num_kv_heads
+            head_k = rows % num_kv_heads
+            k_off = (
+                token_k.to(gl.int64)[:, None] * k_token_stride
+                + (head_k * k_head_stride)[:, None]
+                + cols[None, :]
+            )
+            k = gl.load(K_ptr + k_off, mask=k_mask, other=0.0)
+            k_sum = gl.convert_layout(k, served).to(gl.float32)
+            k_var = gl.sum(k_sum * k_sum, axis=1) / HEAD_DIM
+            k_scale = gl.convert_layout(
+                gl.rsqrt(k_var + EPS), gl.SliceLayout(1, wide)
+            )
+            w_k = gl.load(KW_ptr + cols).to(gl.float32)
+            k_normed = k.to(gl.float32) * k_scale[:, None] * (w_k[None, :] + 1.0)
+            gl.store(K_out_ptr + out_off, k_normed.to(gl.bfloat16), mask=k_mask)
+
+
+def _use_qk_norm_gate_rows(q_gate, k, head_dim, num_heads, num_kv_heads) -> bool:
+    return (
+        gluon is not None
+        and _is_hip
+        and q_gate.shape[0] * num_heads >= _QK_NORM_GATE_ROWS_MIN_Q_ROWS
+        and envs.SGLANG_ROCM_QK_NORM_GATE_ROWS.get()
+        and is_gfx1250_supported()
+        and head_dim == 256
+        and num_kv_heads <= num_heads
+        and q_gate.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+    )
+
+
 def fused_qk_gemma_rmsnorm_with_gate(
     q_gate: torch.Tensor,
     k: torch.Tensor,
@@ -403,6 +510,32 @@ def fused_qk_gemma_rmsnorm_with_gate(
     gate_out = torch.empty(q_rows, head_dim, dtype=q_gate.dtype, device=q_gate.device)
 
     if _is_hip and q_rows == 0:
+        return q_out, k_out, gate_out
+
+    if _use_qk_norm_gate_rows(q_gate, k, head_dim, num_heads, num_kv_heads):
+        _fused_qk_gemma_rmsnorm_gate_rows_kernel[
+            (triton.cdiv(q_rows, _QK_NORM_GATE_ROWS),)
+        ](
+            qg_3d,
+            k_3d,
+            q_out,
+            k_out,
+            gate_out,
+            q_weight,
+            k_weight,
+            qg_3d.stride(0),
+            qg_3d.stride(1),
+            k_3d.stride(0),
+            k_3d.stride(1),
+            q_rows,
+            num_heads,
+            num_kv_heads,
+            k_rows,
+            HEAD_DIM=head_dim,
+            ROWS=_QK_NORM_GATE_ROWS,
+            EPS=eps,
+            num_warps=4,
+        )
         return q_out, k_out, gate_out
 
     BLOCK_HD = triton.next_power_of_2(head_dim)
