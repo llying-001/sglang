@@ -1528,6 +1528,10 @@ class Envs:
     # kernel (moved ahead of kkt_solve), which writes the normalized q / k for the later
     # kernels: one pass over the raw q / k instead of two. Bitwise-equal output.
     SGLANG_ROCM_GDN_PREFILL_L2NORM_QK = EnvBool(False)
+    # GDN chunked prefill on gfx1250: kkt_solve (fla/chunk_fwd.py) also stores the zero
+    # blocks above the diagonal of A, so A is allocated without the zero-fill kernel.
+    # Bitwise-equal output.
+    SGLANG_ROCM_GDN_PREFILL_KKT_NO_FILL = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
