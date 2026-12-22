@@ -530,9 +530,7 @@ def _frontend_geometry(m: int):
         from aiter.ops.flydsl.kernels import moe_qwen38_frontend_gfx1250 as fe
     except ImportError:
         return None
-    # Past 64 rows its <= 16 workgroups write the routed rows slower than the
-    # quant kernel's full grid.
-    if m > min(fe.MAX_TOKENS, 64):
+    if m > fe.MAX_TOKENS:
         return None
     return fe.qwen38_frontend_geometry(m, dtypes.fp8)
 
