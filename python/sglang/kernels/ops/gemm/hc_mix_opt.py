@@ -423,14 +423,26 @@ _CFG = dict(
     SPB=2,
     BLOCK_N=16,
     # 32-wide N blocks halve the N blocks' re-reads of the residual tile (and the block output
-    # with the deferred combine); they lose at 1-3 rows and, with the deferred combine, at 33-48
-    # rows (171 KB of LDS per program: the grid needs a second wave).
+    # with the deferred combine); they lose at 1-3 rows. At 33-48 rows with the deferred combine
+    # they need G_Y_REG_MIN_ROWS (171 -> 129 KB of LDS per program, one wave).
     BLOCK_N_WIDE=32,
-    WIDE_ROWS=((4, 32), (DEFER_MAX_ROWS + 1, MAX_ROWS)),
+    WIDE_ROWS=((4, MAX_ROWS),),
     DOWN_BLOCK_M=16,
     DOWN_WARPS=8,
+    # Gluon kernel switches (r29/r30: each on is faster): the weights' TDM copies last with a
+    # wait for the activations first; the full row tile as one [chunk, row, column] tile (no
+    # barrier per chunk); from G_Y_REG_MIN_ROWS rows the block output in registers instead of
+    # LDS; the inject weights by a branch instead of two predicated copies; the norm weight by
+    # plain loads; the up kernel's partials in two copies instead of R / RC.
+    G_SPLIT_WAIT=True,
+    G_BATCH=True,
+    G_Y_REG_MIN_ROWS=33,
+    G_INJ_BRANCH=True,
+    G_NW_REG=True,
+    G_P2=True,
     UP_REDUCE_MAX_ROWS=8,
-    RED_BLOCK_M=16,
+    # 8 x 64 blocks: 2.4-2.8 us vs 3.0-3.2 at 16 x 64 (r28, r30).
+    RED_BLOCK_M=8,
     RED_BLOCK_R=64,
     RED_WARPS=4,
     BLOCK_J=16,
@@ -558,6 +570,8 @@ def hc_mix_opt(
             down_grid, h, y, gp, x, w_down, inject_weight if ni else w_down, norm_weight, part, ss, m, 1.0 / hc,
             k=k, hs=hs, hc=hc, r=r, ni=ni, nb_down=nb_down, np_=np_, spb=spb, pending=pending is not None,
             block_m=down_bm, block_n=block_n, bk=c["BK"], num_warps=c["G_DOWN_WARPS"],
+            split_wait=c["G_SPLIT_WAIT"], batch=c["G_BATCH"], y_reg_min_rows=c["G_Y_REG_MIN_ROWS"],
+            inj_branch=c["G_INJ_BRANCH"], nw_reg=c["G_NW_REG"],
         )
     else:
         _hcx_down_kernel[down_grid](
@@ -630,6 +644,7 @@ def hc_mix_opt(
             up_grid, part, ss, t, rstd, w_up, x, norm_weight, out, g if ni else part, m, 1.0 / hc, eps,
             hs=hs, hc=hc, r=r, ni=ni, s=s, spb=spb, np_=np_, g_col=g_col, reduce=reduce_in_up,
             block_m=up_bm, block_j=c["BLOCK_J"], rc=c["RC"], num_warps=c["G_UP_WARPS"],
+            split_wait=c["G_SPLIT_WAIT"], p2=c["G_P2"],
         )
     else:
         _hcx_up_kernel[up_grid](
