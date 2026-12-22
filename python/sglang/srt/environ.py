@@ -1378,6 +1378,10 @@ class Envs:
     # Read by aiter, same file: for more than 256 tokens, the final MoE gather-reduce as
     # one block per token covering its whole row. Bitwise-equal.
     AITER_QWEN38_PREFILL_REDUCE = EnvBool(False)
+    # Read by aiter, same file: for more than 256 tokens on base gfx1250, the MoE runs
+    # with MXFP4 activations (the checkpoint's quant scheme) instead of the FP8 that
+    # AITER_FORCE_A8W4 selects. Changes precision.
+    AITER_QWEN38_PREFILL_A4W4 = EnvBool(False)
     # Set this to 1 to stop sglang from clearing an inherited
     # ROCPROFILER_REGISTER_LIBRARY.
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
