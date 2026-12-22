@@ -30,6 +30,11 @@ h+o grid fits its CUs).
 SGLANG_ROCM_GDN_PREFILL_LAUNCH_CFG: recompute_w_u, chunk_gated_qk and (with FUSED_IO) the
 q / k l2norm at the launch configs measured fastest on gfx1250 (bitwise-equal output).
 
+SGLANG_ROCM_GDN_PREFILL_L2NORM_QK (with FUSED_IO; not with FUSED_INTRA, OVERLAP or
+QK_CU_SPLIT, which compute the q k^T their own way): the q / k l2norm and chunk_gated_qk
+run as one kernel right after the gates, writing the normalized q / k for kkt_solve,
+recompute_w_u and h+o.
+
 Decode and verify stay on the Triton kernels; batches the fused kernel does not
 cover take the stock Triton extend.
 """
@@ -52,6 +57,7 @@ from sglang.kernels.ops.attention.fla.chunk_o import chunk_gated_qk
 from sglang.kernels.ops.attention.fla.cumsum import chunk_local_cumsum
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+from sglang.kernels.ops.attention.fla.op import safe_exp
 from sglang.kernels.ops.attention.fla.utils import has_packed_slots
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import (
     _gdn_gating_values,
@@ -166,6 +172,107 @@ def qk_l2norm_strided(q: torch.Tensor, k: torch.Tensor, eps: float = 1e-6):
         num_stages=3,
     )
     return q_out, k_out
+
+
+@triton.jit(do_not_specialize=["T"])
+def qk_l2norm_gated_qk_kernel(
+    q,
+    k,
+    q_out,
+    k_out,
+    g,
+    A,
+    cu_seqlens,
+    chunk_indices,
+    stride_q,
+    stride_k,
+    eps,
+    T,
+    H: tl.constexpr,
+    HG: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+):
+    # qk_l2norm_strided_kernel for the rows of one chunk and key head (the same full-row
+    # tiles and expressions, so the same reduction per row), then chunk_gated_qk_kernel on
+    # the rounded results (the dot's operands are the values it would load).
+    i_t, i_hg = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_n, i_t = (
+        tl.load(chunk_indices + i_t * 2).to(tl.int32),
+        tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+    )
+    bos, eos = (
+        tl.load(cu_seqlens + i_n).to(tl.int64),
+        tl.load(cu_seqlens + i_n + 1).to(tl.int64),
+    )
+    T = eos - bos
+    if i_t * BT >= T:
+        return
+
+    o_t = i_t * BT + tl.arange(0, BT)
+    m_t = o_t < T
+    o_k = tl.arange(0, K)
+    o_i = tl.arange(0, BT)
+    m_x = m_t[:, None] & (o_k[None, :] < K)
+    p_y = ((bos + o_t) * HG + i_hg)[:, None] * K + o_k[None, :]
+    b_xq = tl.load(
+        q + (bos + o_t)[:, None] * stride_q + i_hg * K + o_k[None, :], mask=m_x, other=0.0
+    )
+    b_xk = tl.load(
+        k + (bos + o_t)[:, None] * stride_k + i_hg * K + o_k[None, :], mask=m_x, other=0.0
+    )
+    b_x = b_xq.to(tl.float32)
+    b_var = tl.sum(b_x * b_x, axis=1)
+    b_q = (b_x / tl.sqrt(b_var + eps)[:, None]).to(q_out.dtype.element_ty)
+    b_x = b_xk.to(tl.float32)
+    b_var = tl.sum(b_x * b_x, axis=1)
+    b_k = (b_x / tl.sqrt(b_var + eps)[:, None]).to(k_out.dtype.element_ty)
+    tl.store(q_out + p_y, b_q, mask=m_x)
+    tl.store(k_out + p_y, b_k, mask=m_x)
+
+    b_A0 = tl.zeros([BT, BT], dtype=tl.float32)
+    b_A0 += tl.dot(b_q, tl.trans(b_k))
+    for j in tl.static_range(H // HG):
+        i_h = i_hg * (H // HG) + j
+        b_g = tl.load(g + bos * H + i_h + o_t * H, mask=m_t, other=0.0)
+        b_A = b_A0 * safe_exp(b_g[:, None] - b_g[None, :])
+        b_A = tl.where(o_i[:, None] >= o_i[None, :], b_A, 0)
+        p_A = A + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_i[None, :]
+        tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_t[:, None])
+
+
+def qk_l2norm_gated_qk(
+    q, k, g, cu_seqlens, chunk_indices, eps: float = 1e-6, num_warps=16, num_stages=1
+):
+    """(l2norm_fwd(q), l2norm_fwd(k), chunk_gated_qk of those) for [1, T, HG, D] q / k views
+    with a token stride and the chunk-local cumsum g [1, T, H]. 16 warps: the program is
+    latency bound (gfx1250, 16000 tokens: 4 warps 85 us, 8 warps 78, 16 warps 74)."""
+    _, T, HG, K = q.shape
+    H = g.shape[-1]
+    q_out = q.new_empty(q.shape)
+    k_out = k.new_empty(k.shape)
+    A = q.new_empty(1, T, H, CHUNK_SIZE)
+    qk_l2norm_gated_qk_kernel[(len(chunk_indices), HG)](
+        q,
+        k,
+        q_out,
+        k_out,
+        g,
+        A,
+        cu_seqlens,
+        chunk_indices,
+        q.stride(1),
+        k.stride(1),
+        eps,
+        T,
+        H=H,
+        HG=HG,
+        K=K,
+        BT=CHUNK_SIZE,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return q_out, k_out, A
 
 
 def gdn_gate_cumsum(A_log, a, b, dt_bias, cu_seqlens, chunk_indices):
@@ -433,6 +540,14 @@ def chunk_gated_delta_rule_fused_o(
         initial_state = initial_state.contiguous()
     chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
     v_row_stride = None
+    A_qk = None
+    norm_in_qk = (
+        gates is not None
+        and envs.SGLANG_ROCM_GDN_PREFILL_L2NORM_QK.get()
+        and not envs.SGLANG_ROCM_GDN_PREFILL_FUSED_INTRA.get()
+        and not envs.SGLANG_ROCM_GDN_PREFILL_OVERLAP.get()
+        and not envs.SGLANG_ROCM_GDN_PREFILL_QK_CU_SPLIT.get()
+    )
     if gates is None:
         q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
         q = l2norm_fwd(q)
@@ -441,7 +556,8 @@ def chunk_gated_delta_rule_fused_o(
             g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
         )
     else:
-        q, k = qk_l2norm_strided(q, k)
+        if not norm_in_qk:
+            q, k = qk_l2norm_strided(q, k)
         # One Gluon program per chunk: short batches leave the GPU mostly idle (in-server
         # per layer: 2048 tokens 7.8 us vs 4.7 stock, 8192 8.0 vs 9.4, 16000 8.5 vs 33.9).
         if (
@@ -455,6 +571,8 @@ def chunk_gated_delta_rule_fused_o(
             )
         else:
             g, beta = gdn_gate_cumsum(*gates, cu_seqlens, chunk_indices)
+        if norm_in_qk:
+            q, k, A_qk = qk_l2norm_gated_qk(q, k, g, cu_seqlens, chunk_indices)
         v_row_stride = v.stride(1)
     if (
         track_state is None
@@ -492,7 +610,8 @@ def chunk_gated_delta_rule_fused_o(
             )  # fmt: skip
             if res is not None:
                 return res
-        A_qk = chunk_gated_qk(q, k, g, cu_seqlens, chunk_indices, CHUNK_SIZE)
+        if A_qk is None:
+            A_qk = chunk_gated_qk(q, k, g, cu_seqlens, chunk_indices, CHUNK_SIZE)
     if track_state is None and envs.SGLANG_ROCM_GDN_PREFILL_GLUON_H_O.get():
         from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon
 
