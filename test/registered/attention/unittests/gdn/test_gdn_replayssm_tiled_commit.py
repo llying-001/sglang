@@ -1,6 +1,7 @@
-"""Tiled GDN ReplaySSM commit: bit for bit the stock compact commit, on SM 10.x where it is
-enabled."""
+"""Tiled GDN ReplaySSM commit: bit for bit the stock compact commit, on SM 10.x and on gfx1250
+(with SGLANG_ROCM_GDN_TILED_COMMIT) where it is enabled."""
 
+import os
 import sys
 from unittest import mock
 
@@ -11,15 +12,31 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
+
+def _tiled_arch() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    if torch.version.hip is not None:
+        return (
+            torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx1250"
+        )
+    return torch.cuda.get_device_capability()[0] == 10
+
+
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.skipif(
-        not torch.cuda.is_available()
-        or torch.version.hip is not None
-        or torch.cuda.get_device_capability()[0] != 10,
-        reason="the tiled commit is enabled on SM 10.x only",
+        not _tiled_arch(),
+        reason="the tiled commit is enabled on SM 10.x and gfx1250 only",
     ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _rocm_switch():
+    with mock.patch.dict(os.environ, {"SGLANG_ROCM_GDN_TILED_COMMIT": "1"}):
+        yield
+
 
 DEVICE = "cuda"
 LAYERS, SLOTS, D, RING = 2, 12, 128, 16
@@ -147,6 +164,21 @@ def test_tiled_equals_stock(seed, residual, track, strided, heads, dtype, rows_k
     for name in stock_cur:
         assert torch.equal(tiled_cur[name], stock_cur[name]), name
     assert not torch.equal(stock, state)  # the commit did fold
+
+
+@pytest.mark.skipif(torch.version.hip is None, reason="the switch gates ROCm only")
+def test_rocm_switch_off_keeps_the_stock_commit():
+    from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn
+
+    H, HV = HEADS[1]
+    state, caches, _, _ = _case(0, residual=False, track=False, heads=HEADS[1])
+    with (
+        mock.patch.dict(os.environ, {"SGLANG_ROCM_GDN_TILED_COMMIT": "0"}),
+        mock.patch.object(gdn, "_TILED_COMMIT_MIN_PROGRAMS_PER_SM", 0),
+    ):
+        assert not gdn._use_tiled_commit(
+            state, caches["d_cache"], caches["k_cache"], H, HV, D, D, B, False
+        )
 
 
 @pytest.mark.parametrize("seed", [0, 1])

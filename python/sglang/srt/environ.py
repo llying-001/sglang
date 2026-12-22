@@ -1228,6 +1228,9 @@ class Envs:
     # GDN in_proj (qkvz + ba) as one packed GEMM up to 256 rows instead of 64: covers
     # VERIFY at bs 17-64 on gfx1250, which otherwise runs two quants and two GEMMs.
     SGLANG_ROCM_GDN_FUSED_IN_PROJ_LARGE_M = EnvBool(False)
+    # GDN ReplaySSM commit: the tiled kernel on gfx1250 too (bit for bit the stock kernel on
+    # MI455X, with and without track rows; 1.35-1.55x faster from 4 requests).
+    SGLANG_ROCM_GDN_TILED_COMMIT = EnvBool(False)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
