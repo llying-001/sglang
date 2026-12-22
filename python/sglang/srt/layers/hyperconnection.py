@@ -18,6 +18,7 @@ from sglang.kernels.ops.elementwise.hc_triton import (
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
 from sglang.kernels.ops.gemm.hc_mix_opt import DEFER_MAX_ROWS as _HCX_DEFER_MAX_ROWS
+from sglang.kernels.ops.gemm.hc_mix_opt import MAX_ROWS as _HCX_MAX_ROWS
 from sglang.kernels.ops.gemm.hc_mix_opt import hc_mix_opt, hc_mix_opt_supported
 from sglang.kernels.ops.gemm.hc_mix_twopass import (
     hc_apply_inject as hc_twopass_apply_inject,
@@ -52,6 +53,15 @@ _HIP_COMBINE_NORM_MAX_ROWS = 512
 # From here the BLAS + fused-epilogue mix beats the torch.compile one on MI355X
 # (87 vs 129 us at 4096 rows; 44 vs 39 us at 1024).
 _HIP_PREFILL_MIX_MIN_ROWS = 2048
+# With SGLANG_ROCM_HC_PREFILL_MID_ROWS on gfx1250, from past hc_mix_opt's rows. MI455X
+# site (norm + mix + combine): 38.7 vs 70.1 us at 512 rows, 71.3 vs 127.7 at 2047.
+_GFX1250_PREFILL_MIX_MIN_ROWS = _HCX_MAX_ROWS + 1
+
+
+def _prefill_mix_min_rows() -> int:
+    if envs.SGLANG_ROCM_HC_PREFILL_MID_ROWS.get() and is_gfx1250_supported():
+        return _GFX1250_PREFILL_MIX_MIN_ROWS
+    return _HIP_PREFILL_MIX_MIN_ROWS
 # Past this the unfused norm, two-pass mix and combine beat the fused two-pass
 # mix on MI455 (25 vs 29 us at 64 rows).
 _TWOPASS_FUSED_MAX_ROWS = 32
@@ -780,7 +790,7 @@ class GatedResidual(nn.Module):
             ).to(self.params_dtype)
         elif (
             _is_hip
-            and hyper_input_normed.shape[0] >= _HIP_PREFILL_MIX_MIN_ROWS
+            and hyper_input_normed.shape[0] >= _prefill_mix_min_rows()
             and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
             and hc_mix_prefill_supported(
                 hyper_input_normed,
