@@ -13,8 +13,9 @@ Replaces, bit for bit, the two kernels the served path runs after the router GEM
   reduction: the same 8-wide BF16 loads over a 4096-wide row on 8 warps, so the same
   in-thread tree, lane butterfly and cross-warp sum.
 
-One program per 8 rows on 8 warps: the 8 dot products in turn over all 8 warps, then
-one warp per row for the top-k (warp-local reductions only).
+One program per 8 rows (2 up to 1024 rows, for more programs) on 8 warps: the dot
+products in turn over all 8 warps, then one warp per row for the top-k (warp-local
+reductions only; with 2 rows the other warps repeat them).
 
 Outputs ``topk_weights`` FP32 ``[M, 11]`` and ``topk_ids`` int32 ``[M, 11]``.
 """
@@ -143,14 +144,19 @@ def supported(router_logits, x, shared_weight) -> bool:
     )
 
 
-def qwen38_topk_append(router_logits, x, shared_weight, shared_scale):
+def _rows_per_program(m: int) -> int:
+    return ROWS if m > 1024 else 2
+
+
+def qwen38_topk_append(router_logits, x, shared_weight, shared_scale, rows=None):
     """Return (topk_weights FP32 [M, 11], topk_ids int32 [M, 11]); see the module doc."""
     m = x.shape[0]
+    rows = rows or _rows_per_program(m)
     ids = torch.empty((m, TOPK + 1), dtype=torch.int32, device=x.device)
     wts = torch.empty((m, TOPK + 1), dtype=torch.float32, device=x.device)
     if m == 0:
         return wts, ids
-    _topk_append_kernel[(triton.cdiv(m, ROWS),)](
+    _topk_append_kernel[(triton.cdiv(m, rows),)](
         router_logits,
         x,
         shared_weight,
@@ -164,7 +170,7 @@ def qwen38_topk_append(router_logits, x, shared_weight, shared_scale):
         TOPK=TOPK,
         HIDDEN=HIDDEN,
         BLOCK_H=triton.next_power_of_2(HIDDEN),
-        ROWS=ROWS,
+        ROWS=rows,
         H_LAYOUT=gl.BlockedLayout([8], [32], [NUM_WARPS], [0]),
         ROW_LAYOUT=gl.BlockedLayout([1, 16], [1, 32], [NUM_WARPS, 1], [1, 0]),
         SLOT_LAYOUT=gl.BlockedLayout([1, 1], [1, 32], [NUM_WARPS, 1], [1, 0]),
