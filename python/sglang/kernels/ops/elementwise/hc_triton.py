@@ -192,12 +192,13 @@ def _hc_mix_up_branches_kernel(
     BLOCK_R: tl.constexpr,
     inject=None,
     parts=None,
-    INJ: tl.constexpr = False,
+    INJ: tl.constexpr = 0,
 ):
     """``_hc_mix_up_kernel`` with all HC branches in one [BLOCK_M, HC * BLOCK_J]
     accumulator, so each lowrank_act chunk is loaded once rather than per branch.
     With INJ, also this column block's share of the combine's inject dots:
-    parts[m, c, j_block] = sum_{b, j} x[m, b * HS + j] * inject[c, b * HS + j]."""
+    parts[j_block, m, c] = sum_{b, j} x[m, b * HS + j] * inject[c, b * HS + j]
+    (INJ 1: from the tile in registers; 2: one MMA on the tile reloaded)."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.program_id(1) * BLOCK_J + tl.arange(0, BLOCK_J)
     row_mask = rows < n_rows
@@ -226,10 +227,22 @@ def _hc_mix_up_branches_kernel(
         (tl.sum(gate * xx, axis=1) * inv_hc).to(out.dtype.element_ty),
         mask=row_mask[:, None],
     )
-    if INJ:
+    if INJ == 1:
+        p = tl.zeros([BLOCK_M, HC], tl.float32)
+        for c in tl.static_range(HC):
+            wi = tl.load(
+                inject + c * (HC * HS) + offs_c[:, None] * HS + cols[None, :]
+            ).to(tl.float32)
+            d = tl.sum(tl.sum(xx * wi[None, :, :], axis=2), axis=1)
+            p = tl.where(offs_c[None, :] == c, d[:, None], p)
+        tl.store(
+            parts + (tl.program_id(1) * n_rows + rows[:, None]) * HC + offs_c[None, :],
+            p,
+            mask=row_mask[:, None],
+        )
+    if INJ == 2:
         # The tile again as [BLOCK_M, HC * BLOCK_J] (an L2 hit) for one MMA with the
         # inject rows, padded to the 16-wide minimum N.
-        NJ: tl.constexpr = HS // BLOCK_J
         oc = tl.arange(0, 16)
         x2 = tl.load(
             x + rows[:, None] * s_x + up_rows[None, :],
@@ -243,7 +256,7 @@ def _hc_mix_up_branches_kernel(
         )
         p = tl.dot(x2, wi)
         tl.store(
-            parts + (rows[:, None] * HC + oc[None, :]) * NJ + tl.program_id(1),
+            parts + (tl.program_id(1) * n_rows + rows[:, None]) * HC + oc[None, :],
             p,
             mask=row_mask[:, None] & (oc < HC)[None, :],
         )
@@ -260,6 +273,8 @@ def _hc_combine_parts_kernel(
     n_rows,
     s_block,
     s_residual,
+    s_pj,
+    s_prow,
     s_combined,
     s_normalized,
     eps,
@@ -293,7 +308,7 @@ def _hc_combine_parts_kernel(
         ).to(tl.float32)
     for c in tl.static_range(HC):
         p = tl.load(
-            parts + (rows[:, None] * HC + c) * NJ + oj[None, :],
+            parts + oj[None, :] * s_pj + rows[:, None] * s_prow + c,
             mask=row_mask & (oj < NJ)[None, :],
             other=0.0,
         )
@@ -371,8 +386,8 @@ def hc_combine_parts_supported(
         and residual.stride(-1) == 1
         and parts.dtype == torch.float32
         and parts.ndim == 3
-        and parts.shape[:2] == (residual.shape[0], hc_count)
-        and parts.is_contiguous()
+        and parts.shape[1:] == (residual.shape[0], hc_count)
+        and parts.stride(2) == 1
     )
 
 
@@ -386,9 +401,9 @@ def hc_combine_parts(
     eps: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``GatedResidual.combine`` with the inject dots given as the mix-up
-    kernel's [rows, hc, column blocks] partials (``hc_mix_prefill(...,
-    inject_weight=...)``) and, given ``norm_weight``, the per-branch Gemma
-    RMSNorm of the result (else None)."""
+    kernel's [column blocks, rows, hc] partials (``hc_mix_prefill_inject``)
+    and, given ``norm_weight``, the per-branch Gemma RMSNorm of the result
+    (else None)."""
     rows = residual.shape[0]
     combined = torch.empty_like(residual)
     normalized = None if norm_weight is None else torch.empty_like(residual)
@@ -396,7 +411,7 @@ def hc_combine_parts(
         return combined, normalized
     cfg = _COMBINE_PARTS_CFG[norm_weight is not None]
     hs_a, hs_b = _split_pow2(hidden_size)
-    nj = parts.shape[2]
+    nj = parts.shape[0]
     out_n = combined if normalized is None else normalized
     _hc_combine_parts_kernel[(triton.cdiv(rows, cfg["BLOCK_M"]),)](
         block_output,
@@ -408,6 +423,8 @@ def hc_combine_parts(
         rows,
         block_output.stride(0),
         residual.stride(0),
+        parts.stride(0),
+        parts.stride(1),
         combined.stride(0),
         out_n.stride(0),
         eps,
@@ -450,13 +467,16 @@ def hc_mix_prefill_supported(
     )
 
 
+_MIX_UP_INJ = 2
+
+
 def _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs, inject_weight=None):
     rows, lowrank = lowrank_act.shape
     block_m, block_j = 64, 64
     parts = None
     if inject_weight is not None:
         parts = torch.empty(
-            (rows, hc, hs // block_j), dtype=torch.float32, device=x.device
+            (hs // block_j, rows, hc), dtype=torch.float32, device=x.device
         )
     _hc_mix_up_branches_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
         lowrank_act,
@@ -478,7 +498,7 @@ def _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs, inject_weight=None):
         num_warps=8,
         inject=inject_weight,
         parts=parts,
-        INJ=parts is not None,
+        INJ=0 if parts is None else _MIX_UP_INJ,
     )
     return parts
 
@@ -503,7 +523,7 @@ def hc_mix_prefill_inject(
     hs: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``hc_mix_prefill`` (gfx1250) plus the combine's inject dots per 64-column
-    block of the up kernel, [rows, hc, hs // 64] fp32, for ``hc_combine_parts``."""
+    block of the up kernel, [hs // 64, rows, hc] fp32, for ``hc_combine_parts``."""
     lowrank_act = F.silu(F.linear(x, w_down).mul_(1.0 / hc))
     out = torch.empty((x.shape[0], hs), dtype=x.dtype, device=x.device)
     parts = _hc_mix_up_gfx1250(lowrank_act, w_up, x, out, hc, hs, inject_weight)
