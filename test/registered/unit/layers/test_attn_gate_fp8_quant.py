@@ -1,13 +1,12 @@
-"""fused_sigmoid_mul with the per-token FP8 output (quant=True, and the copy attached under
-SGLANG_ENABLE_ATTN_GATE_FP8_QUANT): FP8 bytes and scales must equal the unfused
-sigmoid-mul followed by per_token_group_quant_fp8, for bf16 and FP8 attention output."""
+"""fused_sigmoid_mul with the per-token FP8 output (quant=True, and the copy attached
+inside per_token_fp8_gate_output): FP8 bytes and scales must equal the unfused sigmoid-mul
+followed by per_token_group_quant_fp8, for bf16 and FP8 attention output."""
 
 import pytest
 import torch
 
 from sglang.kernels.ops.elementwise import elementwise as ew
 from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -59,7 +58,7 @@ def test_attached_copy(t: int, fp8_attn: bool) -> None:
     inplace = not fp8_attn
     y_ref = ew.fused_sigmoid_mul(attn.clone(), gate, inplace=inplace)
     q_ref, s_ref = per_token_group_quant_fp8(y_ref, group_size=HID)
-    with envs.SGLANG_ENABLE_ATTN_GATE_FP8_QUANT.override(True):
+    with ew.per_token_fp8_gate_output():
         y = ew.fused_sigmoid_mul(attn.clone(), gate, inplace=inplace)
     assert torch.equal(y, y_ref)
     fp8 = ew.take_per_token_fp8(y)
@@ -69,9 +68,9 @@ def test_attached_copy(t: int, fp8_attn: bool) -> None:
     assert ew.take_per_token_fp8(y) is None  # taken once
 
 
-def test_inplace_call_without_the_flag_clears_a_stale_copy() -> None:
+def test_inplace_call_outside_the_request_clears_a_stale_copy() -> None:
     attn, gate = _inputs(8, False)
-    with envs.SGLANG_ENABLE_ATTN_GATE_FP8_QUANT.override(True):
+    with ew.per_token_fp8_gate_output():
         y = ew.fused_sigmoid_mul(attn, gate, inplace=True)
     assert y is attn
     ew.fused_sigmoid_mul(attn, gate, inplace=True)

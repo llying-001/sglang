@@ -1,5 +1,5 @@
-"""Fused FP8 KV write of MHATokenToKVPool.set_kv_buffer (SGLANG_ENABLE_FUSED_FP8_KV_STORE):
-the cache bytes must equal the unfused path (K / V cast with .to(fp8) + store_cache),
+"""Fused FP8 KV write of MHATokenToKVPool.set_kv_buffer (taken on gfx1250 for a plain
+float8_e4m3fn NHD cache): the cache bytes must equal the unfused path (K / V cast with .to(fp8) + store_cache),
 including store_cache's skip of the reserved CUDA-graph padding slot 0, for values inside the
 FP8 range; finite values beyond it saturate (the unfused cast gives NaN)."""
 
@@ -23,7 +23,9 @@ FP8 = torch.float8_e4m3fn
 def _kv(n: int, seed: int, scale: float = 3.0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     # K as a column slice of a wider qkv row (strided), V contiguous.
-    qkv = (torch.randn(n, 8 * DIM + 2 * ROW, device="cuda", generator=g) * scale).bfloat16()
+    qkv = (
+        torch.randn(n, 8 * DIM + 2 * ROW, device="cuda", generator=g) * scale
+    ).bfloat16()
     k = qkv[:, 8 * DIM : 8 * DIM + ROW].view(n, HEADS, DIM)
     v = qkv[:, 8 * DIM + ROW :].reshape(n, HEADS, DIM).contiguous()
     return k, v
@@ -84,13 +86,21 @@ def test_applies_only_to_plain_fp8_rows() -> None:
         _store_kv_layer = mp.MHATokenToKVPool._store_kv_layer
 
     k, v = _kv(4, 1)
-    assert mp._fp8_store_kv_applies(_Pool(), k, v)
+    loc = torch.arange(1, 5, device="cuda")
+    assert mp._fp8_store_kv_applies(_Pool(), k, v, loc) == mp._is_gfx1250
     pool = _Pool()
     pool.dtype = torch.bfloat16
-    assert not mp._fp8_store_kv_applies(pool, k, v)
+    assert not mp._fp8_store_kv_applies(pool, k, v, loc)
     pool = _Pool()
     pool.use_hnd = True
-    assert not mp._fp8_store_kv_applies(pool, k, v)
+    assert not mp._fp8_store_kv_applies(pool, k, v, loc)
+    pool = _Pool()
+    pool.dtype = torch.float8_e4m3fnuz
+    assert not mp._fp8_store_kv_applies(pool, k, v, loc)
+    # The kernel reads loc[t] at loc + t: a strided loc keeps the unfused path.
+    assert not mp._fp8_store_kv_applies(
+        _Pool(), k, v, torch.arange(1, 9, device="cuda")[::2]
+    )
 
 
 def test_out_of_range_values_saturate() -> None:

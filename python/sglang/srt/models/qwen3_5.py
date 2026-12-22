@@ -158,6 +158,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
     is_xpu,
@@ -171,6 +172,9 @@ _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
+# The GDN target verify reads q/k/v/z/b/a as strided views of the in_proj outputs on
+# gfx1250, whose ReplaySSM verify kernels were validated on such views.
+_is_gfx1250 = _is_hip and is_gfx1250_supported()
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
 # qwen4_exp shares these classes; on ROCm the FP8 allowlist also covers BF16 in_proj packing.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
@@ -1071,7 +1075,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # The contiguous split kernel copies column ranges unchanged; the verify
         # consumers (Conv1D update, ReplaySSM, gated norm) take the strided views.
         use_verify_views = (
-            envs.SGLANG_ENABLE_GDN_VERIFY_STRIDED_INPUTS.get()
+            _is_gfx1250
             and not use_fused_proj_conv
             and use_fused_contiguous_unpack
             and forward_batch.forward_mode.is_target_verify()
@@ -1136,36 +1140,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
-        use_norm_fusion = (
-            envs.SGLANG_ENABLE_GDN_REPLAYSSM_NORM_FUSION.get()
-            and use_verify_views
-            and self.norm.group_size is None
-            and self.norm.norm_before_gate
-            # The static FP8 scale bounds the gated output only for a gate <= 1.
-            and self.norm.activation == "sigmoid"
-            and per_token_fp8_linear_applies(self.out_proj)
-        )
-        attn_kwargs = {}
-        if use_norm_fusion:
-            # The ReplaySSM target verify applies the gated norm and the out_proj FP8
-            # quant itself and returns the out_proj input as a per-token FP8 (q, scale).
-            attn_kwargs["norm_fusion"] = dict(
-                z=z,
-                weight=self.norm.weight,
-                eps=self.norm.eps,
-                activation=self.norm.activation,
-            )
         attn_result = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
-            **attn_kwargs,
         )
-        if use_norm_fusion and isinstance(attn_result, tuple):
-            return apply_per_token_fp8_linear(
-                *attn_result, self.out_proj, output_dtype=z.dtype
-            )
         if use_fused_proj_conv:
             if not isinstance(attn_result, tuple) or len(attn_result) != 2:
                 raise RuntimeError(
@@ -1210,8 +1190,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return self.out_proj(fp8)[0]
 
         if (
-            envs.SGLANG_ENABLE_GDN_NORM_FP8_QUANT.get()
-            and not use_strided_prefill_z
+            not use_strided_prefill_z
             and core_attn_out.shape[0] > 0
             and core_attn_out.shape[0] % nv == 0
             and self.attn_tp_size == 1

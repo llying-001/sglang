@@ -96,6 +96,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
     is_xpu,
@@ -146,6 +147,7 @@ def _fp8_fused_prefix_valid_supported() -> bool:
 _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
+_is_gfx1250 = _is_hip and is_gfx1250_supported()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
 # the SHUFFLE 5D pool layout has no consumer kernels, so the env var is
@@ -3461,11 +3463,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             return
 
         if (
-            envs.SGLANG_ENABLE_FUSED_FP8_KV_STORE.get()
-            and dcp_kv_mask is None
+            dcp_kv_mask is None
             and k_scale is None
             and v_scale is None
-            and _fp8_store_kv_applies(self, cache_k, cache_v)
+            and _fp8_store_kv_applies(self, cache_k, cache_v, loc)
         ):
             layer_idx = layer_id - self.start_layer
             _fp8_store_kv(
@@ -6750,7 +6751,7 @@ def _fp8_store_kv_kernel(
     # One token per program: its K and V rows (H heads x D) cast to the cache dtype and
     # written to cache row `loc`. Like store_cache, a token whose loc is `skip_loc` (the
     # reserved CUDA-graph padding slot) writes nothing.
-    t = tl.program_id(0)
+    t = tl.program_id(0).to(tl.int64)
     loc = tl.load(loc_ptr + t).to(tl.int64)
     offs = tl.arange(0, BLOCK)
     mask = offs < H * D
@@ -6771,14 +6772,17 @@ def _fp8_store_kv_kernel(
     )
 
 
-def _fp8_store_kv_applies(pool, cache_k: torch.Tensor, cache_v: torch.Tensor) -> bool:
-    # Row-major NHD slots of one K and one V row per token, cast from bf16/fp16.
+def _fp8_store_kv_applies(
+    pool, cache_k: torch.Tensor, cache_v: torch.Tensor, loc: torch.Tensor
+) -> bool:
+    # Row-major NHD slots of one K and one V row per token, cast from bf16/fp16 to the
+    # float8_e4m3fn cache of gfx1250 (where the fused write was validated).
     return (
-        (_is_hip or _is_cuda)
+        _is_gfx1250
         and not pool.use_hnd
         and pool.kv_cache_layout != "vectorized_5d"
         and type(pool)._store_kv_layer is MHATokenToKVPool._store_kv_layer
-        and pool.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        and pool.dtype == torch.float8_e4m3fn
         and cache_k.dtype in (torch.bfloat16, torch.float16)
         and cache_v.dtype == cache_k.dtype
         and cache_k.dim() == 3
@@ -6787,6 +6791,10 @@ def _fp8_store_kv_applies(pool, cache_k: torch.Tensor, cache_v: torch.Tensor) ->
         and pool.v_row_dim == pool.row_dim
         and cache_k.stride(2) == 1
         and cache_v.stride(2) == 1
+        # The kernel reads loc[t] at loc + t.
+        and loc.dim() == 1
+        and loc.shape[0] == cache_k.shape[0]
+        and loc.stride(0) == 1
         and not torch.compiler.is_compiling()
     )
 

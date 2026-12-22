@@ -18,6 +18,7 @@ from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_sigmoid_mul,
+    per_token_fp8_gate_output,
     take_per_token_fp8,
 )
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
@@ -2337,14 +2338,14 @@ class Qwen4ExpAttentionDecoderLayer(
         if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
             attention_kwargs["output_gate"] = gate
             gate = None
-        attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
-        if (
-            gate is None
-            and envs.SGLANG_ENABLE_ATTN_GATE_FP8_QUANT.get()
-            and per_token_fp8_linear_applies(self.o_proj)
-        ):
-            # The attention backend gated the output; with
-            # SGLANG_ENABLE_ATTN_GATE_FP8_QUANT its gate kernel also quantized it.
+        # When the attention backend applies the gate and o_proj takes per-token FP8, its
+        # gate kernel also writes the FP8 copy of the gated output for o_proj to take.
+        fp8_gate_output = "output_gate" in attention_kwargs and (
+            per_token_fp8_linear_applies(self.o_proj)
+        )
+        with per_token_fp8_gate_output() if fp8_gate_output else nullcontext():
+            attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+        if fp8_gate_output:
             fp8 = take_per_token_fp8(attn_output)
             if fp8 is not None:
                 return apply_per_token_fp8_linear(

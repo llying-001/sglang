@@ -1,7 +1,6 @@
-"""Qwen4 MTP draft input: mtp_fused_norm_linear (SGLANG_ENABLE_QWEN4_MTP_FUSED_INPUT_PROJ)
-against an fp32 reference of the unfused sequence (two GemmaRMSNorm, fc_embedding,
-fc_hidden, broadcast add), and the embedding row gather
-(SGLANG_ENABLE_QWEN4_MTP_EMBED_GATHER) against F.embedding."""
+"""Qwen4 MTP draft input (both paths taken on gfx1250): mtp_fused_norm_linear against an
+fp32 reference of the unfused sequence (two GemmaRMSNorm, fc_embedding, fc_hidden,
+broadcast add), and the embedding row gather against F.embedding."""
 
 import pytest
 import torch

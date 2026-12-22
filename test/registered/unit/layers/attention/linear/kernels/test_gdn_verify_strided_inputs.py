@@ -1,5 +1,5 @@
-"""GDN target verify on strided views of the in_proj output
-(SGLANG_ENABLE_GDN_VERIFY_STRIDED_INPUTS): the views equal the outputs of
+"""GDN target verify on strided views of the in_proj output (taken on gfx1250): the
+views equal the outputs of
 fused_qkvzba_split_reshape_cat_contiguous, and the Conv1D update on the strided mixed_qkv
 gives the same output, conv state and intermediate windows over several verify steps."""
 
@@ -27,9 +27,12 @@ WIDTH, DRAFT, SLOTS = 4, 4, 64
 def _state(seed: int):
     g = torch.Generator(device="cuda").manual_seed(seed)
     conv_state = torch.randn(SLOTS, WIDTH - 1, QKV, device="cuda", generator=g)
-    conv_state = conv_state.bfloat16().transpose(1, 2)  # [slots, dim, 3], dim contiguous
+    # [slots, dim, 3], dim contiguous
+    conv_state = conv_state.bfloat16().transpose(1, 2)
     weight = (torch.randn(QKV, WIDTH, device="cuda", generator=g) * 0.3).bfloat16()
-    win_base = torch.zeros(SLOTS, QKV, DRAFT + WIDTH - 2, device="cuda", dtype=torch.bfloat16)
+    win_base = torch.zeros(
+        SLOTS, QKV, DRAFT + WIDTH - 2, device="cuda", dtype=torch.bfloat16
+    )
     return conv_state, weight, win_base
 
 
@@ -73,7 +76,9 @@ def test_views_and_conv_match_split(row_width: int, bs: int) -> None:
             ba = torch.randn(t, 2 * NV, device="cuda", generator=g).bfloat16()
         slots = torch.randperm(SLOTS, device="cuda", generator=g)[:bs].to(torch.int32)
         inter = torch.randperm(SLOTS, device="cuda", generator=g)[:bs].to(torch.int32)
-        mq0, z0, b0, a0 = fused_qkvzba_split_reshape_cat_contiguous(qkvz, ba, NK, NV, DK, DV)
+        mq0, z0, b0, a0 = fused_qkvzba_split_reshape_cat_contiguous(
+            qkvz, ba, NK, NV, DK, DV
+        )
         mq1, z1, b1, a1 = _gdn_verify_projection_views(qkvz, ba, NK, NV, DK, DV)
         assert torch.equal(mq0, mq1) and torch.equal(z0, z1)
         assert torch.equal(b0, b1) and torch.equal(a0, a1)

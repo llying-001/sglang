@@ -1,3 +1,7 @@
+import contextlib
+import contextvars
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -5,15 +9,31 @@ from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 _is_hip = is_hip()
-# ROCm archs whose FP8 is float8_e4m3fn (the type and the 448 bound the quant uses).
-_is_e4m3fn_rocm = _is_hip and (is_gfx95_supported() or is_gfx1250_supported())
-# fused_sigmoid_mul attaches the per-token FP8 copy of its output under this attribute
-# (SGLANG_ENABLE_ATTN_GATE_FP8_QUANT); take_per_token_fp8 removes it.
+# Inside per_token_fp8_gate_output, fused_sigmoid_mul attaches the per-token FP8 copy of
+# its output under this attribute; take_per_token_fp8 removes it.
 _PER_TOKEN_FP8_ATTR = "_sglang_per_token_fp8"
+_attach_per_token_fp8 = contextvars.ContextVar("attach_per_token_fp8", default=False)
+
+
+@functools.lru_cache(maxsize=1)
+def _is_e4m3fn_rocm() -> bool:
+    # ROCm archs whose FP8 is float8_e4m3fn (the type and the 448 bound the quant uses).
+    return _is_hip and (is_gfx95_supported() or is_gfx1250_supported())
+
+
+@contextlib.contextmanager
+def per_token_fp8_gate_output():
+    """Inside, fused_sigmoid_mul also writes the per-token FP8 copy of its BF16 output
+    and attaches it (take_per_token_fp8), for a caller whose next GEMM takes a per-token
+    FP8 input: the gated attention output feeding an FP8 o_proj."""
+    token = _attach_per_token_fp8.set(True)
+    try:
+        yield
+    finally:
+        _attach_per_token_fp8.reset(token)
 
 
 @triton.jit
@@ -120,14 +140,14 @@ def fused_sigmoid_mul(
         out = attn_output if inplace else torch.empty_like(attn_output)
     block_h = 1024 if guard_or_true(num_tokens < 1024) else 2048
     kwargs = {}
-    # SGLANG_ENABLE_ATTN_GATE_FP8_QUANT: for callers that apply the gate themselves (the
-    # QSA attention backend), also write the per-token FP8 copy of the bf16 output and
-    # attach it to the output; the gated output's FP8 o_proj then takes it
-    # (take_per_token_fp8) instead of quantizing.
+    # Inside per_token_fp8_gate_output (a caller whose attention backend applies the gate
+    # and whose o_proj takes per-token FP8), also write the per-token FP8 copy of the bf16
+    # output and attach it; the o_proj then takes it (take_per_token_fp8) instead of
+    # quantizing.
     attach = (
         not quant
-        and _is_e4m3fn_rocm
-        and envs.SGLANG_ENABLE_ATTN_GATE_FP8_QUANT.get()
+        and _attach_per_token_fp8.get()
+        and _is_e4m3fn_rocm()
         and attn_output.is_cuda
         and out.ndim == 2
         and out.dtype == torch.bfloat16

@@ -379,27 +379,6 @@ class Envs:
     SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
-    # MHATokenToKVPool.set_kv_buffer with an FP8 cache (NHD rows, no scales): the cast of
-    # K and V and the cache write in one kernel instead of two casts and a copy.
-    SGLANG_ENABLE_FUSED_FP8_KV_STORE = EnvBool(False)
-    # ROCm gfx950 / gfx1250: the attention output-gate kernel (fused_sigmoid_mul) also
-    # emits the per-token FP8 input of the o_proj GEMM, so o_proj skips its quant kernel.
-    SGLANG_ENABLE_ATTN_GATE_FP8_QUANT = EnvBool(False)
-    # Qwen4 MTP: the two pre-fc RMSNorms, fc_embedding, fc_hidden and their add in one
-    # split-K kernel.
-    SGLANG_ENABLE_QWEN4_MTP_FUSED_INPUT_PROJ = EnvBool(False)
-    # Qwen4 MTP: the draft token embedding as a row gather instead of index_select.
-    SGLANG_ENABLE_QWEN4_MTP_EMBED_GATHER = EnvBool(False)
-    # GDN target verify: Conv1D, ReplaySSM and the gated norm read q / k / v / z / b / a as
-    # strided views of the in_proj output (no split kernel).
-    SGLANG_ENABLE_GDN_VERIFY_STRIDED_INPUTS = EnvBool(False)
-    # ROCm gfx950 / gfx1250: the GDN gated RMSNorm also emits the per-token FP8 input of
-    # out_proj (no separate quant kernel).
-    SGLANG_ENABLE_GDN_NORM_FP8_QUANT = EnvBool(False)
-    # ROCm gfx950 / gfx1250: the ReplaySSM target verify applies the GDN gated RMSNorm and
-    # the out_proj FP8 quant (static scale) itself. Needs
-    # SGLANG_ENABLE_GDN_VERIFY_STRIDED_INPUTS.
-    SGLANG_ENABLE_GDN_REPLAYSSM_NORM_FUSION = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's

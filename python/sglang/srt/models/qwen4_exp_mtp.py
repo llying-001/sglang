@@ -25,10 +25,12 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_gfx1250_supported, is_hip, is_npu
+from sglang.srt.utils.async_probe import maybe_detect_oob
 
 logger = logging.getLogger(__name__)
-
+# The fused MTP input projection and the embedding row gather were validated on gfx1250.
+_is_gfx1250 = is_hip() and is_gfx1250_supported()
 
 
 @triton.jit
@@ -48,7 +50,9 @@ def _embed_rows_kernel(
     row = tl.load(ids_ptr + t).to(tl.int64)
     in_range = (row >= 0) & (row < num_rows)
     vals = tl.load(
-        weight_ptr + row * stride_w + cols, mask=tl.where(in_range, cols < H, False), other=0.0
+        weight_ptr + row * stride_w + cols,
+        mask=tl.where(in_range, cols < H, False),
+        other=0.0,
     )
     tl.store(out_ptr + t.to(tl.int64) * stride_out + cols, vals, mask=cols < H)
 
@@ -56,6 +60,7 @@ def _embed_rows_kernel(
 def _embed_rows(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     """weight[ids] as one program per row (index_select on a large table loops over the
     ids inside each thread). Rows are copied unchanged."""
+    assert ids.dim() == 1 and ids.is_contiguous() and weight.stride(1) == 1
     num, hidden = ids.numel(), weight.shape[1]
     out = torch.empty((num, hidden), dtype=weight.dtype, device=weight.device)
     if num:
@@ -148,7 +153,9 @@ def _mtp_fused_norm_linear_kernel(
         tile = pid_m * tl.num_programs(0) + pid_n
         ACC: tl.constexpr = BLOCK_M * BLOCK_N
         PART: tl.constexpr = 2 * ACC + 2 * BLOCK_M
-        acc_offs = tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+        acc_offs = (
+            tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+        )
         row_offs = tl.arange(0, BLOCK_M)
         part = ws_ptr + (tile * SPLIT_K + pid_s).to(tl.int64) * PART
         tl.store(part + acc_offs, acc_h)
@@ -385,7 +392,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
 
         self._init_linear_projections(config)
         self._init_pre_fc_norms(config)
-        if envs.SGLANG_ENABLE_QWEN4_MTP_FUSED_INPUT_PROJ.get() and torch.cuda.is_available():
+        if _is_gfx1250 and torch.cuda.is_available():
             _mtp_fused_counters(torch.device("cuda", torch.cuda.current_device()))
         return self._fuse_residual_linear_shared
 
@@ -393,7 +400,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         if (
-            envs.SGLANG_ENABLE_QWEN4_MTP_FUSED_INPUT_PROJ.get()
+            _is_gfx1250
             and input_embeds.is_cuda
             and input_embeds.dim() == 2
             and hidden_states.dim() == 2
@@ -478,16 +485,25 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             )
         if input_embeds is None:
             embed = self.model.embed_tokens
+            # What embed() computes at TP1 unquantized: F.embedding with no output cast.
             if (
-                envs.SGLANG_ENABLE_QWEN4_MTP_EMBED_GATHER.get()
+                _is_gfx1250
                 and getattr(embed, "tp_size", 1) == 1
                 and isinstance(
                     getattr(embed, "quant_method", None), UnquantizedEmbeddingMethod
                 )
+                and getattr(embed, "output_dtype", None) is None
                 and input_ids.dim() == 1
+                and input_ids.is_contiguous()
                 and embed.weight.is_cuda
                 and embed.weight.stride(1) == 1
             ):
+                maybe_detect_oob(
+                    input_ids,
+                    0,
+                    embed.num_embeddings,
+                    "VocabParallelEmbedding input id",
+                )
                 input_embeds = _embed_rows(embed.weight, input_ids)
             else:
                 input_embeds = embed(input_ids)

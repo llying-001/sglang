@@ -3731,8 +3731,8 @@ def apply_fp8_linear(
 def per_token_fp8_linear_applies(linear: torch.nn.Module) -> bool:
     """Whether a producer may hand ``linear`` its input as a per-token FP8 (q, scale)
     pair for ``apply_per_token_fp8_linear``: Quark per-channel FP8 weights with dynamic
-    per-token input, no bias, unsharded input (TP1), on the ROCm archs whose FP8 is
-    e4m3fn (gfx950, gfx1250) with aiter."""
+    per-token input, no bias, unsharded input (TP1), on gfx1250 with aiter (where the
+    producers of that input were validated)."""
     from sglang.srt.layers.quantization.quark.schemes.quark_w8a8_fp8 import QuarkW8A8Fp8
     from sglang.srt.runtime_context import get_forward
 
@@ -3740,7 +3740,7 @@ def per_token_fp8_linear_applies(linear: torch.nn.Module) -> bool:
     return (
         _is_hip
         and not _is_fp8_fnuz
-        and (_is_gfx95_supported or _is_gfx1250_supported)
+        and _is_gfx1250_supported
         and use_aiter()
         and isinstance(scheme, QuarkW8A8Fp8)
         and scheme.per_token
