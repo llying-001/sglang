@@ -392,12 +392,18 @@ class Envs:
     SGLANG_QSA_HIP_RADIX_TOPK = EnvBool(True)
     # Qwen4-Exp QSA layers on ROCm, where the model has no alt stream: run the
     # indexer of captured decode graphs on a stream of its own, concurrent with
-    # the Q/K/V projection (the overlap CUDA takes with its alt stream).
+    # the Q/K/V projection (the overlap CUDA takes with its alt stream), and
+    # capture it first: HIP graphs start a branch captured first sooner.
     SGLANG_ROCM_QSA_INDEXER_OVERLAP = EnvBool(False)
     # QSA graph decode q prep + key compression: compress on warps of its own,
     # concurrent with the q prep and without a block barrier (qsa_indexer.cuh
     # qsa_index_prep_compress_v2_kernel; bit-identical outputs).
     SGLANG_ROCM_QSA_PREP_COMPRESS_V2 = EnvBool(False)
+    # QSA chunk-prefill sparse attention (sparse_gqa_paged_prefill_triton) on
+    # ROCm: BLOCK_N 32, 2 warps, 3 stages for more than 512 query rows instead of
+    # (16, 1, 2) from the L20 table; not bit-identical (the online softmax runs
+    # over 32-token blocks).
+    SGLANG_ROCM_QSA_SPARSE_PREFILL_CONFIG = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
