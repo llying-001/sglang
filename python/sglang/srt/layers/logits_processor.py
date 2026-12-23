@@ -709,6 +709,10 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a megakernel binding that computes the target-verify
         # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
         self.verify_lm_head = None
+        # Forward modes whose logits stay in the lm_head's dtype (no FP32 copy), set before
+        # graph capture by a speculative worker whose readers convert what they load
+        # (speculative/argmax_dtype.py).
+        self.head_dtype_modes: Tuple[ForwardMode, ...] = ()
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
         self._sharded_verify_eligible = (
             _runtime_optimized_vocab_shards_enabled()
@@ -874,6 +878,8 @@ class LogitsProcessor(nn.Module):
             verify_vocab_shards = self._batch_vocab_shards(logits_metadata)
             logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
             logits_metadata.verify_vocab_shards = verify_vocab_shards
+            if logits_metadata.forward_mode in self.head_dtype_modes:
+                logits_metadata.logits_in_lm_head_dtype = True
 
         # Autotune dummy run discards this output. `is False` not `not`: None
         # means no autotune pass, which must not skip. Placed before the MIS /
@@ -1914,7 +1920,10 @@ class LogitsProcessor(nn.Module):
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
-                logits = tgemm.mm(hidden_states, lm_head.weight)
+                if out is not None and out.dtype == lm_head.weight.dtype:
+                    logits = tgemm.mm(hidden_states, lm_head.weight, out=out)
+                else:
+                    logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
                 if out is not None and out.dtype == lm_head.weight.dtype:
