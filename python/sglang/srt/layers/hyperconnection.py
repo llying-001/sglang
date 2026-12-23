@@ -881,8 +881,12 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ):
+                # The fused norm reads HC groups of HS weights.
                 fuse_norm = (
-                    next_norm is not None and next_norm.group_size == self.hidden_size
+                    next_norm is not None
+                    and next_norm.group_size == self.hidden_size
+                    and next_norm.weight.shape == (self.hc_count * self.hidden_size,)
+                    and next_norm.weight.is_contiguous()
                 )
                 return hc_combine_parts(
                     block_output,

@@ -1054,8 +1054,8 @@ def _split_r(r: int, rc: int) -> tuple[int, int]:
 
 
 def up_prefill_supported(act, w_up, x, hc: int, hs: int) -> bool:
-    """Shapes ``launch_up_prefill`` takes: TDM-aligned rows, four branches, and the w_up
-    slice plus the t / x buffers within the LDS."""
+    """Shapes ``launch_up_prefill`` takes: TDM-aligned (16-byte) bases and rows, four
+    branches, and the w_up slice plus the t / x buffers within the LDS."""
     rows, r = act.shape
     blk, rc = _UP_PREFILL_BLOCK, 64
     if hc != 4 or hs % blk or r % rc:
@@ -1076,6 +1076,9 @@ def up_prefill_supported(act, w_up, x, hc: int, hs: int) -> bool:
         and w_up.is_contiguous()
         and act.stride(0) % 8 == 0
         and x.stride(0) % 8 == 0
+        and act.data_ptr() % 16 == 0
+        and x.data_ptr() % 16 == 0
+        and w_up.data_ptr() % 16 == 0
         and act.dtype == w_up.dtype == x.dtype
     )
 
