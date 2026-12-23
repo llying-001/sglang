@@ -510,7 +510,7 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
         # reuse: the process's indices under SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, None without it
         with (
             patch.object(spec_utils, "get_exec", return_value=settings),
-            patch.object(spec_utils, "_VERIFY_TRACK_INDICES", reuse),
+            patch.object(spec_utils, "_verify_track_indices", lambda: reuse),
         ):
             spec_utils.prepare_mamba_track_for_verify(batch)
         return batch.mamba_track_indices.tolist(), batch.mamba_track_buffer_indices

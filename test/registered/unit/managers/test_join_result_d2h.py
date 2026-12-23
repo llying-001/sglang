@@ -92,8 +92,8 @@ class TestJoinResultD2H(CustomTestCase):
         self.assertIsNone(_joined_view(both[:0], both[:2]))
 
     def test_import_does_not_touch_the_gpu(self):
-        # The HTTP / tokenizer process imports managers.utils. A GPU query there would
-        # give that process a device context, and hang it on a wedged card.
+        # The HTTP server / tokenizer process imports the scheduler's modules. A GPU query
+        # there would give that process a device context, and hang it on a wedged card.
         code = """
 import torch
 from sglang.srt import environ
@@ -105,7 +105,7 @@ def query(*args):
 
 torch.cuda.get_device_properties = query
 environ._default_hip = lambda: True
-import sglang.srt.managers.tokenizer_manager
+import sglang.srt.entrypoints.http_server
 assert not queries, queries
 assert environ.envs.SGLANG_OPT_SPEC_JOIN_RESULT_D2H.get() is False and queries
 """
