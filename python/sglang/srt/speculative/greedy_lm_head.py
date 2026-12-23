@@ -14,7 +14,7 @@ from sglang.srt.utils.device import is_gfx1250_supported
 logger = logging.getLogger(__name__)
 
 
-def _head_and_processor(model: torch.nn.Module):
+def head_and_processor(model: torch.nn.Module):
     from sglang.srt.layers.logits_processor import LogitsProcessor
 
     processors = [m for m in model.modules() if isinstance(m, LogitsProcessor)]
@@ -66,8 +66,8 @@ def bind_greedy_head(
         return None
     from sglang.kernels.ops.gemm import lmhead_two_level
 
-    target_head, target_proc = _head_and_processor(target_runner.model)
-    draft_head, draft_proc = _head_and_processor(draft_runner.model)
+    target_head, target_proc = head_and_processor(target_runner.model)
+    draft_head, draft_proc = head_and_processor(draft_runner.model)
     why = None
     if not is_gfx1250_supported():
         why = "not gfx1250"

@@ -386,7 +386,8 @@ class Envs:
     # SGLANG_OPT_SPEC_RELAY_IN_PLACE, SGLANG_OPT_SMALL_FIELD_COPY_ROCM,
     # SGLANG_OPT_TRITON_FAST_LAUNCH, SGLANG_OPT_FUSED_REPLAY_METADATA,
     # SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT, SGLANG_OPT_SPEC_JOIN_RESULT_D2H,
-    # SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS, SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP.
+    # SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS, SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP,
+    # SGLANG_OPT_SPEC_ARGMAX_IN_HEAD_DTYPE.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2179,6 +2180,14 @@ class Envs:
     # draft steps; the same values. ROCm, a chain draft without rejection sampling only.
     # Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the loop.
     SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP = EnvBool(_amd_spec_step_default)
+    # A top-k-1 EAGLE/MTP draft step, draft extend and target verify return their logits
+    # in the lm_head's dtype instead of an FP32 copy: their argmax kernels convert what
+    # they load, and BF16 -> FP32 is exact, so ties and tokens are the same. A verify
+    # whose batch reads more than the argmax is converted after its forward. ROCm, TP1,
+    # no rejection sampling (speculative/argmax_dtype.py): 4 fewer launches per round at
+    # three draft steps. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores
+    # the copies.
+    SGLANG_OPT_SPEC_ARGMAX_IN_HEAD_DTYPE = EnvBool(_amd_spec_step_default)
     # Debug: every fused speculative-step path that has a stock counterpart also runs
     # the stock one on the same inputs and raises on the first difference (device
     # syncs every step; not for serving).
