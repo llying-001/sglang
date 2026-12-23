@@ -27,6 +27,10 @@ from sglang.srt.runtime_context import mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
+from sglang.srt.speculative.argmax_dtype import (
+    logits_to_fp32,
+    verify_reads_only_argmax,
+)
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
@@ -774,6 +778,8 @@ def run_eagle_verify(
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
 
+    if post_verify_graphs is not None or not verify_reads_only_argmax(batch):
+        logits_to_fp32(logits_output)
     logits, sampling_info = verify.adjust(
         logits_output, host_tree=host_tree, barrier=sampling_barrier
     )
@@ -856,6 +862,8 @@ def run_eagle_verify(
             accept_index=fused.accept_index,
         )
     else:
+        if logits is logits_output.next_token_logits:
+            logits = logits_to_fp32(logits_output)
         accept = accept_draft_tree(
             batch,
             logits,

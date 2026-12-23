@@ -69,6 +69,7 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     SpecRuntimeState,
 )
 from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
+from sglang.srt.speculative.argmax_dtype import bind_argmax_in_head_dtype
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
@@ -279,6 +280,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def _share_target_embed_and_head(self):
         self.init_token_map()
         self.init_lm_head()
+        bind_argmax_in_head_dtype(
+            target_runner=self.target_worker.model_runner,
+            draft_runner=self.draft_runner,
+            topk=self.topk,
+        )
         self.target_embed_and_head_shared = True
 
     def alloc_memory_pool(
