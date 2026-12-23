@@ -6,6 +6,7 @@ from typing import Callable, List, Optional
 import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
+from sglang.kernels.ops.speculative.draft_chain import draft_chain_postprocess
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -886,6 +887,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
+    def can_use_static_draft_loop(self, max_bs: int) -> bool:
+        """Whether every captured `draft_forward` takes the direct top-k-1 chain
+        that `DraftLoopBuffers` serves: no rejection sampling, no reduced draft
+        vocabulary, at least one draft forward."""
+        return (
+            envs.SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP.get()
+            and _is_hip
+            and self.topk == 1
+            and self.speculative_num_steps >= 2
+            and self.hot_token_id is None
+            and not get_spec().speculative_use_rejection_sampling
+            and max_bs <= self._topk1_parents_prealloc.shape[0]
+        )
+
     def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
@@ -904,12 +919,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if self.hot_token_id is not None:
             topk_index = self.hot_token_id[topk_index]
 
-        out_cache_loc = per_step_draft_out_cache_loc(
-            out_cache_loc,
-            forward_batch.batch_size,
-            self.topk,
-            self.speculative_num_steps,
-        )
+        # SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP: the graph runner staged the per-step
+        # write slots and the first draft-token column (can_use_static_draft_loop).
+        loop = forward_batch.draft_loop_buffers
+        if loop is not None:
+            out_cache_loc = loop.step_cache_locs
+        else:
+            out_cache_loc = per_step_draft_out_cache_loc(
+                out_cache_loc,
+                forward_batch.batch_size,
+                self.topk,
+                self.speculative_num_steps,
+            )
 
         # Return values
         score_list: List[torch.Tensor] = []
@@ -930,7 +951,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # every subsequent column. Other topk=1 paths retain the token list and
         # assemble it with one final cat instead of launching a copy per step.
         draft_tokens_topk1 = None
-        if (
+        if loop is not None:
+            assert topk1_chain_fits and not needs_draft_probs
+            draft_tokens_topk1 = loop.draft_tokens
+        elif (
             topk1_chain_fits
             and (_is_cuda or _is_hip)
             and self.hot_token_id is None
@@ -1032,6 +1056,22 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             draft_tokens_topk1,
                             i + 1,
                             mrope,
+                        )
+                    elif loop is not None:
+                        # The last step also rewinds the positions, which the
+                        # runner's loop does after the stock one.
+                        is_last = i == self.speculative_num_steps - 2
+                        if self.draft_runner.model_config.model_is_mrope:
+                            mrope = forward_batch.mrope_positions
+                        topk_p, topk_index = draft_chain_postprocess(
+                            logits_output.next_token_logits,
+                            forward_batch.positions,
+                            draft_tokens_topk1,
+                            i + 1,
+                            mrope=mrope,
+                            position_delta=(
+                                2 - self.speculative_num_steps if is_last else 1
+                            ),
                         )
                     elif _is_cuda or _is_hip:
                         topk_p, topk_index = draft_topk1_postprocess(
