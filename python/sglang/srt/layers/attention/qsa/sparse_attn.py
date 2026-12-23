@@ -912,6 +912,26 @@ def _resolve_prefill_slots(
     tl.store(slots + row * ss_m + cols, slot, mask=cols < topk)
 
 
+@functools.lru_cache(maxsize=None)
+def _sparse_prefill_tdm_module():
+    try:
+        from sglang.srt.layers.attention.qsa import sparse_prefill_tdm
+    except ImportError:  # Triton without Gluon's gfx1250 (cdna5) ops
+        return None
+    return sparse_prefill_tdm
+
+
+def _use_sparse_prefill_tdm(q, k_cache, v_cache, out, slots) -> bool:
+    # Above 512 rows the gfx1250 tile is BLOCK_N 32, whose result the TDM kernel
+    # reproduces bit for bit; smaller batches keep the table's tiles.
+    if not _is_gfx1250() or q.shape[0] <= 512 or is_batch_invariant_mode_enabled():
+        return False
+    tdm = _sparse_prefill_tdm_module()
+    return tdm is not None and tdm.sparse_prefill_tdm_supported(
+        q, k_cache, v_cache, out, slots
+    )
+
+
 def sparse_gqa_paged_prefill_triton(
     q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
 ):
@@ -955,6 +975,10 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
     )
+    if _use_sparse_prefill_tdm(q, k_cache, v_cache, out, slots):
+        return _sparse_prefill_tdm_module().sparse_prefill_tdm(
+            q, k_cache, v_cache, out, slots, cu_q, kv_lens, scale, max_q=max_q
+        )
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
