@@ -13,21 +13,10 @@ from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils.device import is_hip
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.logits_processor import (
-        LogitsProcessor,
-        LogitsProcessorOutput,
-    )
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 logger = logging.getLogger(__name__)
-
-
-def _logits_processor(model: torch.nn.Module) -> Optional[LogitsProcessor]:
-    """The model's LogitsProcessor, None unless it has exactly one."""
-    from sglang.srt.layers.logits_processor import LogitsProcessor
-
-    found = [m for m in model.modules() if isinstance(m, LogitsProcessor)]
-    return found[0] if len(found) == 1 else None
 
 
 def bind_argmax_in_head_dtype(
@@ -35,9 +24,11 @@ def bind_argmax_in_head_dtype(
 ) -> None:
     """Let both LogitsProcessors skip the FP32 copy on the steps whose argmax kernels
     (draft_chain_postprocess, draft_topk1_*, chain_greedy_verify) convert what they load.
-    Call it before graph capture."""
+    Call it before graph capture, after ``bind_greedy_head``."""
     if not envs.SGLANG_OPT_SPEC_ARGMAX_IN_HEAD_DTYPE.get():
         return
+    from sglang.srt.speculative.greedy_lm_head import head_and_processor
+
     if (
         not is_hip()
         or topk != 1
@@ -48,12 +39,18 @@ def bind_argmax_in_head_dtype(
         or draft_runner.canary_manager is not None
     ):
         return
-    target = _logits_processor(target_runner.model)
-    draft = _logits_processor(draft_runner.model)
+    _, target = head_and_processor(target_runner.model)
+    _, draft = head_and_processor(draft_runner.model)
     if draft is not None:
         # The draft's prefill (EXTEND) takes a softmax and keeps FP32.
         draft.head_dtype_modes = (ForwardMode.DECODE, ForwardMode.DRAFT_EXTEND_V2)
-    if target is not None and envs.SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY.get():
+    # With the two-precision head an argmax-only verify has its own graph, whose output
+    # is FP32 already; the other graph serves the batches that need FP32.
+    if (
+        target is not None
+        and target.greedy_head is None
+        and envs.SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY.get()
+    ):
         target.head_dtype_modes = (ForwardMode.TARGET_VERIFY,)
     logger.info(
         "Speculative argmax reads the lm_head dtype: draft %s, verify %s.",

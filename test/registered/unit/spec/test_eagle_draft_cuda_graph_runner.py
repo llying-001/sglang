@@ -22,6 +22,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling import sampling_params_pool as sp_pool
@@ -288,7 +289,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                     if guarded
                     else None
                 )
-                out = SimpleNamespace(
+                out = LogitsProcessorOutput(
                     next_token_logits=torch.zeros((2, 4)),
                     hidden_states=torch.zeros((2, 2)),
                 )

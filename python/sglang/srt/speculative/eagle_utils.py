@@ -904,6 +904,8 @@ def _tree_accept(
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
     )
+    if not greedy:
+        logits_output.require_full_logits("a sampled verify")
     sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
         uno_target_max_top_k,
         sampling_info,

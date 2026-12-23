@@ -109,6 +109,7 @@ from sglang.srt.speculative.eagle_worker_common import (
     prepare_for_draft_extend,
     run_eagle_verify,
 )
+from sglang.srt.speculative.greedy_lm_head import GreedyHeadBinding, bind_greedy_head
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
@@ -195,6 +196,8 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 class EagleDraftWorker(EagleDraftWorkerBase):
     # A class default: StandaloneDraftWorker skips this __init__.
     draft_lm_head_nvfp4: bool = False
+    # The FP8 scan copy of the lm_head that both models use, None when off.
+    greedy_head: Optional[GreedyHeadBinding] = None
 
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
@@ -280,6 +283,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def _share_target_embed_and_head(self):
         self.init_token_map()
         self.init_lm_head()
+        self._maybe_build_greedy_head()
         bind_argmax_in_head_dtype(
             target_runner=self.target_worker.model_runner,
             draft_runner=self.draft_runner,
@@ -482,10 +486,24 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         self.draft_lm_head_nvfp4 = True
 
-    def refresh_weight_copies(self) -> None:
-        """Re-derive the draft's NVFP4 lm_head from the target's current head."""
+    def _maybe_build_greedy_head(self):
+        """Give the target and the draft one FP8 copy of their shared BF16 lm_head (gfx1250)."""
+        self.greedy_head = bind_greedy_head(
+            target_runner=self.target_worker.model_runner,
+            draft_runner=self.draft_runner,
+            topk=self.topk,
+            hot_token_id=self.hot_token_id,
+        )
+
+    def invalidate_weight_copies(self) -> None:
+        if self.greedy_head is not None:
+            self.greedy_head.invalidate()
+
+    def refresh_weight_copies(self) -> Optional[str]:
+        """Re-derive the copies of the target's current head: greedy scan, draft NVFP4."""
+        note = self.greedy_head.refresh() if self.greedy_head is not None else None
         if not self.draft_lm_head_nvfp4:
-            return
+            return note
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
             refresh_draft_lm_head_from_target,
         )
@@ -495,6 +513,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             target_model=self.target_worker.model_runner.model,
             hot_token_id=self.hot_token_id,
         )
+        return note
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -1042,6 +1061,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
+                if needs_draft_probs or self.topk != 1:
+                    logits_output.require_full_logits("a draft's sampling")
                 if needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
@@ -1415,6 +1436,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
+        logits_output.require_full_logits("the draft's prefill")
         if use_rejection_sampling:
             probs, topk_p, topk_index = sample_draft_proposal(
                 logits_output.next_token_logits,
@@ -1605,6 +1627,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
+            if get_spec().speculative_use_rejection_sampling or self.topk != 1:
+                draft_logits_output.require_full_logits("a draft's sampling")
             if get_spec().speculative_use_rejection_sampling:
                 return sample_draft_proposal(
                     draft_logits_output.next_token_logits,
@@ -1769,9 +1793,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
             or self._draft_worker.draft_runner.attn_backend,
         )
 
-    def refresh_weight_copies(self) -> None:
+    def invalidate_weight_copies(self) -> None:
         if self._draft_worker is not None:
-            self._draft_worker.refresh_weight_copies()
+            self._draft_worker.invalidate_weight_copies()
+
+    def refresh_weight_copies(self) -> Optional[str]:
+        if self._draft_worker is None:
+            return None
+        return self._draft_worker.refresh_weight_copies()
 
     def init_attention_backends(self):
         super().init_attention_backends()

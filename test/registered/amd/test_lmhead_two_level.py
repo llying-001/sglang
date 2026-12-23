@@ -1,9 +1,10 @@
-"""Two-precision greedy LM head: the row filter never drops the argmax, also while the copy is being rebuilt; on
-gfx1250 its values are the BF16 head's. Without a GPU the kernels run in Triton's
+"""Two-precision greedy LM head: the row filter never drops the argmax, also while the copy is being rebuilt; nothing
+but an argmax reads its logits; on gfx1250 its values are the BF16 head's. Without a GPU the kernels run in Triton's
 interpreter, whose accumulation order is not the hardware's: it checks indexing, masks and the bound, not the bits."""
 
 import os
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -286,6 +287,358 @@ class TestRebuild(unittest.TestCase):
                     with self.subTest(seed=seed, case=name, done=done):
                         self.assertTrue(bool(keep[:, done:].all()))
                         self.assertTrue(torch.equal(got.argmax(1), full.argmax(1)))
+
+
+def _borrow(cls, methods, **fields):
+    """An object with ``fields`` and these methods of ``cls``."""
+    obj = SimpleNamespace(**fields)
+    for name in methods:
+        setattr(obj, name, getattr(cls, name).__get__(obj))
+    return obj
+
+
+class TestBinding(unittest.TestCase):
+    """From the first write of a weight update until the copy is rebuilt the path is off,
+    captured graphs included."""
+
+    def _bound(self):
+        from sglang.srt.speculative import greedy_lm_head as g
+
+        w = _bf(torch.randn(256, K, generator=torch.Generator().manual_seed(0)))
+        lm_head = SimpleNamespace(weight=torch.nn.Parameter(w, requires_grad=False))
+        head = t2.build(w)
+        procs = [
+            SimpleNamespace(greedy_head=head, verify_lm_head=None) for _ in range(2)
+        ]
+        binding = g.GreedyHeadBinding(head, tuple((lm_head, p) for p in procs))
+        patcher = mock.patch.object(g, "_unsupported", lambda *_: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return g, binding, lm_head
+
+    def _worker(self, binding):
+        """The scheduler's draft worker, as far as weight updates call it."""
+        from sglang.srt.speculative import eagle_worker_v2 as v2
+
+        updates = ("invalidate_weight_copies", "refresh_weight_copies")
+        draft = _borrow(
+            v2.EagleDraftWorker, updates, greedy_head=binding, draft_lm_head_nvfp4=False
+        )
+        return _borrow(v2.EAGLEWorkerV2, updates, _draft_worker=draft)
+
+    def _draft_graphs(self, binding):
+        """Both draft graph runners, captured with the binding's copy; whether each may replay."""
+        from sglang.srt.speculative import (
+            eagle_draft_cuda_graph_runner,
+            eagle_draft_extend_cuda_graph_runner,
+        )
+
+        runners = [
+            _borrow(
+                cls,
+                ("can_run_graph",),
+                _captured_greedy_head=binding.head,
+                require_mlp_tp_gather=False,
+                require_mlp_sync=False,
+                disable_padding=False,
+                max_bs=8,
+            )
+            for cls in (
+                eagle_draft_cuda_graph_runner.EAGLEDraftCudaGraphRunner,
+                eagle_draft_extend_cuda_graph_runner.EAGLEDraftExtendCudaGraphRunner,
+            )
+        ]
+        batch = SimpleNamespace(spec_info=None, batch_size=2, seq_lens=torch.ones(2))
+        return lambda: [runner.can_run_graph(batch) for runner in runners]
+
+    def test_update(self):
+        _, binding, lm_head = self._bound()
+        worker, graphs = self._worker(binding), self._draft_graphs(binding)
+        self.assertEqual(graphs(), [True, True])
+        worker.invalidate_weight_copies()
+        lm_head.weight.mul_(3)
+        self.assertTrue(binding.head.stale)
+        self.assertEqual(graphs(), [False, False])
+        self.assertIsNone(worker.refresh_weight_copies())
+        self.assertTrue(torch.equal(binding.head.err, t2.build(lm_head.weight).err))
+        self.assertFalse(binding.head.stale)
+        self.assertEqual(graphs(), [True, True])
+
+    def test_failed_rebuild(self):
+        """The path stays off and the reply says so, until an update does rebuild the copy."""
+        g, binding, lm_head = self._bound()
+        worker, graphs = self._worker(binding), self._draft_graphs(binding)
+        worker.invalidate_weight_copies()
+        lm_head.weight.mul_(3)
+        with (
+            mock.patch.object(t2, "rebuild_", side_effect=torch.OutOfMemoryError("x")),
+            self.assertLogs(g.logger, "ERROR"),
+        ):
+            note = worker.refresh_weight_copies()
+        self.assertIn("could not be rebuilt (OutOfMemoryError", note)
+        self.assertTrue(binding.head.stale)
+        self.assertEqual(graphs(), [False, False])
+        self.assertIsNone(worker.refresh_weight_copies())
+        self.assertTrue(torch.equal(binding.head.err, t2.build(lm_head.weight).err))
+        self.assertEqual(graphs(), [True, True])
+
+    def test_no_copy(self):
+        worker = self._worker(None)
+        worker.invalidate_weight_copies()
+        self.assertIsNone(worker.refresh_weight_copies())
+        worker._draft_worker = None
+        worker.invalidate_weight_copies()
+        self.assertIsNone(worker.refresh_weight_copies())
+
+    def test_head_no_longer_shared(self):
+        g, binding, _ = self._bound()
+        other = SimpleNamespace(weight=binding.models[0][0].weight.clone())
+        binding.models = (binding.models[0], (other, binding.models[1][1]))
+        with self.assertLogs(g.logger, "ERROR"):
+            self.assertIn("off", binding.refresh())
+        self.assertTrue(binding.head.stale)
+
+
+class TestMarker(unittest.TestCase):
+    """Logits with ruled out columns are marked, and only an argmax takes them."""
+
+    def _forward(
+        self, *, rows=4, buffer_dtype=torch.float32, verify_lm_head=None, stale=False
+    ):
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.model_executor.forward_mode import (
+            CaptureHiddenMode,
+            ForwardMode,
+        )
+        from sglang.test.test_utils import published_topology
+
+        gen = torch.Generator().manual_seed(0)
+        w = _bf(torch.randn(256, K, generator=gen))
+        lm_head = torch.nn.Linear(K, 256, bias=False).requires_grad_(False)
+        lm_head.weight = torch.nn.Parameter(w, requires_grad=False)
+        ids = torch.zeros(rows, dtype=torch.int64)
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=rows,
+            input_ids=ids,
+            req_pool_indices=ids,
+            seq_lens=ids + 1,
+            out_cache_loc=ids,
+            seq_lens_sum=rows,
+            next_token_logits_buffer=torch.empty((rows, 256), dtype=buffer_dtype),
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+        )
+        with (
+            published_topology(),
+            mock.patch.object(
+                t2,
+                "two_level_logits",
+                lambda x, w, head, out: t2.reference(x, w, head)[0],
+            ),
+        ):
+            proc = LogitsProcessor(
+                SimpleNamespace(vocab_size=256, final_logit_softcapping=None)
+            )
+            proc.greedy_head, proc.greedy_head_is_draft = t2.build(w), True
+            proc.greedy_head.stale = stale
+            proc.verify_lm_head = verify_lm_head
+            x = _bf(torch.randn(rows, K, generator=gen))
+            return proc(ids, x, lm_head, batch)
+
+    def test_forward_marks_its_output(self):
+        out = self._forward()
+        self.assertTrue(out.argmax_only)
+        self.assertTrue(bool((out.next_token_logits == -INF).any()))
+        # the full head: too many rows, a buffer of another dtype, a verify head bound later,
+        # weights being updated
+        for kw in (
+            dict(rows=t2.MAX_M + 1),
+            dict(buffer_dtype=torch.bfloat16),
+            dict(verify_lm_head=object()),
+            dict(stale=True),
+        ):
+            out = self._forward(**kw)
+            self.assertFalse(out.argmax_only, kw)
+            self.assertFalse(bool((out.next_token_logits == -INF).any()), kw)
+
+    def test_readers(self):
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.sampling.sampling_pipeline import SamplingPipeline, VerifyStep
+
+        def step(logprob=False, **facts):
+            info = SimpleNamespace(
+                facts=SamplingFacts(all_greedy=True, any_greedy=True, **facts),
+                penalties=None,
+            )
+            batch = SimpleNamespace(
+                sampling_info=info,
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                return_logprob=logprob,
+            )
+            return VerifyStep(batch=batch, rows=None, watermark=None)
+
+        out = LogitsProcessorOutput(torch.zeros(2, 4), argmax_only=True)
+        logits, _ = step().adjust(out, host_tree=None, barrier=None)
+        self.assertIs(logits, out.next_token_logits)
+        step().commit(mock.Mock(), logits_output=out)
+        with self.assertRaisesRegex(RuntimeError, "full logits"):
+            step(penalties=True).adjust(out, host_tree=None, barrier=None)
+        with self.assertRaisesRegex(RuntimeError, "full logits"):
+            step(logprob=True).commit(mock.Mock(), logits_output=out)
+        with self.assertRaisesRegex(RuntimeError, "full logits"):
+            SamplingPipeline(sampler=None, watermark=None).sample(
+                out, SimpleNamespace(), observer=None, graph_token_ids=None
+            )
+
+    def test_sampled_accept(self):
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.speculative import eagle_utils
+
+        with (
+            mock.patch.object(eagle_utils, "_verify_uses_greedy", lambda **_: False),
+            mock.patch.object(
+                eagle_utils,
+                "get_spec",
+                lambda: SimpleNamespace(speculative_use_rejection_sampling=False),
+            ),
+            self.assertRaisesRegex(RuntimeError, "full logits"),
+        ):
+            eagle_utils._tree_accept(
+                verify_input=SimpleNamespace(draft_token_num=4),
+                batch=SimpleNamespace(device="cpu", seq_lens=[1]),
+                logits_output=LogitsProcessorOutput(
+                    torch.zeros(4, 8), argmax_only=True
+                ),
+                next_token_logits=torch.zeros(4, 8),
+                vocab_shard=None,
+                sampling_info=SimpleNamespace(facts=SamplingFacts()),
+                candidates=None,
+                uno_target_max_top_k=None,
+                watermark=False,
+                simulated_acc_len=None,
+                simulated_acc_len_rng=None,
+                sparse_bonus_argmax=False,
+                local_keys=None,
+            )
+
+
+class TestRouting(unittest.TestCase):
+    """Which batches may lose their full logits."""
+
+    def _verify(
+        self,
+        *,
+        facts=None,
+        logprob=False,
+        spec=None,
+        head=SimpleNamespace(stale=False),
+        verify_lm_head=None,
+    ):
+        from sglang.srt.layers import logits_processor as lp
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
+        facts = SamplingFacts(**(facts or dict(all_greedy=True, any_greedy=True)))
+        batch = SimpleNamespace(
+            sampling_info=SimpleNamespace(facts=facts),
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            return_logprob=logprob,
+        )
+        spec = SimpleNamespace(
+            **{
+                "speculative_use_rejection_sampling": False,
+                "speculative_accept_threshold_single": 1.0,
+                "speculative_accept_threshold_acc": 1.0,
+                **(spec or {}),
+            }
+        )
+        with mock.patch.object(lp, "get_spec", lambda: spec):
+            return lp.LogitsProcessor.verify_needs_argmax_only(
+                SimpleNamespace(greedy_head=head, verify_lm_head=verify_lm_head), batch
+            )
+
+    def test_verify(self):
+        greedy = dict(all_greedy=True, any_greedy=True)
+        self.assertTrue(self._verify())
+        self.assertFalse(self._verify(head=None))
+        self.assertFalse(self._verify(head=SimpleNamespace(stale=True)))
+        self.assertFalse(self._verify(logprob=True))
+        self.assertFalse(self._verify(verify_lm_head=object()))
+        # one sampled row among greedy ones
+        self.assertFalse(self._verify(facts=dict(any_greedy=True)))
+        for stage in (
+            "grammar",
+            "watermark",
+            "penalties",
+            "logit_bias",
+            "custom_logit_processor",
+            "sanitize",
+        ):
+            self.assertFalse(self._verify(facts={**greedy, stage: True}), stage)
+        self.assertFalse(
+            self._verify(spec=dict(speculative_use_rejection_sampling=True))
+        )
+        self.assertFalse(
+            self._verify(spec=dict(speculative_accept_threshold_single=0.5))
+        )
+
+    def test_draft_modes(self):
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        for stale in (False, True):
+            proc = SimpleNamespace(
+                greedy_head=SimpleNamespace(stale=stale),
+                greedy_head_is_draft=True,
+                verify_lm_head=None,
+            )
+            for mode, want in (
+                (ForwardMode.DECODE, not stale),
+                (ForwardMode.DRAFT_EXTEND_V2, not stale),
+                (ForwardMode.EXTEND, False),
+            ):
+                got = LogitsProcessor._batch_argmax_only(
+                    proc, SimpleNamespace(forward_mode=mode)
+                )
+                self.assertEqual(got, want, (mode, stale))
+
+    def test_captured_verify_formats(self):
+        """Capture takes the format it is recording; a replay the batch's, or the full one once the copy is off."""
+        from sglang.srt.layers import logits_processor as lp
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.model_executor.runner import decode_cuda_graph_runner as dec
+        from sglang.srt.model_executor.runner_utils import capture_mode
+
+        # a disk update may capture again before the copy is rebuilt: both formats, as ever
+        proc = SimpleNamespace(
+            greedy_head=SimpleNamespace(stale=True),
+            greedy_head_is_draft=False,
+            verify_lm_head=None,
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        with mock.patch.object(capture_mode, "is_capture_mode", True):
+            for variant in lp.VERIFY_GREEDY_HEAD_VARIANTS:
+                with mock.patch.object(
+                    capture_mode, "_capture_logits_variant", variant
+                ):
+                    self.assertEqual(
+                        lp.LogitsProcessor._batch_argmax_only(proc, batch),
+                        variant == lp.VERIFY_ARGMAX_ONLY,
+                    )
+        for needs in (True, False):
+            runner = SimpleNamespace(
+                _greedy_head_processor=SimpleNamespace(
+                    verify_needs_argmax_only=lambda _: needs
+                )
+            )
+            self.assertEqual(
+                dec.DecodeCudaGraphRunner._resolve_logits_variant(runner, batch),
+                lp.VERIFY_ARGMAX_ONLY if needs else lp.VERIFY_FULL_LOGITS,
+            )
 
 
 @unittest.skipUnless(
