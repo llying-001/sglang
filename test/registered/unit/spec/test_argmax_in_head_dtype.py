@@ -147,9 +147,9 @@ class TestDraftArgmax(CustomTestCase):
 
 
 class TestBinding(CustomTestCase):
-    def _bind(self, *, topk=1, tp=1, rejection=False, canary=None, on=True):
-        target = SimpleNamespace(head_dtype_modes=())
-        draft = SimpleNamespace(head_dtype_modes=())
+    def _bind(self, *, topk=1, tp=1, rejection=False, canary=None, head=None, on=True):
+        target = SimpleNamespace(greedy_head=head, head_dtype_modes=())
+        draft = SimpleNamespace(greedy_head=head, head_dtype_modes=())
         envs = SimpleNamespace(
             SGLANG_OPT_SPEC_ARGMAX_IN_HEAD_DTYPE=SimpleNamespace(get=lambda: on),
             SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY=SimpleNamespace(get=lambda: True),
@@ -162,7 +162,10 @@ class TestBinding(CustomTestCase):
             mock.patch.object(
                 argmax_dtype, "get_parallel", lambda: SimpleNamespace(tp_size=tp)
             ),
-            mock.patch.object(argmax_dtype, "_logits_processor", lambda model: model),
+            mock.patch(
+                "sglang.srt.speculative.greedy_lm_head.head_and_processor",
+                lambda model: (None, model),
+            ),
         ):
             argmax_dtype.bind_argmax_in_head_dtype(
                 target_runner=SimpleNamespace(model=target, canary_manager=canary),
@@ -174,6 +177,8 @@ class TestBinding(CustomTestCase):
     def test_bind(self):
         verify = (ForwardMode.TARGET_VERIFY,)
         self.assertEqual(self._bind(), (verify, DRAFT_MODES))
+        # the two-precision head has an argmax-only verify graph of its own
+        self.assertEqual(self._bind(head=object()), ((), DRAFT_MODES))
         for off in (
             dict(on=False),
             dict(topk=4),

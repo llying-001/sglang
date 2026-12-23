@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import eagle_utils
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -51,9 +52,7 @@ def test_eagle_dense_verify_applies_min_p():
         sampling_info=info,
         forward_mode=SimpleNamespace(is_idle=lambda: False),
     )
-    logits_output = SimpleNamespace(
-        next_token_logits=probs.log(), next_token_logits_layout=None
-    )
+    logits_output = LogitsProcessorOutput(next_token_logits=probs.log())
 
     class _Stop(Exception):
         pass

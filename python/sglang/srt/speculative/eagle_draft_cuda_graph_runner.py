@@ -55,11 +55,16 @@ from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec,
     per_step_draft_out_cache_loc,
 )
+from sglang.srt.speculative.greedy_lm_head import (
+    captured_greedy_head,
+    greedy_head_retired,
+)
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.lmhead_two_level import TwoLevelHead
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
 logger = logging.getLogger(__name__)
@@ -124,6 +129,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     the parent's capture() / backend contract is satisfied.
     """
 
+    # Set in __init__; None for a runner built without it.
+    _captured_greedy_head: Optional[TwoLevelHead] = None
+
     def __init__(
         self,
         eagle_worker: EagleDraftWorker,
@@ -174,6 +182,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # Capture-time globals required by parent's capture_one_shape signature.
         self.capture_forward_mode = ForwardMode.DECODE
         self.capture_hidden_mode = CaptureHiddenMode.LAST
+        self._captured_greedy_head = captured_greedy_head(model_runner.model)
 
         # Bucket sizes
         self.capture_bs, _ = get_batch_sizes_to_capture(model_runner)
@@ -481,6 +490,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     # can_run_graph
     # -----------------------------------------------------------------
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if greedy_head_retired(self._captured_greedy_head):
+            return False
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
         # eager. (Unset widths pass: not every path fills the field yet.)
