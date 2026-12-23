@@ -16,11 +16,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from sglang.kernels.ops.gemm.lmhead_two_level import REFINE_BN, RowMax
 from sglang.kernels.ops.speculative.draft_chain import (
     DraftLoopBuffers,
     draft_chain_postprocess,
 )
 from sglang.kernels.ops.speculative.topk1 import draft_topk1_postprocess
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
@@ -96,7 +98,8 @@ class _DraftModel:
     """The draft runner: records what every forward reads and answers with logits
     and hidden states that depend on all of it."""
 
-    def __init__(self, vocab, mrope):
+    def __init__(self, vocab, mrope, row_max=False):
+        self.row_max = row_max
         self.model_config = SimpleNamespace(model_is_mrope=mrope, vocab_size=vocab)
         self.canary_manager = None
         self.device = DEVICE
@@ -126,11 +129,19 @@ class _DraftModel:
         )
         generator = torch.Generator().manual_seed(seed % 2**31)
         rows = fb.input_ids.shape[0]
+        logits, row_max = _logits(generator, rows, self.model_config.vocab_size), None
+        if self.row_max:
+            # what a two-precision lm_head leaves instead of logits
+            blocks = logits.view(rows, -1, REFINE_BN)
+            first = blocks.argmax(2) + torch.arange(0, logits.shape[1], REFINE_BN).to(
+                DEVICE
+            )
+            logits, row_max = None, RowMax(blocks.amax(2), first.int())
         return SimpleNamespace(
-            logits_output=SimpleNamespace(
-                next_token_logits=_logits(
-                    generator, rows, self.model_config.vocab_size
-                ),
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=logits,
+                argmax_only=self.row_max,
+                row_max=row_max,
                 hidden_states=torch.randn(rows, HIDDEN, generator=generator).to(DEVICE),
             )
         )
@@ -297,8 +308,8 @@ class TestStaticDraftLoop(CustomTestCase):
         hip.start()
         self.addCleanup(hip.stop)
 
-    def _rounds(self, *, static, steps, mrope, vocab):
-        model = _DraftModel(vocab, mrope)
+    def _rounds(self, *, static, steps, mrope, vocab, row_max=False):
+        model = _DraftModel(vocab, mrope, row_max)
         runner = _runner(_worker(model, steps), static=static)
         generator = torch.Generator().manual_seed(steps)
         observed = []
@@ -334,6 +345,15 @@ class TestStaticDraftLoop(CustomTestCase):
                         for a, b in zip(want, got):
                             self._equal(a, b)
                         self.assertEqual(len(want[0]["forwards"]), steps - 1)
+
+    def test_row_max_instead_of_logits(self):
+        for mrope in (False, True):
+            config = dict(steps=4, mrope=mrope, vocab=20480)
+            want = self._rounds(static=False, **config)
+            for static in (False, True):
+                with self.subTest(mrope=mrope, static=static):
+                    got = self._rounds(static=static, row_max=True, **config)
+                    self._equal(want, got)
 
     def _equal(self, a, b, where=""):
         if isinstance(a, dict):

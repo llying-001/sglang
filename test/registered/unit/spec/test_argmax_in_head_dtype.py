@@ -23,6 +23,7 @@ from sglang.test.test_utils import (
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
+from sglang.kernels.ops.gemm.lmhead_two_level import RowMax
 from sglang.kernels.ops.speculative.draft_chain import draft_chain_postprocess
 from sglang.kernels.ops.speculative.topk1 import draft_topk1_argmax_only
 from sglang.srt.layers import logits_processor
@@ -196,12 +197,17 @@ class _Stop(Exception):
 class TestVerifyReaders(CustomTestCase):
     """run_eagle_verify up to its accept, with the forward's logits in BF16."""
 
-    def _run(self, *, facts, logprob=False, fused=True, post=None, layout=None):
+    def _run(
+        self, *, facts, logprob=False, fused=True, post=None, layout=None, row_max=None
+    ):
         seen = {}
         logits = torch.randn(4, 9).to(torch.bfloat16)
         output = LogitsProcessorOutput(
             next_token_logits=logits, next_token_logits_layout=layout
         )
+        if row_max is not None:
+            logits = row_max.to_logits()
+            output = LogitsProcessorOutput(None, argmax_only=True, row_max=row_max)
         batch = SimpleNamespace(
             spec_info=SimpleNamespace(),
             seq_lens=[1],
@@ -214,7 +220,7 @@ class TestVerifyReaders(CustomTestCase):
         )
 
         def adjust(out, **_):
-            seen["adjust"] = out.next_token_logits.dtype
+            seen["adjust"] = getattr(out.next_token_logits, "dtype", None)
             return out.next_token_logits, batch.sampling_info
 
         verify = SimpleNamespace(needs_host_tree=False, watermark=None, adjust=adjust)
@@ -229,7 +235,9 @@ class TestVerifyReaders(CustomTestCase):
 
         def accept(name):
             def run(*args, **_):
-                seen[name] = next(a for a in args if isinstance(a, torch.Tensor))
+                seen[name] = next(
+                    (a for a in args if isinstance(a, torch.Tensor)), None
+                )
                 if name == "fused" and not fused:
                     return None
                 raise _Stop
@@ -263,10 +271,10 @@ class TestVerifyReaders(CustomTestCase):
                 post_verify_graphs=post,
             )
         for name in ("fused", "stock"):
-            if name in seen:
+            if seen.get(name) is not None:
                 self.assertTrue(torch.equal(seen[name].float(), logits.float()))
                 seen[name] = seen[name].dtype
-        seen["output"] = output.next_token_logits.dtype
+        seen["output"] = getattr(output.next_token_logits, "dtype", None)
         return seen
 
     def test_greedy_chain_reads_bf16(self):
@@ -299,6 +307,28 @@ class TestVerifyReaders(CustomTestCase):
             self._run(facts=GREEDY, fused=False),
             dict(adjust=bf16, fused=bf16, stock=fp32, output=fp32),
         )
+
+    def test_row_max_instead_of_logits(self):
+        """The fused verify takes it as it is; the stock accept and the post-verify
+        graphs get logits with the same argmax, still marked."""
+        fp32 = torch.float32
+        row_max = RowMax(
+            torch.tensor([[1.0, 2.0], [3.0, 3.0]]), torch.tensor([[4, 40], [31, 32]])
+        )
+        self.assertEqual(
+            self._run(facts=GREEDY, row_max=row_max),
+            dict(adjust=None, fused=None, output=None),
+        )
+        self.assertEqual(
+            self._run(facts=GREEDY, row_max=row_max, fused=False),
+            dict(adjust=None, fused=None, stock=fp32, output=fp32),
+        )
+        post = SimpleNamespace(run=lambda **_: None)
+        self.assertEqual(
+            self._run(facts=GREEDY, row_max=row_max, post=post),
+            dict(adjust=fp32, fused=fp32, output=fp32),
+        )
+        self.assertEqual(row_max.to_logits().argmax(1).tolist(), [40, 31])
 
     def test_vocab_shards_keep_their_dtype(self):
         got = self._run(facts=dict(), layout=object())

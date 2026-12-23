@@ -1356,8 +1356,10 @@ def fused_chain_greedy_verify(
     bs = len(batch.seq_lens)
     width = verify_input.draft_token_num
     candidates = verify_input.draft_token.reshape(bs, width)
+    # A verify whose lm_head left no logits; a stage that edits logits needs the full ones.
+    row_max = logits_output.row_max if logits is None else None
     if not chain_greedy_verify_applies(
-        logits,
+        logits if row_max is None else row_max.vals,
         candidates,
         verify_input.retrieve_index,
         verify_input.retrieve_next_token,
@@ -1405,6 +1407,7 @@ def fused_chain_greedy_verify(
         ),
         publish_lens=publish_lens,
         req_pool_indices=rows,
+        row_max=row_max,
     )
     if publish_lens is not None:
         future_relay.published_seq_lens = fused.new_seq_lens
@@ -1420,7 +1423,7 @@ def fused_chain_greedy_verify(
             verify_input,
             batch,
             logits_output,
-            logits,
+            logits if row_max is None else row_max.to_logits(),
             sampling_info,
             mamba_track_interval=mamba_track_interval,
             simulated_acc_len_rng=simulated_acc_len_rng,

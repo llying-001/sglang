@@ -14,17 +14,17 @@ Same values as the stock ops, in every buffer they leave behind.
 
 from __future__ import annotations
 
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.fast_launch import fast_launch
-from sglang.kernels.ops.speculative.topk1 import (
-    _DRAFT_TOPK1_BLOCK,
-    _draft_topk1_partial_argmax_kernel,
-)
+from sglang.kernels.ops.speculative.topk1 import draft_topk1_partials, finalize_warps
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.lmhead_two_level import RowMax
 
 
 class DraftLoopBuffers(NamedTuple):
@@ -78,22 +78,22 @@ def _draft_chain_finalize_kernel(
 
 
 def draft_chain_postprocess(
-    next_token_logits: torch.Tensor,
+    next_token_logits: Optional[torch.Tensor],
     positions: torch.Tensor,
     draft_tokens: torch.Tensor,
     draft_token_column: int,
     *,
     mrope: Optional[torch.Tensor] = None,
     position_delta: int = 1,
+    row_max: Optional[RowMax] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``draft_topk1_postprocess`` for one step of a draft loop, with
     ``mrope.add_(1)`` ([3, bs]) in the same launch, and ``position_delta`` added to
     the positions instead of 1: a loop's last step passes ``1 - (num_steps - 1)``,
     which leaves what the +1 and the runner's ``positions.sub_(num_steps - 1)``
-    leave."""
-    bs, vocab_size = next_token_logits.shape
-    device = next_token_logits.device
-    assert next_token_logits.stride(1) == 1
+    leave. ``row_max`` replaces the logits, and their launch, where the lm_head returned one."""
+    rows = next_token_logits if row_max is None else row_max.vals
+    bs, device = rows.shape[0], rows.device
     assert positions.shape == (bs,) and positions.is_contiguous()
     assert draft_tokens.ndim == 2 and draft_tokens.shape[0] == bs
     assert draft_tokens.dtype == torch.int64 and draft_tokens.stride(1) == 1
@@ -110,21 +110,8 @@ def draft_chain_postprocess(
     if bs == 0:
         return topk_p, topk_index
 
-    num_splits = triton.cdiv(vocab_size, _DRAFT_TOPK1_BLOCK)
-    partial_vals = torch.empty((bs, num_splits), dtype=torch.float32, device=device)
-    partial_indices = torch.empty((bs, num_splits), dtype=torch.int32, device=device)
-    fast_launch(
-        _draft_topk1_partial_argmax_kernel,
-        (bs, num_splits),
-        next_token_logits,
-        partial_vals,
-        partial_indices,
-        next_token_logits.stride(0),
-        vocab_size,
-        num_splits,
-        BLOCK=_DRAFT_TOPK1_BLOCK,
-        num_warps=8,
-    )
+    partial_vals, partial_indices = draft_topk1_partials(next_token_logits, row_max)
+    num_splits = partial_vals.shape[1]
     fast_launch(
         _draft_chain_finalize_kernel,
         (bs,),
@@ -143,6 +130,6 @@ def draft_chain_postprocess(
         num_splits,
         WITH_MROPE=mrope is not None,
         BLOCK=triton.next_power_of_2(num_splits),
-        num_warps=1,
+        num_warps=finalize_warps(num_splits),
     )
     return topk_p, topk_index

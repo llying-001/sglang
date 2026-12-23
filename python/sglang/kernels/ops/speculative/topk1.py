@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.fast_launch import fast_launch
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.lmhead_two_level import RowMax
 
 _DRAFT_TOPK1_BLOCK = 8192
 
@@ -73,11 +78,45 @@ def _draft_topk1_finalize_kernel(
     tl.store(positions + row, position + 1)
 
 
+def draft_topk1_partials(
+    next_token_logits: torch.Tensor | None, row_max: RowMax | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row's (maxima, indices) per vocabulary block, for a finalize kernel: ``row_max`` where
+    the lm_head left it instead of logits, else one launch over the logits."""
+    if row_max is not None:
+        return row_max.vals, row_max.indices
+    assert next_token_logits.ndim == 2 and next_token_logits.stride(1) == 1
+    bs, vocab_size = next_token_logits.shape
+    device = next_token_logits.device
+    num_splits = triton.cdiv(vocab_size, _DRAFT_TOPK1_BLOCK)
+    partial_vals = torch.empty((bs, num_splits), dtype=torch.float32, device=device)
+    partial_indices = torch.empty((bs, num_splits), dtype=torch.int32, device=device)
+    fast_launch(
+        _draft_topk1_partial_argmax_kernel,
+        (bs, num_splits),
+        next_token_logits,
+        partial_vals,
+        partial_indices,
+        next_token_logits.stride(0),
+        vocab_size,
+        num_splits,
+        BLOCK=_DRAFT_TOPK1_BLOCK,
+        num_warps=8,
+    )
+    return partial_vals, partial_indices
+
+
+def finalize_warps(num_splits: int) -> int:
+    """A row's blocks are reduced by one program: 31 from logits, thousands from a RowMax."""
+    return 1 if num_splits <= 256 else 8
+
+
 def draft_topk1_postprocess(
-    next_token_logits: torch.Tensor,
+    next_token_logits: torch.Tensor | None,
     positions: torch.Tensor,
     draft_tokens: torch.Tensor | None = None,
     draft_token_column: int = 0,
+    row_max: RowMax | None = None,
 ):
     """Argmax draft logits for topk=1 and advance positions.
 
@@ -89,51 +128,31 @@ def draft_topk1_postprocess(
     into ``draft_tokens[:, draft_token_column]``, mutating the caller-owned
     buffer in place. ``topk_p`` is returned as constant 1.0: topk=1 drafting
     is greedy and the chain probabilities are unused downstream.
+
+    ``row_max`` replaces the logits, and their launch, where the lm_head returned one.
     """
-    assert next_token_logits.ndim == 2
-    assert next_token_logits.stride(1) == 1
+    rows = next_token_logits if row_max is None else row_max.vals
+    bs, device = rows.shape[0], rows.device
     assert positions.ndim == 1
     assert positions.is_contiguous()
-    assert positions.shape[0] == next_token_logits.shape[0]
-    assert positions.device == next_token_logits.device
+    assert positions.shape[0] == bs
+    assert positions.device == device
     write_draft_token = draft_tokens is not None
     if write_draft_token:
         assert draft_tokens.ndim == 2
         assert draft_tokens.dtype == torch.long
-        assert draft_tokens.device == next_token_logits.device
-        assert draft_tokens.shape[0] == next_token_logits.shape[0]
+        assert draft_tokens.device == device
+        assert draft_tokens.shape[0] == bs
         assert draft_tokens.stride(1) == 1
         assert 0 <= draft_token_column < draft_tokens.shape[1]
 
-    bs, vocab_size = next_token_logits.shape
-    topk_p = torch.empty((bs, 1), dtype=torch.float32, device=next_token_logits.device)
-    topk_index = torch.empty(
-        (bs, 1), dtype=torch.int64, device=next_token_logits.device
-    )
+    topk_p = torch.empty((bs, 1), dtype=torch.float32, device=device)
+    topk_index = torch.empty((bs, 1), dtype=torch.int64, device=device)
     if bs == 0:
         return topk_p, topk_index
 
-    block = _DRAFT_TOPK1_BLOCK
-    num_splits = triton.cdiv(vocab_size, block)
-    partial_vals = torch.empty(
-        (bs, num_splits), dtype=torch.float32, device=next_token_logits.device
-    )
-    partial_indices = torch.empty(
-        (bs, num_splits), dtype=torch.int32, device=next_token_logits.device
-    )
-
-    fast_launch(
-        _draft_topk1_partial_argmax_kernel,
-        (bs, num_splits),
-        next_token_logits,
-        partial_vals,
-        partial_indices,
-        next_token_logits.stride(0),
-        vocab_size,
-        num_splits,
-        BLOCK=block,
-        num_warps=8,
-    )
+    partial_vals, partial_indices = draft_topk1_partials(next_token_logits, row_max)
+    num_splits = partial_vals.shape[1]
     # Dummy operand for the disabled draft-token slot: the pointer must be
     # valid even though the kernel never dereferences it (gated off by
     # WRITE_DRAFT_TOKEN).
@@ -151,19 +170,22 @@ def draft_topk1_postprocess(
         num_splits,
         WRITE_DRAFT_TOKEN=write_draft_token,
         BLOCK=triton.next_power_of_2(num_splits),
-        num_warps=1,
+        num_warps=finalize_warps(num_splits),
     )
     return topk_p, topk_index
 
 
-def draft_topk1_argmax_only(next_token_logits: torch.Tensor):
+def draft_topk1_argmax_only(
+    next_token_logits: torch.Tensor | None, row_max: RowMax | None = None
+):
     """Select top-k=1 without mutating caller-owned positions."""
     # The upstream finalizer always advances positions. Draft-extend has already
     # consumed its positions, so absorb that side effect in a discarded buffer,
     # left uninitialized: nothing reads it, and a fill is one more launch.
+    rows = next_token_logits if row_max is None else row_max.vals
     scratch_positions = torch.empty(
-        next_token_logits.shape[0],
-        dtype=torch.long,
-        device=next_token_logits.device,
+        rows.shape[0], dtype=torch.long, device=rows.device
     )
-    return draft_topk1_postprocess(next_token_logits, scratch_positions)
+    return draft_topk1_postprocess(
+        next_token_logits, scratch_positions, row_max=row_max
+    )

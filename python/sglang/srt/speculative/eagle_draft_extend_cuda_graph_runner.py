@@ -795,6 +795,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 else out.next_token_logits[:raw_bs]
             ),
             argmax_only=out.argmax_only,
+            row_max=None if out.row_max is None else out.row_max.rows(slice(raw_bs)),
             # The unchanged megakernel batch consumes the graph-owned rows before
             # replay; every other path detaches the recurrent state from that buffer.
             hidden_states=(
