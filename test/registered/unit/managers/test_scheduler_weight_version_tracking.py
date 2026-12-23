@@ -276,7 +276,7 @@ class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
 
     def _with_refresh(self, runner, *, session):
         manager = self._manager(runner, _runner(), session=session)
-        manager.draft_worker.refresh_weight_copies = Mock()
+        manager.draft_worker.refresh_weight_copies = Mock(return_value=None)
         return manager, manager.draft_worker.refresh_weight_copies
 
     def test_disk_and_ipc_updates_refresh(self):
@@ -295,6 +295,132 @@ class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
         refresh.assert_not_called()
         manager.end_weight_update(EndWeightUpdateReqInput())
         refresh.assert_called_once_with()
+
+    def _with_copy(self, *, note=None):
+        """A manager whose draft worker holds a copy that is in use or not, and what the
+        copy was at each call that may write weights."""
+        target, draft = _runner(), _runner()
+        manager = self._manager(target, draft, session=False)
+        copy = SimpleNamespace(in_use=True)
+        writes = []
+
+        def refresh():
+            copy.in_use = note is None
+            return note
+
+        manager.draft_worker.invalidate_weight_copies = lambda: setattr(
+            copy, "in_use", False
+        )
+        manager.draft_worker.refresh_weight_copies = refresh
+
+        def watch(name, result):
+            def write(*args, **kwargs):
+                writes.append((name, copy.in_use))
+                return result
+
+            return write
+
+        for runner in (target, draft):
+            updater_ = runner.weight_updater
+            for name in (
+                "begin_weight_update",
+                "update_weights_from_disk",
+                "update_weights_from_ipc",
+                "update_weights_from_tensor",
+                "receive_weights_from_distributed",
+                "load_weights_from_distributed",
+                "end_weight_update",
+            ):
+                method = getattr(updater_, name)
+                method.side_effect = watch(name, method.return_value)
+        return manager, copy, writes
+
+    def _assert_written(self, writes, *names):
+        """Each of ``names`` wrote, and no write met a copy in use."""
+        self.assertEqual({name for name, _ in writes}, set(names))
+        self.assertFalse([name for name, in_use in writes if in_use])
+
+    def test_no_copy_is_in_use_during_a_session(self):
+        def handler(context, payload):
+            return [("weight", torch.tensor([1.0]))]
+
+        entries = {
+            "update_weights_from_tensor": ("update_weights_from_tensor",),
+            "update_weights_from_distributed": (
+                "receive_weights_from_distributed",
+                "load_weights_from_distributed",
+            ),
+            "plugin_weight_update": ("load_weights_from_distributed",),
+            # written by a peer (RDMA): no call between begin and end
+            None: (),
+        }
+        for entry, writers in entries.items():
+            for selector in ("all", "target", "draft"):
+                with (
+                    self.subTest(entry=entry, selector=selector),
+                    patch.object(
+                        updater.current_platform,
+                        "get_weight_update_handlers",
+                        return_value={"h": handler},
+                    ),
+                ):
+                    manager, copy, writes = self._with_copy()
+                    begin = BeginWeightUpdateReqInput(selector=selector)
+                    self.assertTrue(manager.begin_weight_update(begin).success)
+                    self.assertFalse(copy.in_use)
+                    if entry is not None:
+                        request = _request(selector=selector, handler="h", payload=None)
+                        self.assertTrue(getattr(manager, entry)(request).success)
+                        # a forward may run here, before the end
+                        self.assertFalse(copy.in_use)
+                    output = manager.end_weight_update(EndWeightUpdateReqInput())
+                    self.assertEqual(
+                        (output.success, output.message), (True, "Success")
+                    )
+                    self.assertTrue(copy.in_use)
+                    self._assert_written(
+                        writes, "begin_weight_update", *writers, "end_weight_update"
+                    )
+
+    def test_no_copy_is_in_use_during_a_disk_or_ipc_update(self):
+        for method in ("update_weights_from_disk", "update_weights_from_ipc"):
+            with self.subTest(method=method):
+                manager, copy, writes = self._with_copy()
+                self.assertTrue(getattr(manager, method)(_request()).success)
+                self.assertTrue(copy.in_use)
+                self._assert_written(writes, method)
+                # inside a session more writes may follow, so the copy waits for its end
+                manager.begin_weight_update(BeginWeightUpdateReqInput())
+                self.assertTrue(getattr(manager, method)(_request()).success)
+                self.assertFalse(copy.in_use)
+                manager.end_weight_update(EndWeightUpdateReqInput())
+                self.assertTrue(copy.in_use)
+                # a write that raises leaves the weights unknown
+                write = getattr(manager.tp_worker.model_runner.weight_updater, method)
+                write.side_effect = RuntimeError("boom")
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    getattr(manager, method)(_request())
+                self.assertFalse(copy.in_use)
+
+    def test_the_reply_names_a_copy_that_was_not_made(self):
+        note = "The copy is off."
+        for method in ("update_weights_from_disk", "update_weights_from_ipc"):
+            with self.subTest(method=method):
+                manager, copy, _ = self._with_copy(note=note)
+                output = getattr(manager, method)(_request())
+                self.assertTrue(output.success)
+                self.assertRegex(output.message, r"^ok\. The copy is off\.$")
+                self.assertFalse(copy.in_use)
+                # beside the reason of a failure
+                manager.flush_cache = lambda **kwargs: False
+                output = getattr(manager, method)(_request())
+                self.assertFalse(output.success)
+                self.assertRegex(output.message, r"not flushed .*\. The copy is off\.$")
+        manager, _, _ = self._with_copy(note=note)
+        manager.begin_weight_update(BeginWeightUpdateReqInput())
+        output = manager.end_weight_update(EndWeightUpdateReqInput())
+        self.assertTrue(output.success)
+        self.assertEqual(output.message, "Success. The copy is off.")
 
     def test_draft_only_direct_write_of_a_derived_weight_is_rejected(self):
         """A direct write the draft derives from the target is dropped and later
@@ -421,18 +547,26 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         self.assertIsNone(manager._session)
 
     def test_end_reports_other_ranks_incomplete_update_once(self):
-        """Only one rank of the group replies: halves left unpaired on its peers fail its reply, named once."""
-        manager = self._manager(_runner())
-
-        with patch(
-            "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
-            return_value=[None, "target: only one half", "target: only one half"],
+        """Only one rank of the group replies: halves left unpaired on its peers fail its reply, named once.
+        A copy a peer could not make is named too, and fails nothing."""
+        half, note = "target: only one half", "The copy is off."
+        for outcomes, success, message in (
+            ([(None, None), (half, None), (half, None)], False, half),
+            ([(None, None), (half, note), (half, note)], False, f"{half}. {note}"),
+            ([(None, None), (None, note), (None, note)], True, f"Success. {note}"),
         ):
-            output = manager.end_weight_update(EndWeightUpdateReqInput())
+            with (
+                self.subTest(outcomes=outcomes),
+                patch(
+                    "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                    return_value=outcomes,
+                ),
+            ):
+                manager = self._manager(_runner())
+                output = manager.end_weight_update(EndWeightUpdateReqInput())
 
-        self.assertFalse(output.success)
-        self.assertEqual(output.message, "target: only one half")
-        self.assertIsNone(manager._session)
+                self.assertEqual((output.success, output.message), (success, message))
+                self.assertIsNone(manager._session)
 
     def test_session_selector_confines_begin_and_end_to_selected_runners(self):
         """end finalizing a runner begin never restored would repack unrestored weights."""

@@ -27,16 +27,21 @@ class GreedyHeadBinding:
     # (lm_head, LogitsProcessor) of the target, then of the draft.
     models: tuple
 
-    def refresh(self) -> None:
-        """Bring the copy up to date in place after any weight update.
+    def invalidate(self) -> None:
+        """Turn the path off before the weights are written, until ``refresh`` succeeds.
 
-        If that fails, the path is off for good: new forwards run the full head, and no
-        graph captured with the copy is replayed again (``greedy_head_retired``, and
-        ``verify_needs_argmax_only`` for the target's)."""
+        New forwards run the full head, and no graph captured with the copy is replayed
+        (``greedy_head_retired``, and ``verify_needs_argmax_only`` for the target's)."""
+        self.head.stale = True
+
+    def refresh(self) -> Optional[str]:
+        """Bring the copy up to date in place after any weight update, then turn the path on.
+
+        If that fails, the path stays off until a later update rebuilds the copy. Returns a
+        sentence for the reply to the update then, else None."""
         from sglang.kernels.ops.gemm import lmhead_two_level
 
-        if any(proc.greedy_head is not self.head for _, proc in self.models):
-            return
+        self.invalidate()
         try:
             (target_head, target_proc), (draft_head, draft_proc) = self.models
             why = _unsupported(target_head, target_proc) or _unsupported(
@@ -47,15 +52,17 @@ class GreedyHeadBinding:
             if why is not None:
                 raise RuntimeError(why)
             lmhead_two_level.rebuild_(self.head, target_head.weight.data)
-        except Exception:
-            for _, proc in self.models:
-                proc.greedy_head = None
-            logger.exception(
-                "Two-precision greedy lm_head off after a weight update: its FP8 copy could "
-                "not be rebuilt. Outputs stay those of the full lm_head; the draft's CUDA "
-                "graphs were captured with the copy and are no longer used, so decoding is "
-                "slower until a restart."
+        except Exception as e:
+            note = (
+                "The two-precision greedy lm_head is off: its FP8 copy could not be rebuilt "
+                f"({type(e).__name__}, see the server log). Outputs stay those of the full "
+                "lm_head, but decoding is slower, as the draft's CUDA graphs were captured "
+                "with the copy, until a later weight update rebuilds it or a restart."
             )
+            logger.exception(note)
+            return note
+        self.head.stale = False
+        return None
 
 
 def head_and_processor(model: torch.nn.Module):
@@ -66,16 +73,15 @@ def head_and_processor(model: torch.nn.Module):
     return head, processors[0] if len(processors) == 1 else None
 
 
-def captured_greedy_head(model: torch.nn.Module) -> Optional[tuple]:
-    """(LogitsProcessor, its greedy head) for a runner about to capture ``model``, or None."""
+def captured_greedy_head(model: torch.nn.Module) -> Optional[TwoLevelHead]:
+    """The greedy head a runner about to capture ``model`` will have in its graphs, or None."""
     _, processor = head_and_processor(model)
-    head = getattr(processor, "greedy_head", None)
-    return None if head is None else (processor, head)
+    return getattr(processor, "greedy_head", None)
 
 
-def greedy_head_retired(captured: Optional[tuple]) -> bool:
-    """Whether graphs captured with ``captured`` (``captured_greedy_head``) must not be replayed."""
-    return captured is not None and captured[0].greedy_head is not captured[1]
+def greedy_head_retired(captured: Optional[TwoLevelHead]) -> bool:
+    """Whether graphs captured with ``captured`` (``captured_greedy_head``) must not be replayed now."""
+    return captured is not None and captured.stale
 
 
 def _unsupported(head: Any, processor: Any) -> Optional[str]:

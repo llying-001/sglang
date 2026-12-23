@@ -495,12 +495,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             hot_token_id=self.hot_token_id,
         )
 
-    def refresh_weight_copies(self) -> None:
-        """Re-derive the copies of the target's current head: greedy scan, draft NVFP4."""
+    def invalidate_weight_copies(self) -> None:
         if self.greedy_head is not None:
-            self.greedy_head.refresh()
+            self.greedy_head.invalidate()
+
+    def refresh_weight_copies(self) -> Optional[str]:
+        """Re-derive the copies of the target's current head: greedy scan, draft NVFP4."""
+        note = self.greedy_head.refresh() if self.greedy_head is not None else None
         if not self.draft_lm_head_nvfp4:
-            return
+            return note
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
             refresh_draft_lm_head_from_target,
         )
@@ -510,6 +513,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             target_model=self.target_worker.model_runner.model,
             hot_token_id=self.hot_token_id,
         )
+        return note
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -1789,9 +1793,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
             or self._draft_worker.draft_runner.attn_backend,
         )
 
-    def refresh_weight_copies(self) -> None:
+    def invalidate_weight_copies(self) -> None:
         if self._draft_worker is not None:
-            self._draft_worker.refresh_weight_copies()
+            self._draft_worker.invalidate_weight_copies()
+
+    def refresh_weight_copies(self) -> Optional[str]:
+        if self._draft_worker is None:
+            return None
+        return self._draft_worker.refresh_weight_copies()
 
     def init_attention_backends(self):
         super().init_attention_backends()

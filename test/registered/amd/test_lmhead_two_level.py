@@ -273,7 +273,8 @@ class TestRebuild(unittest.TestCase):
 
 
 class TestBinding(unittest.TestCase):
-    """A weight update that cannot rebuild the copy turns the path off, captured graphs included."""
+    """From the first write of a weight update until the copy is rebuilt the path is off,
+    captured graphs included."""
 
     def _bound(self):
         from sglang.srt.speculative import greedy_lm_head as g
@@ -288,18 +289,20 @@ class TestBinding(unittest.TestCase):
         patcher = mock.patch.object(g, "_unsupported", lambda *_: None)
         patcher.start()
         self.addCleanup(patcher.stop)
-        return g, binding, lm_head, procs
+        return g, binding, lm_head
 
-    def test_refresh(self):
-        g, binding, lm_head, procs = self._bound()
-        captured = (procs[1], binding.head)
-        lm_head.weight.mul_(3)
-        binding.refresh()
-        self.assertTrue(torch.equal(binding.head.err, t2.build(lm_head.weight).err))
-        self.assertIs(procs[0].greedy_head, binding.head)
-        self.assertFalse(g.greedy_head_retired(captured))
+    def _worker(self, binding):
+        """The scheduler's draft worker, as far as weight updates call it."""
+        from sglang.srt.speculative import eagle_worker_v2 as v2
 
-    def test_failure_retires_the_captured_graphs(self):
+        draft = v2.EagleDraftWorker.__new__(v2.EagleDraftWorker)
+        draft.greedy_head = binding
+        worker = v2.EAGLEWorkerV2.__new__(v2.EAGLEWorkerV2)
+        worker._draft_worker = draft
+        return worker
+
+    def _draft_graphs(self, binding):
+        """Both draft graph runners, captured with the binding's copy; whether each may replay."""
         from sglang.srt.speculative import (
             eagle_draft_cuda_graph_runner,
             eagle_draft_extend_cuda_graph_runner,
@@ -309,43 +312,70 @@ class TestBinding(unittest.TestCase):
             eagle_draft_cuda_graph_runner.EAGLEDraftCudaGraphRunner,
             eagle_draft_extend_cuda_graph_runner.EAGLEDraftExtendCudaGraphRunner,
         )
-        g, binding, _, procs = self._bound()
         built = []
         for cls in runners:
             runner = cls.__new__(cls)
-            runner._captured_greedy_head = (procs[1], binding.head)
+            runner._captured_greedy_head = binding.head
             runner.require_mlp_tp_gather = runner.require_mlp_sync = False
             runner.disable_padding, runner.max_bs = False, 8
             built.append(runner)
         batch = SimpleNamespace(spec_info=None, batch_size=2, seq_lens=torch.ones(2))
-        for runner in built:
-            self.assertTrue(runner.can_run_graph(batch))
+        return lambda: [runner.can_run_graph(batch) for runner in built]
+
+    def test_update(self):
+        _, binding, lm_head = self._bound()
+        worker, graphs = self._worker(binding), self._draft_graphs(binding)
+        self.assertEqual(graphs(), [True, True])
+        worker.invalidate_weight_copies()
+        lm_head.weight.mul_(3)
+        self.assertTrue(binding.head.stale)
+        self.assertEqual(graphs(), [False, False])
+        self.assertIsNone(worker.refresh_weight_copies())
+        self.assertTrue(torch.equal(binding.head.err, t2.build(lm_head.weight).err))
+        self.assertFalse(binding.head.stale)
+        self.assertEqual(graphs(), [True, True])
+
+    def test_failed_rebuild(self):
+        """The path stays off and the reply says so, until an update does rebuild the copy."""
+        g, binding, lm_head = self._bound()
+        worker, graphs = self._worker(binding), self._draft_graphs(binding)
+        worker.invalidate_weight_copies()
+        lm_head.weight.mul_(3)
         with (
             mock.patch.object(t2, "rebuild_", side_effect=torch.OutOfMemoryError("x")),
             self.assertLogs(g.logger, "ERROR"),
         ):
-            binding.refresh()
-        self.assertEqual([p.greedy_head for p in procs], [None, None])
-        for runner in built:
-            self.assertFalse(runner.can_run_graph(batch))
-        # off for good: a later update must not bring back graphs of a stale copy
-        with mock.patch.object(t2, "rebuild_") as rebuild:
-            binding.refresh()
-        rebuild.assert_not_called()
+            note = worker.refresh_weight_copies()
+        self.assertIn("could not be rebuilt (OutOfMemoryError", note)
+        self.assertTrue(binding.head.stale)
+        self.assertEqual(graphs(), [False, False])
+        self.assertIsNone(worker.refresh_weight_copies())
+        self.assertTrue(torch.equal(binding.head.err, t2.build(lm_head.weight).err))
+        self.assertEqual(graphs(), [True, True])
+
+    def test_no_copy(self):
+        worker = self._worker(None)
+        worker.invalidate_weight_copies()
+        self.assertIsNone(worker.refresh_weight_copies())
+        worker._draft_worker = None
+        worker.invalidate_weight_copies()
+        self.assertIsNone(worker.refresh_weight_copies())
 
     def test_head_no_longer_shared(self):
-        g, binding, _, procs = self._bound()
+        g, binding, _ = self._bound()
         other = SimpleNamespace(weight=binding.models[0][0].weight.clone())
-        binding.models = (binding.models[0], (other, procs[1]))
+        binding.models = (binding.models[0], (other, binding.models[1][1]))
         with self.assertLogs(g.logger, "ERROR"):
-            binding.refresh()
-        self.assertIsNone(procs[0].greedy_head)
+            self.assertIn("off", binding.refresh())
+        self.assertTrue(binding.head.stale)
 
 
 class TestMarker(unittest.TestCase):
     """Logits with ruled out columns are marked, and only an argmax takes them."""
 
-    def _forward(self, *, rows=4, buffer_dtype=torch.float32, verify_lm_head=None):
+    def _forward(
+        self, *, rows=4, buffer_dtype=torch.float32, verify_lm_head=None, stale=False
+    ):
         from sglang.srt.layers.logits_processor import LogitsProcessor
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
         from sglang.srt.model_executor.forward_mode import (
@@ -380,6 +410,7 @@ class TestMarker(unittest.TestCase):
                 SimpleNamespace(vocab_size=256, final_logit_softcapping=None)
             )
             proc.greedy_head, proc.greedy_head_is_draft = t2.build(w), True
+            proc.greedy_head.stale = stale
             proc.verify_lm_head = verify_lm_head
             x = _bf(torch.randn(rows, K, generator=gen))
             return proc(ids, x, lm_head, batch)
@@ -388,11 +419,13 @@ class TestMarker(unittest.TestCase):
         out = self._forward()
         self.assertTrue(out.argmax_only)
         self.assertTrue(bool((out.next_token_logits == -INF).any()))
-        # the full head: too many rows, a buffer of another dtype, a verify head bound later
+        # the full head: too many rows, a buffer of another dtype, a verify head bound later,
+        # weights being updated
         for kw in (
             dict(rows=t2.MAX_M + 1),
             dict(buffer_dtype=torch.bfloat16),
             dict(verify_lm_head=object()),
+            dict(stale=True),
         ):
             out = self._forward(**kw)
             self.assertFalse(out.argmax_only, kw)
@@ -464,7 +497,13 @@ class TestRouting(unittest.TestCase):
     """Which batches may lose their full logits."""
 
     def _verify(
-        self, *, facts=None, logprob=False, spec=None, head=object(), verify_lm_head=None
+        self,
+        *,
+        facts=None,
+        logprob=False,
+        spec=None,
+        head=SimpleNamespace(stale=False),
+        verify_lm_head=None,
     ):
         from sglang.srt.layers import logits_processor as lp
         from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -493,6 +532,7 @@ class TestRouting(unittest.TestCase):
         greedy = dict(all_greedy=True, any_greedy=True)
         self.assertTrue(self._verify())
         self.assertFalse(self._verify(head=None))
+        self.assertFalse(self._verify(head=SimpleNamespace(stale=True)))
         self.assertFalse(self._verify(logprob=True))
         self.assertFalse(self._verify(verify_lm_head=object()))
         # one sampled row among greedy ones
@@ -513,18 +553,21 @@ class TestRouting(unittest.TestCase):
         from sglang.srt.layers.logits_processor import LogitsProcessor
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
-        proc = SimpleNamespace(
-            greedy_head=object(), greedy_head_is_draft=True, verify_lm_head=None
-        )
-        for mode, want in (
-            (ForwardMode.DECODE, True),
-            (ForwardMode.DRAFT_EXTEND_V2, True),
-            (ForwardMode.EXTEND, False),
-        ):
-            got = LogitsProcessor._batch_argmax_only(
-                proc, SimpleNamespace(forward_mode=mode)
+        for stale in (False, True):
+            proc = SimpleNamespace(
+                greedy_head=SimpleNamespace(stale=stale),
+                greedy_head_is_draft=True,
+                verify_lm_head=None,
             )
-            self.assertEqual(got, want, mode)
+            for mode, want in (
+                (ForwardMode.DECODE, not stale),
+                (ForwardMode.DRAFT_EXTEND_V2, not stale),
+                (ForwardMode.EXTEND, False),
+            ):
+                got = LogitsProcessor._batch_argmax_only(
+                    proc, SimpleNamespace(forward_mode=mode)
+                )
+                self.assertEqual(got, want, (mode, stale))
 
     def test_captured_verify_formats(self):
         """Capture takes the format it is recording; a replay the batch's, or the full one once the copy is off."""
@@ -533,8 +576,11 @@ class TestRouting(unittest.TestCase):
         from sglang.srt.model_executor.runner import decode_cuda_graph_runner as dec
         from sglang.srt.model_executor.runner_utils import capture_mode
 
+        # a disk update may capture again before the copy is rebuilt: both formats, as ever
         proc = SimpleNamespace(
-            greedy_head=object(), greedy_head_is_draft=False, verify_lm_head=None
+            greedy_head=SimpleNamespace(stale=True),
+            greedy_head_is_draft=False,
+            verify_lm_head=None,
         )
         batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
         with mock.patch.object(capture_mode, "is_capture_mode", True):

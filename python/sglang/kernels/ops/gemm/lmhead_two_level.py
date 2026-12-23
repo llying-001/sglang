@@ -51,6 +51,8 @@ class TwoLevelHead:
     scale: torch.Tensor  # power of two: w' = weight * scale
     err: torch.Tensor  # (|w - w'| + ACCUM_REL |w|) * slack
     norm: torch.Tensor  # |w'| * slack
+    # The weight may have changed since the copy was made: forwards must run the full head.
+    stale: bool = False
 
     def nbytes(self) -> int:
         return sum(

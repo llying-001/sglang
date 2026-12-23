@@ -57,6 +57,7 @@ from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.lmhead_two_level import TwoLevelHead
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
 
@@ -105,7 +106,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     keep_hidden_in_place: bool = False
     in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
     _runtime_optimization: bool = False
-    _captured_greedy_head: Optional[tuple] = None
+    _captured_greedy_head: Optional[TwoLevelHead] = None
     kv_reuse_guard = None
     _pd_reuse_needs_full_replay: bool = False
 

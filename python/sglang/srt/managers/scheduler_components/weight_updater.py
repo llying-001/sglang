@@ -104,6 +104,11 @@ def _merge_checksum_payloads(role_payloads: List[Tuple[str, Dict]]) -> Dict:
     }
 
 
+def _with_note(message: str, note: Optional[str]) -> str:
+    """The reply's message with what `_refresh_draft_weight_copies` returned."""
+    return message if note is None else f"{message.rstrip('.')}. {note}"
+
+
 def _parse_runner_selector(selector: str) -> Set[str]:
     if selector == "all":
         return {"target", "draft"}
@@ -183,13 +188,26 @@ class SchedulerWeightUpdaterManager:
             )
         return success, message
 
-    def _refresh_draft_weight_copies(self) -> None:
+    def _invalidate_draft_weight_copies(self) -> None:
+        """Before the first write: from here to `_refresh_draft_weight_copies` no
+        forward uses a copy that must match the weights, whether or not the
+        caller paused generation."""
+        invalidate = getattr(self.draft_worker, "invalidate_weight_copies", None)
+        if invalidate is not None:
+            invalidate()
+
+    def _refresh_draft_weight_copies(self) -> Optional[str]:
         """Let the draft re-copy weights it derived from the model (a DFlash2
         draft's hot lm_head rows). Runs on the stage that hosts the draft after
-        any update path that may have written weights, failed ones included."""
+        any update path that may have written weights, failed ones included.
+        Returns what the reply should say about a copy that could not be made;
+        the update itself has not failed then."""
         refresh = getattr(self.draft_worker, "refresh_weight_copies", None)
-        if refresh is not None:
-            refresh()
+        note = refresh() if refresh is not None else None
+        if self._session is not None:
+            # A disk or IPC update inside a session: more writes may follow.
+            self._invalidate_draft_weight_copies()
+        return note
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
@@ -202,6 +220,7 @@ class SchedulerWeightUpdaterManager:
             )
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
+            self._invalidate_draft_weight_copies()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             for role, runner in self._select_runners():
@@ -213,7 +232,7 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
-            self._refresh_draft_weight_copies()
+            note = self._refresh_draft_weight_copies()
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
@@ -221,6 +240,7 @@ class SchedulerWeightUpdaterManager:
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
                 )
+            message = _with_note(message, note)
             if not success:
                 logger.error(message)
             return UpdateWeightFromDiskReqOutput(
@@ -404,6 +424,7 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightsFromIPCReqOutput(success=False, message=error)
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
+            self._invalidate_draft_weight_copies()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             for role, runner in self._select_runners():
@@ -413,7 +434,7 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
-            self._refresh_draft_weight_copies()
+            note = self._refresh_draft_weight_copies()
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
@@ -421,6 +442,7 @@ class SchedulerWeightUpdaterManager:
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
                 )
+            message = _with_note(message, note)
             if not success:
                 logger.error(message)
             control_request_barrier()
@@ -441,6 +463,7 @@ class SchedulerWeightUpdaterManager:
         if error := self._weight_update_error("begin_weight_update", recv_req.selector):
             return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()
+        self._invalidate_draft_weight_copies()
         for _, runner in self._select_runners(recv_req.selector):
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
@@ -463,18 +486,17 @@ class SchedulerWeightUpdaterManager:
                 errors.append(f"{role}: {error}")
         self._session = None
         # Session writes (tensor, distributed, plugin) all land before this point.
-        self._refresh_draft_weight_copies()
+        note = self._refresh_draft_weight_copies()
         error = " | ".join(errors) or None
         if error is not None:
             logger.error(error)
         # each group's replying rank must carry the outcome of every rank in its group
-        group_errors = [
-            e for e in control_request_all_gather_object(error) if e is not None
-        ]
-        return EndWeightUpdateReqOutput(
-            success=not group_errors,
-            message=" | ".join(dict.fromkeys(group_errors)) or "Success",
-        )
+        outcomes = control_request_all_gather_object((error, note))
+        group_errors = [e for e, _ in outcomes if e is not None]
+        message = " | ".join(dict.fromkeys(group_errors)) or "Success"
+        for rank_note in dict.fromkeys(n for _, n in outcomes):
+            message = _with_note(message, rank_note)
+        return EndWeightUpdateReqOutput(success=not group_errors, message=message)
 
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""

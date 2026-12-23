@@ -64,6 +64,7 @@ from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.lmhead_two_level import TwoLevelHead
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
 logger = logging.getLogger(__name__)
@@ -129,7 +130,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     """
 
     # Set in __init__; None for a runner built without it.
-    _captured_greedy_head: Optional[tuple] = None
+    _captured_greedy_head: Optional[TwoLevelHead] = None
 
     def __init__(
         self,

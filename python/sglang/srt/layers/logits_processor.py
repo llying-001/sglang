@@ -840,6 +840,7 @@ class LogitsProcessor(nn.Module):
         info = forward_batch.sampling_info
         if (
             self.greedy_head is None
+            or self.greedy_head.stale
             # may be bound after the greedy head was, and then computes the verify
             or self.verify_lm_head is not None
             or info is None
@@ -864,13 +865,17 @@ class LogitsProcessor(nn.Module):
         mode = forward_batch.forward_mode
         if self.greedy_head_is_draft:
             # The draft's prefill (EXTEND) takes a softmax and stays on the full head.
-            return mode == ForwardMode.DECODE or mode.is_draft_extend_v2()
+            return not self.greedy_head.stale and (
+                mode == ForwardMode.DECODE or mode.is_draft_extend_v2()
+            )
         from sglang.srt.model_executor.runner_utils.capture_mode import (
             get_capture_logits_variant,
             get_is_capture_mode,
         )
 
         if get_is_capture_mode():
+            # Also of a stale copy (a disk update recaptures before it is rebuilt): the
+            # graph holds the copy's addresses and is not picked until then.
             return (
                 mode.is_target_verify()
                 and get_capture_logits_variant() == VERIFY_ARGMAX_ONLY
