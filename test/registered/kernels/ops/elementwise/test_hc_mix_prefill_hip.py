@@ -166,6 +166,70 @@ class TestHcMixPrefillHip(CustomTestCase):
                 )
                 torch.testing.assert_close(got_n, srv_n, rtol=0, atol=0)
 
+    def test_combine_parts_row_slices(self):
+        # Attention-TP scatter hands each rank a row slice: residual rows and parts[:, rows]
+        # (strided). Each slice must match the same rows of the full combine.
+        rows = 2048
+        block = torch.randn(rows, HS, device="cuda").to(torch.bfloat16)
+        residual = (torch.randn(rows, HC * HS, device="cuda") * 3).to(torch.bfloat16)
+        parts = torch.randn(HS // 64, rows, HC, device="cuda") * 0.05
+        weight = (torch.randn(HC * HS, device="cuda") * 0.1).to(torch.bfloat16)
+        for branch_grid in (False, True):
+            full_c, full_n = hc_triton.hc_combine_parts(
+                block, residual, parts, HC, HS, weight, EPS, branch_grid=branch_grid
+            )
+            start = 0
+            for b, r, p in zip(
+                block.tensor_split(3),
+                residual.tensor_split(3),
+                parts.tensor_split(3, dim=1),
+            ):
+                n = r.shape[0]
+                with self.subTest(branch_grid=branch_grid, start=start):
+                    self.assertFalse(p.is_contiguous())
+                    self.assertTrue(
+                        hc_triton.hc_combine_parts_supported(b, r, p, HC, HS)
+                    )
+                    got_c, got_n = hc_triton.hc_combine_parts(
+                        b, r, p, HC, HS, weight, EPS, branch_grid=branch_grid
+                    )
+                    torch.testing.assert_close(
+                        got_c, full_c[start : start + n], rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        got_n, full_n[start : start + n], rtol=0, atol=0
+                    )
+                start += n
+        empty_c, empty_n = hc_triton.hc_combine_parts(
+            block[:0], residual[:0], parts[:, :0], HC, HS, weight, EPS
+        )
+        self.assertEqual(empty_c.shape, (0, HC * HS))
+        self.assertEqual(empty_n.shape, (0, HC * HS))
+
+    def test_gluon_up_misaligned_base(self):
+        # TDM needs 16-byte bases: an x two bytes off falls back to the Triton kernel.
+        from sglang.kernels.ops.gemm import hc_mix_gluon
+
+        rows = 3001
+        buf = torch.randn(rows * HC * HS + 8, device="cuda").to(torch.bfloat16)
+        x = buf[1 : 1 + rows * HC * HS].view(rows, HC * HS)
+        act = torch.empty(rows, R, device="cuda", dtype=torch.bfloat16)
+        self.assertNotEqual(x.data_ptr() % 16, 0)
+        self.assertFalse(hc_mix_gluon.up_prefill_supported(act, self.w_up, x, HC, HS))
+        self.assertTrue(
+            hc_mix_gluon.up_prefill_supported(act, self.w_up, x.clone(), HC, HS)
+        )
+        ref = _torch_mix(x, self.w_down, self.w_up)
+        got = hc_triton.hc_mix_prefill(x, self.w_down, self.w_up, HC, HS, True)
+        torch.testing.assert_close(got.float(), ref, rtol=2e-2, atol=2e-2)
+        out, parts = hc_triton.hc_mix_prefill_inject(
+            x, self.w_down, self.w_up, self.inject, HC, HS, True
+        )
+        torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(
+            parts, _torch_parts(x, self.inject), rtol=1e-4, atol=1e-4
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
