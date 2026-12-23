@@ -440,6 +440,12 @@ class Envs:
     # fewer, larger launches; about -8 to -16% indexer time. Rows are independent:
     # bit-identical.
     SGLANG_ROCM_QSA_PREFILL_LARGE_ROW_CHUNKS = EnvBool(False)
+    # QSA sparse prefill: the pool slots of the selected tokens are resolved over
+    # the flat [rows, topk] index array (qsa/sparse_attn.py), 512 elements per
+    # program and 4 per thread with 16-byte loads and stores, instead of one
+    # program per 2051-wide row with half its lanes idle; more slot gathers in
+    # flight, about -24% at 16K. Same lookup: bit-identical.
+    SGLANG_ROCM_QSA_PREFILL_RESOLVE_SLOTS_FLAT = EnvBool(False)
     # QSA indexer prefill scoring with request-relative logits
     # (triton_qsa_mqa_prefill_relative): 8 warps, one stage, and up to 8 key
     # tiles per program (the q tile loaded once per program) while the grid

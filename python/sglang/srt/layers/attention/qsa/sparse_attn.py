@@ -912,6 +912,101 @@ def _resolve_prefill_slots(
     tl.store(slots + row * ss_m + cols, slot, mask=cols < topk)
 
 
+@triton.jit
+def _entry_of_row(cu_q, num_entries, row):
+    """The last entry whose first row is at most ``row`` (empty entries skipped);
+    ``row`` must lie in ``[cu_q[0], cu_q[num_entries])``."""
+    lo = tl.full([], 0, tl.int32)
+    hi = lo + num_entries
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        below = tl.load(cu_q + mid) <= row
+        lo = tl.where(below, mid, lo)
+        hi = tl.where(below, hi, mid)
+    return lo
+
+
+@triton.jit
+def _resolve_prefill_slots_flat(
+    indices,
+    slots,
+    cu_q,
+    slot_table,
+    num_entries,
+    slot_rows,
+    total_rows,
+    topk,
+    st_m,
+    BLOCK: tl.constexpr,
+):
+    """``_resolve_prefill_slots`` over contiguous ``[rows, topk]`` arrays: each
+    program takes BLOCK <= topk consecutive elements, so at most two rows. A
+    block inside the entries' rows needs no mask, so its index loads and slot
+    stores are 16-byte vectors; a masked access on odd-width rows is not."""
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    offs = start + tl.arange(0, BLOCK)
+    row = start // topk
+    first = tl.load(cu_q).to(tl.int64) * topk
+    end = tl.minimum(tl.load(cu_q + num_entries).to(tl.int64), total_rows) * topk
+    entry = _entry_of_row(cu_q, num_entries, row)
+    next_entry = _entry_of_row(cu_q, num_entries, row + 1)
+    table_off = tl.where(
+        offs >= (row + 1) * topk,
+        (next_entry % slot_rows).to(tl.int64) * st_m,
+        (entry % slot_rows).to(tl.int64) * st_m,
+    )
+    if (start >= first) & (start + BLOCK <= end):
+        token = tl.load(indices + offs)
+        slot = tl.load(slot_table + table_off + token, mask=token >= 0, other=-1)
+        tl.store(slots + offs, slot)
+    else:
+        keep = (offs >= first) & (offs < end)
+        token = tl.load(indices + offs, mask=keep, other=-1)
+        slot = tl.load(slot_table + table_off + token, mask=token >= 0, other=-1)
+        tl.store(slots + offs, slot, mask=keep)
+
+
+def _resolve_slots(indices, slots, cu_q, slot_table, max_q):
+    total_q, topk = indices.shape
+    num_entries = cu_q.shape[0] - 1
+    if (
+        envs.SGLANG_ROCM_QSA_PREFILL_RESOLVE_SLOTS_FLAT.get()
+        and topk >= 16
+        and indices.is_contiguous()
+        and slots.is_contiguous()
+    ):
+        # The slot gathers are latency-bound: 4 elements per thread keep the
+        # most of them in flight (53.7 us at 16K x 2051 vs 68.7 us for 2048 / 4).
+        block = min(512, 1 << (topk.bit_length() - 1))
+        _resolve_prefill_slots_flat[(triton.cdiv(total_q * topk, block),)](
+            indices,
+            slots,
+            cu_q,
+            slot_table,
+            num_entries,
+            slot_table.shape[0],
+            total_q,
+            topk,
+            slot_table.stride(0),
+            BLOCK=block,
+            num_warps=max(1, block // 128),
+        )
+        return
+    _resolve_prefill_slots[(max_q, num_entries)](
+        indices,
+        slots,
+        cu_q,
+        slot_table,
+        slot_table.shape[0],
+        topk,
+        indices.stride(0),
+        slots.stride(0),
+        slot_table.stride(0),
+        BLOCK=triton.next_power_of_2(topk),
+        num_warps=4,
+    )
+
+
 def sparse_gqa_paged_prefill_triton(
     q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
 ):
@@ -942,19 +1037,7 @@ def sparse_gqa_paged_prefill_triton(
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert slot_table.stride(-1) == 1
     slots = torch.empty((total_q, topk), dtype=slot_table.dtype, device=indices.device)
-    _resolve_prefill_slots[(max_q, num_entries)](
-        indices,
-        slots,
-        cu_q,
-        slot_table,
-        slot_table.shape[0],
-        topk,
-        indices.stride(0),
-        slots.stride(0),
-        slot_table.stride(0),
-        BLOCK=triton.next_power_of_2(topk),
-        num_warps=4,
-    )
+    _resolve_slots(indices, slots, cu_q, slot_table, max_q)
     if (
         envs.SGLANG_ROCM_QSA_SPARSE_PREFILL_TDM.get()
         and torch.version.hip is not None
