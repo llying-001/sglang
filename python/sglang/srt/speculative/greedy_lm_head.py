@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -11,7 +12,50 @@ from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils.device import is_gfx1250_supported
 
+if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.lmhead_two_level import TwoLevelHead
+
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass
+class GreedyHeadBinding:
+    """The FP8 copy the target and the draft scan, and the lm_heads it was made from."""
+
+    # Also what keeps the copy's memory alive for the graphs captured on it.
+    head: TwoLevelHead
+    # (lm_head, LogitsProcessor) of the target, then of the draft.
+    models: tuple
+
+    def refresh(self) -> None:
+        """Bring the copy up to date in place after any weight update.
+
+        If that fails, the path is off for good: new forwards run the full head, and no
+        graph captured with the copy is replayed again (``greedy_head_retired``, and
+        ``verify_needs_argmax_only`` for the target's)."""
+        from sglang.kernels.ops.gemm import lmhead_two_level
+
+        if any(proc.greedy_head is not self.head for _, proc in self.models):
+            return
+        try:
+            (target_head, target_proc), (draft_head, draft_proc) = self.models
+            why = _unsupported(target_head, target_proc) or _unsupported(
+                draft_head, draft_proc
+            )
+            if target_head.weight.data_ptr() != draft_head.weight.data_ptr():
+                why = why or "the draft has its own lm_head"
+            if why is not None:
+                raise RuntimeError(why)
+            lmhead_two_level.rebuild_(self.head, target_head.weight.data)
+        except Exception:
+            for _, proc in self.models:
+                proc.greedy_head = None
+            logger.exception(
+                "Two-precision greedy lm_head off after a weight update: its FP8 copy could "
+                "not be rebuilt. Outputs stay those of the full lm_head; the draft's CUDA "
+                "graphs were captured with the copy and are no longer used, so decoding is "
+                "slower until a restart."
+            )
 
 
 def head_and_processor(model: torch.nn.Module):
@@ -20,6 +64,18 @@ def head_and_processor(model: torch.nn.Module):
     processors = [m for m in model.modules() if isinstance(m, LogitsProcessor)]
     head = getattr(model, "lm_head", None)
     return head, processors[0] if len(processors) == 1 else None
+
+
+def captured_greedy_head(model: torch.nn.Module) -> Optional[tuple]:
+    """(LogitsProcessor, its greedy head) for a runner about to capture ``model``, or None."""
+    _, processor = head_and_processor(model)
+    head = getattr(processor, "greedy_head", None)
+    return None if head is None else (processor, head)
+
+
+def greedy_head_retired(captured: Optional[tuple]) -> bool:
+    """Whether graphs captured with ``captured`` (``captured_greedy_head``) must not be replayed."""
+    return captured is not None and captured[0].greedy_head is not captured[1]
 
 
 def _unsupported(head: Any, processor: Any) -> Optional[str]:
@@ -60,7 +116,7 @@ def _unsupported(head: Any, processor: Any) -> Optional[str]:
 @torch.no_grad()
 def bind_greedy_head(
     *, target_runner: Any, draft_runner: Any, topk: int, hot_token_id: Any
-) -> Optional[tuple]:
+) -> Optional[GreedyHeadBinding]:
     """Build the FP8 copy and set ``greedy_head`` on both LogitsProcessors; None when off or not applicable."""
     if not envs.SGLANG_GFX1250_TWO_LEVEL_LM_HEAD.get():
         return None
@@ -92,19 +148,12 @@ def bind_greedy_head(
     target_proc.greedy_head = draft_proc.greedy_head = head
     draft_proc.greedy_head_is_draft = True
     logger.info(
-        "Two-precision greedy lm_head on: %d rows, %.2f GB for the FP8 copy.",
+        "Two-precision greedy lm_head on: %d rows, %.2f GB for the FP8 copy, %.2f GB left "
+        "before graph capture (each verify size now records two graphs).",
         target_head.weight.shape[0],
         head.nbytes() / 1e9,
+        torch.cuda.mem_get_info()[0] / 1e9,
     )
-    return target_proc, target_head
-
-
-@torch.no_grad()
-def refresh_greedy_head(source: tuple) -> None:
-    """Rebuild the FP8 copy in place after a weight update; captured graphs keep their pointers."""
-    from sglang.kernels.ops.gemm import lmhead_two_level
-
-    processor, lm_head = source
-    new = lmhead_two_level.build(lm_head.weight.data)
-    for name in ("weight", "scale", "err", "norm"):
-        getattr(processor.greedy_head, name).copy_(getattr(new, name))
+    return GreedyHeadBinding(
+        head=head, models=((target_head, target_proc), (draft_head, draft_proc))
+    )

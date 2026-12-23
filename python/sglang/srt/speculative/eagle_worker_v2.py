@@ -109,6 +109,7 @@ from sglang.srt.speculative.eagle_worker_common import (
     prepare_for_draft_extend,
     run_eagle_verify,
 )
+from sglang.srt.speculative.greedy_lm_head import GreedyHeadBinding, bind_greedy_head
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
@@ -195,8 +196,8 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 class EagleDraftWorker(EagleDraftWorkerBase):
     # A class default: StandaloneDraftWorker skips this __init__.
     draft_lm_head_nvfp4: bool = False
-    # The target LogitsProcessor and lm_head whose FP8 scan copy both models use.
-    greedy_head_source: Optional[tuple] = None
+    # The FP8 scan copy of the lm_head that both models use, None when off.
+    greedy_head: Optional[GreedyHeadBinding] = None
 
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
@@ -487,9 +488,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
     def _maybe_build_greedy_head(self):
         """Give the target and the draft one FP8 copy of their shared BF16 lm_head (gfx1250)."""
-        from sglang.srt.speculative.greedy_lm_head import bind_greedy_head
-
-        self.greedy_head_source = bind_greedy_head(
+        self.greedy_head = bind_greedy_head(
             target_runner=self.target_worker.model_runner,
             draft_runner=self.draft_runner,
             topk=self.topk,
@@ -498,10 +497,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
     def refresh_weight_copies(self) -> None:
         """Re-derive the copies of the target's current head: greedy scan, draft NVFP4."""
-        if self.greedy_head_source is not None:
-            from sglang.srt.speculative.greedy_lm_head import refresh_greedy_head
-
-            refresh_greedy_head(self.greedy_head_source)
+        if self.greedy_head is not None:
+            self.greedy_head.refresh()
         if not self.draft_lm_head_nvfp4:
             return
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (

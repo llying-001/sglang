@@ -35,6 +35,8 @@ ACCUM_REL = 2.0**-10
 BOUND_SLACK = 1.0 + 2.0**-10
 # Absolute slack for flushed denormals.
 BOUND_TINY = 1e-6
+# ``err`` of a row whose copy may not match its weight: a valid bound for any contents, so the row is recomputed.
+STALE_ERR = 1e30
 MAX_K = 2560
 MAX_M = 64
 SCAN_BN, SCAN_BK = 128, 64
@@ -65,28 +67,48 @@ def _pow2_scale(amax: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def build(weight: torch.Tensor, chunk: int = 16384) -> TwoLevelHead:
+def build(weight: torch.Tensor, chunk: int = 1024) -> TwoLevelHead:
     assert weight.dtype == torch.bfloat16 and weight.dim() == 2
     assert weight.shape[1] <= MAX_K
-    n, k = weight.shape
-    q = torch.empty((n, k), dtype=F8, device=weight.device)
-    scale, err, norm = (
-        torch.empty(n, dtype=torch.float32, device=weight.device) for _ in range(3)
+    n = weight.shape[0]
+    head = TwoLevelHead(
+        torch.empty(weight.shape, dtype=F8, device=weight.device),
+        *(torch.empty(n, dtype=torch.float32, device=weight.device) for _ in range(3)),
     )
-    for i in range(0, n, chunk):
-        w = weight[i : i + chunk].float()
-        s = _pow2_scale(w.abs().amax(1))
-        qi = (w / s[:, None]).to(F8)
-        back = qi.float() * s[:, None]
-        q[i : i + chunk] = qi
-        scale[i : i + chunk] = s
-        d = (w - back).double().norm(dim=1) + ACCUM_REL * w.double().norm(dim=1)
-        err[i : i + chunk] = (d * BOUND_SLACK).float()
-        norm[i : i + chunk] = (back.double().norm(dim=1) * BOUND_SLACK).float()
-    return TwoLevelHead(q, scale, err, norm)
+    rebuild_(head, weight, chunk)
+    return head
 
 
-def applies(x: torch.Tensor, w: torch.Tensor) -> bool:
+@torch.no_grad()
+def rebuild_(head: TwoLevelHead, weight: torch.Tensor, chunk: int = 1024) -> None:
+    """Rewrite ``head`` for the current ``weight`` in place, ``chunk`` rows of scratch at a time.
+
+    Every ``err`` is STALE_ERR before anything else changes, and a chunk's own comes last. So at any point, also
+    where an exception stops it, a row either describes the current weight or has a bound that holds for any
+    contents and is always recomputed: a graph captured on these tensors never drops the argmax."""
+    assert weight.dtype == torch.bfloat16 and weight.shape == head.weight.shape
+    try:
+        head.err.fill_(STALE_ERR)
+        for i in range(0, weight.shape[0], chunk):
+            rows = slice(i, i + chunk)
+            w = weight[rows].float()
+            s = _pow2_scale(w.abs().amax(1))
+            q = (w / s[:, None]).to(F8)
+            back = q.float() * s[:, None]
+            head.weight[rows] = q
+            head.scale[rows] = s
+            head.norm[rows] = (back.double().norm(dim=1) * BOUND_SLACK).float()
+            d = (w - back).double().norm(dim=1) + ACCUM_REL * w.double().norm(dim=1)
+            head.err[rows] = (d * BOUND_SLACK).float()
+    finally:
+        if weight.is_cuda:
+            # The next forward may run on another stream.
+            torch.cuda.current_stream().synchronize()
+
+
+def applies(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None
+) -> bool:
     return (
         x.dim() == w.dim() == 2
         and 0 < x.shape[0] <= MAX_M
@@ -96,6 +118,7 @@ def applies(x: torch.Tensor, w: torch.Tensor) -> bool:
         and x.shape[1] == w.shape[1] <= MAX_K
         and w.shape[1] % SCAN_BK == 0
         and w.shape[0] % SCAN_BN == 0
+        and (out is None or out.dtype == torch.float32)
     )
 
 
@@ -279,13 +302,24 @@ def two_level_logits(
     x: torch.Tensor, w: torch.Tensor, head: TwoLevelHead, out: torch.Tensor | None = None
 ) -> torch.Tensor:
     """FP32 ``[M, N]`` whose argmax is that of the BF16 head; ``-inf`` where a row was ruled out."""
-    assert applies(x, w)
+    assert applies(x, w, out)
     m, k = x.shape
     n = w.shape[0]
-    dev = x.device
     if out is None or tuple(out.shape) != (m, n) or not out.is_contiguous():
-        out = torch.empty((m, n), dtype=torch.float32, device=dev)
-    assert out.dtype == torch.float32
+        out = torch.empty((m, n), dtype=torch.float32, device=x.device)
+    c, limit, xn, dn = scan(x, head)
+    _refine_kernel[(n // REFINE_BN,)](
+        x, w, c, limit, xn, dn, head.err, head.norm, out, m, n,
+        k, max(16, triton.next_power_of_2(m)), REFINE_BN, REFINE_BK, BOUND_TINY, num_warps=4, num_stages=2,
+    )  # fmt: skip
+    return out
+
+
+def scan(x: torch.Tensor, head: TwoLevelHead) -> tuple[torch.Tensor, ...]:
+    """The FP8 pass: (c ``[M, N]``, limit ``[M]``, |x| ``[M]``, |x - x'| ``[M]``), see the module docstring."""
+    m, k = x.shape
+    n = head.weight.shape[0]
+    dev = x.device
     q = torch.empty((2 * m, k), dtype=F8, device=dev)
     s = torch.empty(2 * m, dtype=torch.float32, device=dev)
     xn, dn, limit = (torch.empty(m, dtype=torch.float32, device=dev) for _ in range(3))
@@ -301,8 +335,4 @@ def two_level_logits(
         k, bm, SCAN_BN, SCAN_BK, BOUND_TINY, num_warps=4, num_stages=3,
     )  # fmt: skip
     _limit_kernel[(m,)](low, limit, m, tiles, triton.next_power_of_2(tiles), num_warps=4)
-    _refine_kernel[(n // REFINE_BN,)](
-        x, w, c, limit, xn, dn, head.err, head.norm, out, m, n,
-        k, bm, REFINE_BN, REFINE_BK, BOUND_TINY, num_warps=4, num_stages=2,
-    )  # fmt: skip
-    return out
+    return c, limit, xn, dn
