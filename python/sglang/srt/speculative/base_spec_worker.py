@@ -146,9 +146,15 @@ class EagleDraftWorkerBase(ABC):
         self._specialized_graph_memory_usage: dict[str, float] = {}
         self._specialized_graph_time_usage: dict[str, float] = {}
 
-    def refresh_weight_copies(self) -> None:
-        """Re-derive weights the draft copied from the target, after an online update."""
+    def invalidate_weight_copies(self) -> None:
+        """Stop using copies that must match the weights: an online update is about to
+        write them, and forwards may run before ``refresh_weight_copies``."""
         return
+
+    def refresh_weight_copies(self) -> Optional[str]:
+        """Re-derive weights the draft copied from the target, after an online update.
+        Returns a sentence for the reply when the server runs slower without a copy."""
+        return None
 
     @abstractmethod
     def draft():

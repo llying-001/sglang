@@ -414,6 +414,9 @@ class Envs:
     SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
+    # gfx1250, EAGLE/MTP top-1, TP1: greedy verify and draft steps scan an FP8 copy of the
+    # BF16 lm_head and recompute only rows that can be the argmax; the argmax is unchanged.
+    SGLANG_GFX1250_TWO_LEVEL_LM_HEAD = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's

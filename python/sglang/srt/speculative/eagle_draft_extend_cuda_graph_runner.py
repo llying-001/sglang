@@ -49,10 +49,15 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.draft_checkpoint import refresh_track_indices, track_indices
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
+from sglang.srt.speculative.greedy_lm_head import (
+    captured_greedy_head,
+    greedy_head_retired,
+)
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.lmhead_two_level import TwoLevelHead
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
 
@@ -101,6 +106,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     keep_hidden_in_place: bool = False
     in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
     _runtime_optimization: bool = False
+    _captured_greedy_head: Optional[TwoLevelHead] = None
     kv_reuse_guard = None
     _pd_reuse_needs_full_replay: bool = False
 
@@ -150,6 +156,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         self.capture_forward_mode = self.forward_mode
         self.capture_hidden_mode = CaptureHiddenMode.LAST
+        self._captured_greedy_head = captured_greedy_head(model_runner.model)
 
         self.capture_bs, _ = get_batch_sizes_to_capture(model_runner)
 
@@ -378,6 +385,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         return ShapeKey(size=bs, attention_variant=attention_variant)
 
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if greedy_head_retired(self._captured_greedy_head):
+            return False
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
         # eager. (Unset widths pass: not every path fills the field yet.)
@@ -785,6 +794,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 if out.next_token_logits is None
                 else out.next_token_logits[:raw_bs]
             ),
+            argmax_only=out.argmax_only,
             # The unchanged megakernel batch consumes the graph-owned rows before
             # replay; every other path detaches the recurrent state from that buffer.
             hidden_states=(

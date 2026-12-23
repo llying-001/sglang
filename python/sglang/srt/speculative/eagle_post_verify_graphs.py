@@ -228,6 +228,9 @@ class EaglePostVerifyGraphs:
             or (batch.return_logprob and is_vocab_sharded)
         ):
             return None
+        if not info.facts.all_greedy or batch.return_logprob:
+            # the graph samples from these logits, without this output's marker
+            logits_output.require_full_logits("a sampled verify")
         return (
             len(batch.seq_lens),
             bool(info.facts.all_greedy),
