@@ -933,7 +933,7 @@ def _use_sparse_prefill_tdm(q, k_cache, v_cache, out, slots) -> bool:
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q, out=None
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -945,7 +945,8 @@ def sparse_gqa_paged_prefill_triton(
     per request (zigzag prev blocks, then next blocks) over one table row per
     request. ``max_q`` is the longest entry's query count, from host lengths.
     The selected tokens, the current chunk's included, must already be in the
-    pool.
+    pool. ``out``, shaped and typed like ``q``, receives the result; it must not
+    overlap an input, nor an output gate the caller applies to it afterwards.
 
     The slots are resolved in a pass of their own: looking them up inside the
     attention loop puts a second dependent load in front of every K/V load and
@@ -954,7 +955,8 @@ def sparse_gqa_paged_prefill_triton(
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
     num_entries = cu_q.shape[0] - 1
-    out = torch.empty_like(q)
+    if out is None:
+        out = torch.empty_like(q)
     if total_q == 0 or num_entries == 0:
         return out
     indices = indices[:total_q]

@@ -147,13 +147,13 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         captured = {}
 
         def fake_paged(
-            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, **kwargs
         ):
             captured["q_shape"] = tuple(q.shape)
             captured["k_cache"] = k_cache
             captured["v_cache"] = v_cache
             captured["slot_table"] = slot_table
-            captured["max_q"] = max_q
+            captured["max_q"] = kwargs["max_q"]
             captured["cu_q"] = cu_q.tolist()
             captured["kv_lens"] = kv_lens.tolist()
             return torch.ones_like(q)
@@ -183,7 +183,7 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         captured = {}
 
         def fake_paged(
-            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, **kwargs
         ):
             captured["slot_table"] = slot_table
             return torch.zeros_like(q)
@@ -204,7 +204,7 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         captured = {}
 
         def fake_paged(
-            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, **kwargs
         ):
             captured["slot_table"] = slot_table
             return torch.zeros_like(q)
@@ -221,7 +221,7 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         total_valid = sum(case.extend_lens)
 
         def fake_paged(
-            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, **kwargs
         ):
             self.assertEqual(q.shape[0], total_valid)
             return torch.full_like(q, 2.0)
@@ -262,6 +262,36 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
                 # Without it the kernel entry reads the longest entry back.
                 self.assertEqual(kernel.call_args.kwargs["max_q"], 16)
         self.assertEqual(pack.call_args.kwargs["cu_k"].tolist(), [0, 80, 124])
+
+    def test_cached_prefix_writes_the_callers_output_buffer(self):
+        """The kernel gets forward_batch._attn_output only where it has the rows
+        and dtype of the q it runs on; elsewhere the caller copies as before."""
+        rows, width = 28, 4 * 16
+        wide = torch.empty(rows + 4, 2 * width, dtype=torch.bfloat16)
+        exact = torch.empty(rows, width, dtype=torch.bfloat16)
+        for name, buffer, padded_rows, taken in (
+            ("exact", exact, 0, True),
+            ("other dtype", exact.float(), 0, False),
+            ("strided", wide[:rows, ::2], 0, False),
+            ("more rows", wide.view(-1, width)[: rows + 4], 4, False),
+            ("none", None, 0, False),
+        ):
+            with self.subTest(buffer=name):
+                case = _make_backend_and_batch(num_padded_rows=padded_rows)
+                case.batch._attn_output = buffer
+                kernel = Mock(side_effect=lambda q, *args, **kwargs: torch.ones_like(q))
+                if taken:
+                    kernel.side_effect = lambda *args, max_q, out: out.fill_(1)
+                with patch.object(
+                    qsa_backend_module, "sparse_gqa_paged_prefill_triton", kernel
+                ):
+                    result = _forward_extend(case)
+                if taken:
+                    self.assertEqual(result.data_ptr(), buffer.data_ptr())
+                else:
+                    self.assertIsNone(kernel.call_args.kwargs["out"])
+                self.assertEqual(result.shape, (rows + padded_rows, width))
+                self.assertTrue(bool((result[:rows] == 1).all()))
 
     def test_save_kv_cache_false_keeps_packed_fallback(self):
         case = _make_backend_and_batch(with_metadata=True)

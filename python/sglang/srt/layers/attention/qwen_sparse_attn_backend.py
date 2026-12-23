@@ -2006,6 +2006,18 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             if slot_table.stride(-1) != 1:
                 slot_table = slot_table.contiguous()
+            # Write the caller's buffer when it has q's layout: a prefill graph
+            # copies any other result into it.
+            out = getattr(forward_batch, "_attn_output", None)
+            if (
+                out is not None
+                and out.dtype == q.dtype
+                and out.is_contiguous()
+                and out.numel() == q.numel()
+            ):
+                out = out.view(q.shape)
+            else:
+                out = None
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
                 kv_layer.key(),
@@ -2016,6 +2028,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lens_tensor,
                 layer.scaling,
                 max_q=max(extend_lens, default=1),
+                out=out,
             )
             return self._pad_extend_output(output, num_output_rows)
 

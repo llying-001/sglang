@@ -4,9 +4,11 @@ the kernel run on lengths uploaded from the host.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention import graph_utils
 from sglang.srt.layers.attention.qsa import sparse_attn
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -96,6 +98,7 @@ class _Case:
             head_dim=HEAD_DIM,
             qk_head_dim=HEAD_DIM,
             v_head_dim=HEAD_DIM,
+            is_cross_attention=False,
             scaling=SCALE,
         )
 
@@ -178,6 +181,57 @@ class TestQSAPrefillSyncFree(CustomTestCase):
                 return
             case.run()
             out = self._sync_free(lambda: case.run(save_kv_cache=False))
+            self.assertTrue(torch.equal(out, case.expected()))
+
+        self._each_case(check)
+
+    def test_output_lands_in_the_callers_buffer(self):
+        """A cached-prefix extend writes _attn_output itself, gate included, and
+        leaves the rows past its own alone."""
+
+        def check(case):
+            rows = len(case.q)
+            gate = _rows(*case.q.shape)
+            expected = case.run(output_gate=gate)
+            buffer = torch.full((rows + 3, case.q.shape[1]), 7).to(case.q)
+            case.batch._attn_output = buffer[:rows]
+            out = self._sync_free(lambda: case.run(output_gate=gate))
+            self.assertTrue(torch.equal(out, expected))
+            self.assertTrue(bool((buffer[rows:] == 7).all()))
+            in_place = not case.fresh and rows == case.rows
+            self.assertEqual(out.data_ptr() == buffer.data_ptr(), in_place)
+
+        self._each_case(check)
+
+    def test_padded_batch_returns_the_buffer_the_kernel_wrote(self):
+        """The caller that narrows a padded extend to its real rows gets them in
+        its own buffer, without a copy, and zeroes the rest."""
+
+        def check(case):
+            if case.fresh or len(case.q) == case.rows:
+                return
+            case.batch.positions = torch.arange(len(case.q), device="cuda")
+            case.batch._attn_output, case.batch.mha_return_lse = None, False
+            forward, returned = case.backend.forward, []
+            case.backend.forward = lambda *a, **kw: (
+                returned.append(forward(*a, **kw)) or returned[-1]
+            )
+            with patch.object(
+                graph_utils, "get_attn_backend", return_value=case.backend
+            ):
+                out = self._sync_free(
+                    lambda: graph_utils._attention_on_real_rows(
+                        case.layer,
+                        case.rows,
+                        case.q,
+                        case.k,
+                        case.v,
+                        case.batch,
+                        True,
+                        topk_indices=case.indices,
+                    )
+                )
+            self.assertEqual(returned[0].data_ptr(), out.data_ptr())
             self.assertTrue(torch.equal(out, case.expected()))
 
         self._each_case(check)
