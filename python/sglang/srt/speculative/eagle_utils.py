@@ -1453,7 +1453,7 @@ def _check_fused_chain_verify(
         verify_input,
         batch,
         logits_output,
-        logits,
+        logits.float(),  # the stock path's dtype (SGLANG_OPT_SPEC_ARGMAX_IN_HEAD_DTYPE)
         sampling_info,
         watermark=False,
         simulated_acc_len_rng=simulated_acc_len_rng,
