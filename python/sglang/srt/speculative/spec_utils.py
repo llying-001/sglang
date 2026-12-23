@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import os
 from contextlib import contextmanager
@@ -985,12 +986,14 @@ def _versions(*tensors: torch.Tensor) -> Optional[tuple[int, ...]]:
     return tuple(t._version for t in tensors)
 
 
-# SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: the verify rounds of this process reuse the last indices.
-_VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
-    VerifyTrackIndices()
-    if envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS.get()
-    else None
-)
+@functools.lru_cache(maxsize=1)
+def _verify_track_indices() -> Optional[VerifyTrackIndices]:
+    """SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: the verify rounds of this process reuse
+    the last indices. Not built at import: the default asks the GPU for its arch, and the
+    HTTP server process imports this module too."""
+    if envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS.get():
+        return VerifyTrackIndices()
+    return None
 
 
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
@@ -1025,8 +1028,9 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
             -1 if req.bidir_prefix_len >= 0 else req.kv.mamba_next_track_idx
             for req in batch.reqs
         ]
-    if track_positions is None and _VERIFY_TRACK_INDICES is not None:
-        _VERIFY_TRACK_INDICES.set_from_reqs(batch)
+    reuse = _verify_track_indices() if track_positions is None else None
+    if reuse is not None:
+        reuse.set_from_reqs(batch)
     else:
         set_mamba_track_indices_from_reqs(batch, track_positions)
     batch.mamba_track_mask = None

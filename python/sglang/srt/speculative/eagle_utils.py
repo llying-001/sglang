@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 import math
 from contextlib import contextmanager
@@ -73,9 +74,6 @@ _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
-# SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY: a greedy chain verify with its commit outputs
-# in two launches (fused_chain_greedy_verify).
-_FUSED_CHAIN_VERIFY = envs.SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY.get()
 
 LocalKeysFn = Callable[[Any], Optional[torch.Tensor]]
 
@@ -1279,10 +1277,13 @@ def _draw_simulated_acc_len(max_len: int, generator: Optional[torch.Generator]) 
     return draw.acc_len(generator)
 
 
+@functools.lru_cache(maxsize=1)
 def fused_chain_verify_enabled() -> bool:
-    """SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY as read at import: callers skip the fused
-    accept, and everything they would compute for it, when it is off."""
-    return _FUSED_CHAIN_VERIFY
+    """SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY (fused_chain_greedy_verify) as read by the first
+    verify: callers skip the fused accept, and everything they would compute for it, when
+    it is off. Not read at import: the default asks the GPU for its arch, and the HTTP
+    server process imports this module too."""
+    return envs.SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY.get()
 
 
 def fused_chain_greedy_verify(
@@ -1311,7 +1312,7 @@ def fused_chain_greedy_verify(
     custom logit processor (its commit may cut the accept), one TP rank (ROCm
     broadcasts a greedy accept to the others).
     """
-    if not _FUSED_CHAIN_VERIFY or batch.forward_mode.is_idle() or watermark:
+    if not fused_chain_verify_enabled() or batch.forward_mode.is_idle() or watermark:
         return None
     from sglang.kernels.ops.speculative.chain_greedy_verify import (
         chain_greedy_verify,

@@ -2,6 +2,8 @@
 back in one allocation reach the host in one copy, anything else in two, and the
 result holds the same values, shapes and dtypes either way."""
 
+import subprocess
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -29,7 +31,7 @@ def _copy(result, joined_on=True):
     result.copy_done = SimpleNamespace(record=lambda: None)
     with (
         mock.patch.object(utils, "_async_d2h", d2h),
-        mock.patch.object(utils, "_JOIN_RESULT_D2H", joined_on),
+        mock.patch.object(utils, "_joins_result_d2h", lambda: joined_on),
     ):
         result.copy_to_cpu(return_logprob=False, return_hidden_states=False)
     return copies
@@ -88,6 +90,27 @@ class TestJoinResultD2H(CustomTestCase):
         self.assertIsNone(_joined_view(both[:8], None))
         self.assertIsNone(_joined_view([[1, 2]], both[8:]))
         self.assertIsNone(_joined_view(both[:0], both[:2]))
+
+    def test_import_does_not_touch_the_gpu(self):
+        # The HTTP server / tokenizer process imports the scheduler's modules. A GPU query
+        # there would give that process a device context, and hang it on a wedged card.
+        code = """
+import torch
+from sglang.srt import environ
+
+queries = []
+def query(*args):
+    queries.append(args)
+    raise RuntimeError("no device")
+
+torch.cuda.get_device_properties = query
+environ._default_hip = lambda: True
+import sglang.srt.entrypoints.http_server
+assert not queries, queries
+assert environ.envs.SGLANG_OPT_SPEC_JOIN_RESULT_D2H.get() is False and queries
+"""
+        run = subprocess.run([sys.executable, "-c", code], capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr.decode()[-2000:])
 
 
 if __name__ == "__main__":
