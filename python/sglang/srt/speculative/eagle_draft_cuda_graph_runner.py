@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import functools
+import logging
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
+from sglang.kernels.ops.speculative.draft_chain import DraftLoopBuffers
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
@@ -49,7 +51,10 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.eagle_info import EagleDraftInput
-from sglang.srt.speculative.eagle_utils import get_draft_recurrent_hidden_state_spec
+from sglang.srt.speculative.eagle_utils import (
+    get_draft_recurrent_hidden_state_spec,
+    per_step_draft_out_cache_loc,
+)
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device_timer import device_timer_ctx
@@ -57,7 +62,10 @@ from sglang.srt.utils.device_timer import device_timer_ctx
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
+logger = logging.getLogger(__name__)
+
 _GREEDY_VARIANT = "greedy"
+_SPEC_STEP_CHECK = envs.SGLANG_SPEC_STEP_CHECK.get()
 
 
 @dataclass
@@ -324,6 +332,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             model_runner.model, "draft_step_fold"
         )
         self.draft_step_folds = []  # keeps the captured graphs' folds alive
+        self._init_static_draft_loop()
 
         # Capture
         try:
@@ -343,6 +352,103 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # where the glue graph saves latency; draft metadata is cheaper and
         # already amortised over speculative_num_steps.
         self._metadata_glue = None
+
+    # -----------------------------------------------------------------
+    # Static draft loop (SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP)
+    # -----------------------------------------------------------------
+    # DraftLoopBuffers over all captured batch sizes: [num_steps, max_bs] write slots
+    # and [max_bs, num_steps] draft tokens; None: the stock loop.
+    _draft_loop: Optional[DraftLoopBuffers] = None
+
+    def _init_static_draft_loop(self) -> None:
+        can_use = getattr(self.eagle_worker, "can_use_static_draft_loop", None)
+        if (
+            can_use is None
+            or not can_use(self.max_bs)
+            or self.speculative_num_steps != self.eagle_worker.speculative_num_steps
+            or self.captured_req_width != 1
+            or self.make_draft_step_fold is not None
+            or self._cache_loc_dtype() != torch.int64
+        ):
+            return
+        # Private to this runner: the draft tokens are the loop's output, read after
+        # the replay.
+        self._draft_loop = DraftLoopBuffers(
+            step_cache_locs=torch.zeros(
+                (self.speculative_num_steps, self.max_bs),
+                dtype=torch.int64,
+                device=self.device,
+            ),
+            draft_tokens=torch.zeros(
+                (self.max_bs, self.speculative_num_steps),
+                dtype=torch.int64,
+                device=self.device,
+            ),
+        )
+
+    def _draft_loop_views(self, bs: int) -> DraftLoopBuffers:
+        loop = self._draft_loop
+        return DraftLoopBuffers(
+            step_cache_locs=loop.step_cache_locs[:, :bs],
+            draft_tokens=loop.draft_tokens[:bs],
+        )
+
+    def _stage_draft_loop(
+        self, forward_batch: ForwardBatch, raw_bs: int, copy_dsts, copy_srcs
+    ) -> None:
+        """What the stock loop writes at its start, as fields of the staging copy:
+        per_step_draft_out_cache_loc of the write slots, one field per step (a
+        transposed field has no unit column stride, which the small-field copy
+        needs), and the first draft token. Padded rows stay zero."""
+        loop = self._draft_loop
+        locs = forward_batch.out_cache_loc.view(raw_bs, self.speculative_num_steps)
+        for step in range(self.speculative_num_steps):
+            copy_dsts.append(loop.step_cache_locs[step, :raw_bs])
+            copy_srcs.append(locs[:, step])
+        copy_dsts.append(loop.draft_tokens[:raw_bs, 0])
+        copy_srcs.append(forward_batch.spec_info.topk_index[:, 0])
+
+    _draft_loop_checks = 0
+
+    def _check_draft_loop(self, bs: int, positions, mrope) -> None:
+        """SGLANG_SPEC_STEP_CHECK, after the replay: the staged write slots against
+        per_step_draft_out_cache_loc, the first draft token against the loop's
+        input, and the positions the loop leaves (``positions`` / ``mrope`` are
+        their values before it). Syncs. The top-1 of each step has no second
+        source here; test_static_draft_loop.py compares it with the stock kernel."""
+        loop, buffers = self._draft_loop_views(bs), self.buffers
+        forwards = self.speculative_num_steps - 1
+        pairs = {
+            "write slots": (
+                per_step_draft_out_cache_loc(
+                    buffers.out_cache_loc[: bs * self.speculative_num_steps],
+                    bs,
+                    1,
+                    self.speculative_num_steps,
+                ),
+                loop.step_cache_locs,
+            ),
+            "first token": (buffers.topk_index[:bs, 0], loop.draft_tokens[:, 0]),
+            "positions": (positions, buffers.positions[:bs]),
+        }
+        if self.model_runner.model_config.model_is_mrope:
+            pairs["mrope positions"] = (
+                mrope + forwards,
+                buffers.mrope_positions[:, :bs],
+            )
+        for name, (want, got) in pairs.items():
+            if not torch.equal(want, got):
+                raise RuntimeError(
+                    f"SGLANG_SPEC_STEP_CHECK: the static draft loop differs in "
+                    f"{name}: stock {want.tolist()}, static {got.tolist()}"
+                )
+        cls = EAGLEDraftCudaGraphRunner
+        cls._draft_loop_checks += 1
+        if cls._draft_loop_checks in (1, 100, 1000, 10000):
+            logger.info(
+                "SGLANG_SPEC_STEP_CHECK: %d static draft loops matched",
+                cls._draft_loop_checks,
+            )
 
     def _replay_graph(self, shape_key, forward_batch):
         with self.model_context():
@@ -573,6 +679,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 batch_size=num_seqs, num_steps=self.speculative_num_steps
             )
             self.draft_step_folds.append(forward_batch.draft_step_fold)
+        if self._draft_loop is not None:
+            forward_batch.draft_loop_buffers = self._draft_loop_views(num_seqs)
 
         def run_stock(greedy: bool):
             output_cache_loc_backup = forward_batch.out_cache_loc
@@ -584,7 +692,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
             forward_batch.spec_info.dsa_topk_indices = dsa_topk_indices_backup
-            forward_batch.positions.sub_(self.eagle_worker.speculative_num_steps - 1)
+            if self._draft_loop is None:
+                # else the loop's last step rewound them in its top-1 launch
+                forward_batch.positions.sub_(
+                    self.eagle_worker.speculative_num_steps - 1
+                )
             self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
             return ret
 
@@ -701,6 +813,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             if buffers.dsa_seed_topk is not None:
                 buffers.dsa_seed_topk.zero_()
             buffers.req_pool_indices.zero_()
+            if self._draft_loop is not None:
+                self._draft_loop.step_cache_locs.zero_()
+                self._draft_loop.draft_tokens.zero_()
 
         num_tokens = bs * self.captured_req_width
 
@@ -753,6 +868,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
             copy_srcs.append(forward_batch.bootstrap_room_ids_int)
+        if self._draft_loop is not None:
+            self._stage_draft_loop(forward_batch, raw_bs, copy_dsts, copy_srcs)
         _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
@@ -833,8 +950,16 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             variant_label=self._sampling_variant(forward_batch),
             attention_variant=self._resolve_attention_variant(forward_batch, bs),
         )
+        checks_loop = _SPEC_STEP_CHECK and self._draft_loop is not None
+        if checks_loop:
+            before = (
+                buffers.positions[:bs].clone(),
+                buffers.mrope_positions[:, :bs].clone(),
+            )
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft"):
             out = self._replay_graph(shape_key, forward_batch)
+        if checks_loop:
+            self._check_draft_loop(bs, *before)
         if self.buffers.dsa_seed_topk is not None:
             forward_batch.spec_info.dsa_topk_indices = None
 
