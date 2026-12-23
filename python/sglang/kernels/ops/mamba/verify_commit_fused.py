@@ -182,7 +182,6 @@ def _copy_entry(
 
 @triton.jit
 def _replay_to_step(
-    ssm_ptr,
     u_ptr,
     k_ptr,
     g_ptr,
@@ -324,7 +323,6 @@ def _fused_verify_commit_kernel(
                 h0 = tl.load(ssm_ptr + s_off, mask=m, other=0.0).to(tl.float32)
                 if do_main:
                     h = _replay_to_step(
-                        ssm_ptr,
                         u_ptr,
                         k_ptr,
                         g_ptr,
@@ -349,7 +347,6 @@ def _fused_verify_commit_kernel(
                 if HAS_TRACK:
                     if do_trk:
                         h = _replay_to_step(
-                            ssm_ptr,
                             u_ptr,
                             k_ptr,
                             g_ptr,

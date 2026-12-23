@@ -74,7 +74,7 @@ def _row_argmax_partial_kernel(
     tl.store(partial_indices + out_offset, split * BLOCK + local_index)
 
 
-@triton.jit(do_not_specialize=["BS", "sim_len"])
+@triton.jit(do_not_specialize=["sim_len"])
 def _chain_greedy_finish_kernel(
     partial_vals,
     partial_indices,
@@ -98,7 +98,6 @@ def _chain_greedy_finish_kernel(
     # the committed lengths' relay: publish_lens[req_pool_indices[b]] (PUBLISH)
     publish_lens,
     req_pool_indices,
-    BS,
     sim_len,
     SEQ_STRIDE: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -385,7 +384,6 @@ def chain_greedy_verify(
         ids,
         publish_lens if publish else new_seq_lens,
         req_pool_indices if publish else seq_lens,
-        bs,
         int(simulated_acc_len) if simulate else 0,
         SEQ_STRIDE=seq_lens.stride(0),
         WIDTH=width,
