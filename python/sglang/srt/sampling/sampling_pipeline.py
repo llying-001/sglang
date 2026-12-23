@@ -94,6 +94,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         `uncommitted_output_ids`: per row, the output ids the queued results have yet to
         append, read by the custom logit processors.
         """
+        logits_output.require_full_logits("sampling")
         sampling_info = forward_batch.sampling_info
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
@@ -168,6 +169,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         """The requested tokens' logprobs, without sampling or the watermark."""
         if not forward_batch.token_ids_logprobs:
             return
+        logits_output.require_full_logits("a logprob request")
         sampling_info = forward_batch.sampling_info
         _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=None
@@ -237,6 +239,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 )
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if facts.edits_logits and not batch.forward_mode.is_idle():
+            logits_output.require_full_logits("a stage that edits a verify's logits")
             logits, sampling_info = self._run_stages(
                 logits_output.gather_vocab_shard(),
                 grammar_mask=grammar_mask,
@@ -264,6 +267,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         if self.watermark is not None:
             self.watermark.commit(accept)
         if batch.return_logprob and not batch.forward_mode.is_idle():
+            logits_output.require_full_logits("a verify's logprobs")
             accept.compute_logprobs(batch, logits_output)
         return accept
 

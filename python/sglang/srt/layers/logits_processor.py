@@ -272,6 +272,11 @@ class LogitsProcessorOutput:
     # None means next_token_logits is the full [rows, V] logits.
     next_token_logits_layout: Optional[LogitsLayout] = None
 
+    # next_token_logits is -inf wherever a row's argmax was ruled out (a two-precision
+    # greedy head): only an argmax may read it. Readers of anything else call
+    # require_full_logits.
+    argmax_only: bool = False
+
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
     # (--enable-return-aux-hidden-states).
@@ -343,6 +348,14 @@ class LogitsProcessorOutput:
 
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
+
+    def require_full_logits(self, reader: str) -> None:
+        """Raise where ``reader`` would take -inf placeholders for logits. Host only."""
+        if self.argmax_only:
+            raise RuntimeError(
+                f"{reader} needs the full logits, but this forward kept only what its "
+                "argmax needs (SGLANG_GFX1250_TWO_LEVEL_LM_HEAD)"
+            )
 
     def replace_next_token_logits(
         self,
@@ -498,6 +511,8 @@ class LogitsMetadata:
 
     # The only reader of these logits takes their argmax (``LogitsProcessor.greedy_head``).
     argmax_only: bool = False
+    # Set by _get_logits when it did rule columns out (LogitsProcessorOutput.argmax_only).
+    has_argmax_only_logits: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -825,6 +840,8 @@ class LogitsProcessor(nn.Module):
         info = forward_batch.sampling_info
         if (
             self.greedy_head is None
+            # may be bound after the greedy head was, and then computes the verify
+            or self.verify_lm_head is not None
             or info is None
             or not forward_batch.forward_mode.is_target_verify()
         ):
@@ -842,7 +859,7 @@ class LogitsProcessor(nn.Module):
         ) and spec_allows_vocab_shards(get_spec())
 
     def _batch_argmax_only(self, forward_batch: ForwardBatch) -> bool:
-        if self.greedy_head is None:
+        if self.greedy_head is None or self.verify_lm_head is not None:
             return False
         mode = forward_batch.forward_mode
         if self.greedy_head_is_draft:
@@ -1062,6 +1079,7 @@ class LogitsProcessor(nn.Module):
             return LogitsProcessorOutput(
                 next_token_logits=sampled_logits,
                 next_token_logits_layout=logits_layout,
+                argmax_only=logits_metadata.has_argmax_only_logits,
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -1600,14 +1618,11 @@ class LogitsProcessor(nn.Module):
         if logits_metadata.argmax_only and embedding_bias is None:
             from sglang.kernels.ops.gemm import lmhead_two_level
 
-            if lmhead_two_level.applies(hidden_states, lm_head.weight):
+            out = logits_metadata.next_token_logits_buffer if use_logits_buffer else None
+            if lmhead_two_level.applies(hidden_states, lm_head.weight, out):
+                logits_metadata.has_argmax_only_logits = True
                 return lmhead_two_level.two_level_logits(
-                    hidden_states,
-                    lm_head.weight,
-                    self.greedy_head,
-                    logits_metadata.next_token_logits_buffer
-                    if use_logits_buffer
-                    else None,
+                    hidden_states, lm_head.weight, self.greedy_head, out
                 )
         _trace_e2e_logits(
             "get_logits_enter",

@@ -82,6 +82,7 @@ def capture_pre_sample_logits(
     ):
         return
     if batch.beam_tail is not None:
+        logits_output.require_full_logits("beam search")
         # Split off the reqs-aligned view: outside it the tail survives the
         # in-place sampling writes, but the leader rows do not, hence the clone.
         n = batch.beam_tail.num_base_rows
@@ -119,6 +120,7 @@ def capture_pre_sample_logits(
         # relay point, after sampling -- clone before it clobbers them.
         leader_rows = [i for i, r in enumerate(batch.reqs) if r.beam_group is not None]
         if leader_rows:
+            logits_output.require_full_logits("beam search")
             normalizer = logits_output.beam_normalizer
             if is_beam_only_batch(batch):
                 logits_output.beam = BeamLogitsCapture(
