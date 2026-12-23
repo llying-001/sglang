@@ -1865,6 +1865,7 @@ def commit_gdn_replayssm_after_verify(
     """
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
+        fused_conv_window_sets_scatter,
     )
 
     commit_gdn_replayssm_spec(
@@ -1902,6 +1903,17 @@ def commit_gdn_replayssm_after_verify(
     for conv_states, intermediate_conv_window in zip(
         spec_state.conv, spec_state.intermediate_conv_window
     ):
+        # verified on gfx1250 only
+        if is_gfx1250_supported() and fused_conv_window_sets_scatter(
+            conv_states,
+            intermediate_conv_window,
+            state_batch_indices,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            src_indices_raw,
+        ):
+            continue
         fused_conv_window_scatter_with_mask(
             conv_states,
             intermediate_conv_window,
