@@ -1,6 +1,8 @@
 """Two-precision greedy LM head: the row filter never drops the argmax (CPU), kernels match the BF16 head (gfx1250)."""
 
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -98,6 +100,60 @@ class TestFilter(unittest.TestCase):
         x[1, 5] = float("nan")
         _, keep = t2.reference(x, w, t2.build(w))
         self.assertTrue(bool(keep[1].all()))
+
+
+class TestRouting(unittest.TestCase):
+    """Which batches may lose their full logits."""
+
+    def _verify(self, *, facts=None, logprob=False, spec=None, head=object()):
+        from sglang.srt.layers import logits_processor as lp
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
+        facts = SamplingFacts(**(facts or dict(all_greedy=True, any_greedy=True)))
+        batch = SimpleNamespace(
+            sampling_info=SimpleNamespace(facts=facts),
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            return_logprob=logprob,
+        )
+        spec = SimpleNamespace(
+            **{
+                "speculative_use_rejection_sampling": False,
+                "speculative_accept_threshold_single": 1.0,
+                "speculative_accept_threshold_acc": 1.0,
+                **(spec or {}),
+            }
+        )
+        with mock.patch.object(lp, "get_spec", lambda: spec):
+            return lp.LogitsProcessor.verify_needs_argmax_only(
+                SimpleNamespace(greedy_head=head), batch
+            )
+
+    def test_verify(self):
+        greedy = dict(all_greedy=True, any_greedy=True)
+        self.assertTrue(self._verify())
+        self.assertFalse(self._verify(head=None))
+        self.assertFalse(self._verify(logprob=True))
+        self.assertFalse(self._verify(facts=dict(any_greedy=True)))
+        for stage in ("grammar", "watermark", "penalties", "logit_bias"):
+            self.assertFalse(self._verify(facts={**greedy, stage: True}), stage)
+        self.assertFalse(self._verify(spec=dict(speculative_use_rejection_sampling=True)))
+        self.assertFalse(self._verify(spec=dict(speculative_accept_threshold_single=0.5)))
+
+    def test_draft_modes(self):
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        proc = SimpleNamespace(greedy_head=object(), greedy_head_is_draft=True)
+        for mode, want in (
+            (ForwardMode.DECODE, True),
+            (ForwardMode.DRAFT_EXTEND_V2, True),
+            (ForwardMode.EXTEND, False),
+        ):
+            got = LogitsProcessor._batch_argmax_only(
+                proc, SimpleNamespace(forward_mode=mode)
+            )
+            self.assertEqual(got, want, mode)
 
 
 @unittest.skipUnless(
