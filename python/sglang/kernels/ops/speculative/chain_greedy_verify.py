@@ -22,7 +22,7 @@ rows ``[b * WIDTH, (b + 1) * WIDTH)`` of the verify batch, as in
 
 from __future__ import annotations
 
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 import triton
@@ -31,6 +31,9 @@ import triton.language as tl
 from sglang.kernels.fast_launch import fast_launch
 from sglang.srt.environ import envs
 from sglang.srt.utils import next_power_of_2
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.lmhead_two_level import RowMax
 
 _ARGMAX_BLOCK = 8192
 _JOIN_RESULT = envs.SGLANG_OPT_SPEC_JOIN_RESULT_D2H.get()
@@ -288,7 +291,7 @@ def chain_greedy_verify_applies(
 
 
 def chain_greedy_verify(
-    logits: torch.Tensor,
+    logits: Optional[torch.Tensor],
     candidates: torch.Tensor,
     retrieve_index: torch.Tensor,
     retrieve_next_token: torch.Tensor,
@@ -301,6 +304,7 @@ def chain_greedy_verify(
     bonus_dtype=torch.int32,
     publish_lens: Optional[torch.Tensor] = None,
     req_pool_indices: Optional[torch.Tensor] = None,
+    row_max: Optional[RowMax] = None,
 ) -> ChainGreedyVerify:
     """Greedy chain verify of ``logits`` (operands as
     ``chain_greedy_verify_applies``) with the commit outputs.
@@ -309,12 +313,20 @@ def chain_greedy_verify(
     drawn on the host, None when off; ``real_draft_tokens``: its token mode.
     ``publish_lens``: a per-request-row buffer that also receives the committed
     lengths, at ``req_pool_indices`` (1-D contiguous integers, one per request).
+    ``row_max``: what the lm_head left instead of logits (made with ``nan_is_max``);
+    the first launch is then skipped. ``chain_greedy_verify_applies`` takes its
+    ``vals`` for the logits.
     """
     bs, width = candidates.shape
-    rows, vocab = logits.shape
-    device = logits.device
-    num_splits = triton.cdiv(vocab, _ARGMAX_BLOCK)
-    partial_vals, partial_indices = _partial_scratch(rows, num_splits, device)
+    if row_max is None:
+        rows, vocab = logits.shape
+        device = logits.device
+        num_splits = triton.cdiv(vocab, _ARGMAX_BLOCK)
+        partial_vals, partial_indices = _partial_scratch(rows, num_splits, device)
+    else:
+        partial_vals, partial_indices = row_max
+        rows, num_splits = partial_vals.shape
+        device = partial_vals.device
     if _JOIN_RESULT:
         # The two results the scheduler reads on the host, back to back in one
         # allocation: GenerationBatchResult.copy_to_cpu copies them as one tensor.
@@ -338,18 +350,19 @@ def chain_greedy_verify(
     select = torch.empty((bs,), dtype=torch.int64, device=device)
     ids = torch.empty((rows,), dtype=torch.int64, device=device)
 
-    fast_launch(
-        _row_argmax_partial_kernel,
-        (rows, num_splits),
-        logits,
-        partial_vals,
-        partial_indices,
-        logits.stride(0),
-        vocab,
-        num_splits,
-        BLOCK=_ARGMAX_BLOCK,
-        num_warps=8,
-    )
+    if row_max is None:
+        fast_launch(
+            _row_argmax_partial_kernel,
+            (rows, num_splits),
+            logits,
+            partial_vals,
+            partial_indices,
+            logits.stride(0),
+            vocab,
+            num_splits,
+            BLOCK=_ARGMAX_BLOCK,
+            num_warps=8,
+        )
     simulate = simulated_acc_len is not None
     publish = publish_lens is not None
     if publish:
@@ -394,7 +407,7 @@ def chain_greedy_verify(
         REAL_DRAFT_TOKENS=bool(real_draft_tokens),
         TRACK_INTERVAL=int(mamba_track_interval),
         PUBLISH=publish,
-        num_warps=1,
+        num_warps=1 if row_max is None else 8,
     )
     return ChainGreedyVerify(
         predict=predict,

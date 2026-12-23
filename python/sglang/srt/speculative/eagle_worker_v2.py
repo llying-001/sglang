@@ -1099,6 +1099,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             position_delta=(
                                 2 - self.speculative_num_steps if is_last else 1
                             ),
+                            row_max=logits_output.row_max,
                         )
                     elif _is_cuda or _is_hip:
                         topk_p, topk_index = draft_topk1_postprocess(
@@ -1106,6 +1107,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             forward_batch.positions,
                             draft_tokens_topk1,
                             i + 1,
+                            row_max=logits_output.row_max,
                         )
                     else:
                         topk_index = torch.argmax(
@@ -1123,12 +1125,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
-                maybe_detect_oob(
-                    topk_index,
-                    0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
-                )
+                # a RowMax holds nothing but the vocabulary's own indices
+                if logits_output.row_max is None:
+                    maybe_detect_oob(
+                        topk_index,
+                        0,
+                        logits_output.next_token_logits.shape[-1],
+                        f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
@@ -1619,6 +1623,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 draft_logits_output.next_token_logits = (
                     draft_logits_output.next_token_logits[select_index]
                 )
+            if draft_logits_output.row_max is not None:
+                draft_logits_output.row_max = draft_logits_output.row_max.rows(
+                    select_index
+                )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index
@@ -1640,7 +1648,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
             if self.topk == 1 and _is_hip:
                 ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
-                    draft_logits_output.next_token_logits
+                    draft_logits_output.next_token_logits, draft_logits_output.row_max
                 )
             elif self.topk == 1:
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts

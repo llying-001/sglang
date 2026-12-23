@@ -103,7 +103,7 @@ from sglang.srt.utils.device import (
 )
 
 if TYPE_CHECKING:
-    from sglang.kernels.ops.gemm.lmhead_two_level import TwoLevelHead
+    from sglang.kernels.ops.gemm.lmhead_two_level import RowMax, TwoLevelHead
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
 
 logger = logging.getLogger(__name__)
@@ -276,6 +276,9 @@ class LogitsProcessorOutput:
     # greedy head): only an argmax may read it. Readers of anything else call
     # require_full_logits.
     argmax_only: bool = False
+    # Set with argmax_only, next_token_logits then being None: each row's maxima and
+    # their indices, for the argmax kernels that take them (LogitsProcessor.greedy_row_max).
+    row_max: Optional["RowMax"] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -679,6 +682,8 @@ class LogitsProcessor(nn.Module):
     # DECODE / DRAFT_EXTEND_V2 steps always do; a target verify when its batch is greedy.
     greedy_head: Optional["TwoLevelHead"] = None
     greedy_head_is_draft = False
+    # Return a RowMax instead of those logits (speculative/greedy_lm_head.py).
+    greedy_row_max = False
     # Forward modes whose logits stay in the lm_head's dtype (no FP32 copy), set before
     # graph capture by a speculative worker whose readers convert what they load
     # (speculative/argmax_dtype.py).
@@ -1059,6 +1064,19 @@ class LogitsProcessor(nn.Module):
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
+            if self.greedy_row_max and sample_indices is None:
+                row_max = self._get_greedy_row_max(
+                    pruned_states, lm_head, logits_metadata
+                )
+                if row_max is not None:
+                    return LogitsProcessorOutput(
+                        next_token_logits=None,
+                        argmax_only=True,
+                        row_max=row_max,
+                        hidden_states=hidden_states_to_store,
+                        last_hidden_states=last_hidden_states_to_store,
+                        mm_input_embeds=logits_metadata.mm_input_embeds,
+                    )
             # Compute logits for both input and sampled tokens.
             beam_normalizer = None
             if self.beam_trie_output_head is None:
@@ -1602,6 +1620,28 @@ class LogitsProcessor(nn.Module):
         ):
             logits[..., self.valid_vocab_size :] = float("-inf")
         return logits
+
+    def _get_greedy_row_max(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> Optional["RowMax"]:
+        """The two-precision head's result for an argmax-only step, or None: take the logits."""
+        if not logits_metadata.argmax_only or self._is_lm_head_vp(lm_head):
+            return None
+        from sglang.kernels.ops.gemm import lmhead_two_level
+
+        out = logits_metadata.next_token_logits_buffer
+        if not lmhead_two_level.applies(hidden_states, lm_head.weight, out):
+            return None
+        return lmhead_two_level.two_level_row_max(
+            hidden_states,
+            lm_head.weight,
+            self.greedy_head,
+            out,
+            nan_is_max=not self.greedy_head_is_draft,
+        )
 
     def _get_logits(
         self,

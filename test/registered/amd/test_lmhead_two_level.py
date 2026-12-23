@@ -211,6 +211,36 @@ class TestKernelsInterpreted(unittest.TestCase):
         x[2] = 0
         self.assertTrue(bool(self._check(x, t2.build(self.w))[1:3].all()))
 
+    def test_row_max(self):
+        x = self.x.clone()
+        x[2] = 0
+        x[5, 9] = float("nan")
+        w = self.w.clone()
+        head = t2.build(w)
+        stale = t2.TwoLevelHead(
+            head.weight, head.scale, torch.full_like(head.err, t2.STALE_ERR), head.norm
+        )
+        w_nan = w.clone()
+        w_nan[[77, 400], 3] = float("nan")
+        for m in (1, 8, 17, 64):
+            for case, (weight, h) in {
+                "plain": (w, head),
+                "stale copy": (w, stale),
+                "NaN in the weight": (w_nan, t2.build(w_nan)),
+            }.items():
+                y = t2.two_level_logits(x[:m], weight, h)
+                for rule in (False, True):
+                    out = torch.full((m, self.N), 3.0) if m == 8 else None
+                    got = t2.two_level_row_max(x[:m], weight, h, out, nan_is_max=rule)
+                    with self.subTest(m=m, case=case, nan_is_max=rule):
+                        for a, b in zip(got, _row_max_of(y, rule)):
+                            _same(self, a, b)
+                        if out is not None:
+                            self.assertEqual(got.vals.data_ptr(), out.data_ptr())
+                            # nothing written past the two halves
+                            used = 2 * m * self.N // t2.REFINE_BN
+                            self.assertTrue(bool((out.view(-1)[used:] == 3).all()))
+
     def test_half_rebuilt_copy(self):
         """The copy of another weight, rebuilt for this one up to some row: never a wrong argmax."""
         for done in (0, 128, 384):
@@ -219,6 +249,179 @@ class TestKernelsInterpreted(unittest.TestCase):
                 _rebuild_until(done, head, self.w)
             kept = self._check(self.x[:8], head)
             self.assertTrue(bool(kept[:, done:].all()))
+
+
+def _row_max_of(logits, nan_is_max):
+    """The RowMax of FP32 logits, from its definition: per 32 columns the maximum and the lowest index it is at; a
+    NaN is above everything (nan_is_max) or -1e30."""
+    m, n = logits.shape
+    y = logits.view(m, n // t2.REFINE_BN, t2.REFINE_BN)
+    nan = y.isnan()
+    y = y.masked_fill(nan, INF if nan_is_max else -1e30)
+    vals = y.amax(2)
+    first = (y == vals[..., None]).int().argmax(2)
+    if nan_is_max:
+        any_nan = nan.any(2)
+        first = torch.where(any_nan, nan.int().argmax(2), first)
+        vals = vals.masked_fill(any_nan, float("nan"))
+    base = torch.arange(n // t2.REFINE_BN, device=y.device) * t2.REFINE_BN
+    return t2.RowMax(vals, (base + first).int())
+
+
+def _coarse_logits(rows, n, gen, special=True):
+    """Few distinct values, so exact ties in and across blocks; most columns ruled out; NaN and all -inf rows."""
+    y = (
+        torch.randint(-6, 3, (rows, n), generator=gen, device=gen.device).float()
+        * 0.125
+    )
+    y[torch.rand((rows, n), generator=gen, device=gen.device) < 0.9] = -INF
+    y[:, n // 3] = y[:, n - 1] = 5.0
+    if special:
+        y[1 % rows] = -INF
+        y[2 % rows, [n // 2, n - 2]] = float("nan")
+        y[3 % rows, 7] = float("nan")
+    return y
+
+
+def _same(test, a, b, msg=None):
+    test.assertEqual((a.dtype, a.shape), (b.dtype, b.shape), msg)
+    test.assertTrue(torch.equal(a.nan_to_num(7.5), b.nan_to_num(7.5)), msg)
+
+
+class TestRowMaxReaders(unittest.TestCase):
+    """The argmax kernels return the same from a RowMax as from the logits it stands for."""
+
+    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+    def setUp(self):
+        self.gen = torch.Generator(device=self.DEVICE).manual_seed(0)
+
+    def test_draft(self):
+        from sglang.kernels.ops.speculative import draft_chain, topk1
+
+        for n in (1024, 248320):
+            y = _coarse_logits(5, n, self.gen)
+            row_max = _row_max_of(y, nan_is_max=False)
+            got = []
+            for args in ((y, None), (None, row_max)):
+                pos = torch.arange(5, device=self.DEVICE)
+                tokens = torch.zeros((5, 4), dtype=torch.int64, device=self.DEVICE)
+                mrope = torch.zeros((3, 5), dtype=torch.int64, device=self.DEVICE)
+                out = topk1.draft_topk1_postprocess(
+                    args[0], pos, tokens, 1, row_max=args[1]
+                )
+                out += topk1.draft_topk1_argmax_only(*args)
+                out += draft_chain.draft_chain_postprocess(
+                    args[0], pos, tokens, 2, mrope=mrope, row_max=args[1]
+                )
+                got.append((*out, pos, tokens, mrope))
+            for a, b in zip(*got):
+                _same(self, a, b, n)
+
+    def test_verify(self):
+        from sglang.kernels.ops.speculative import chain_greedy_verify as cg
+
+        width = 4
+        for n, bs in ((1024, 5), (248320, 3)):
+            y = _coarse_logits(bs * width, n, self.gen)
+            row_max = _row_max_of(y, nan_is_max=True)
+            target = torch.argmax(y, 1).view(bs, width)
+            node = torch.arange(bs * width, device=self.DEVICE).view(bs, width)
+            nxt = torch.tensor([1, 2, 3, -1], device=self.DEVICE).repeat(bs, 1)
+            draft = torch.cat((target[:, :1] * 0, target[:, :-1]), 1)
+            for b in range(bs):  # accept 0, 1, 2, ... drafts
+                draft[b, 1 + b % width :] += 1
+            lens = torch.arange(bs, device=self.DEVICE) + 100
+            tree = (draft, node, nxt, torch.full_like(nxt, -1), lens)
+            for sim in (None, 2):
+                a, b = (
+                    cg.chain_greedy_verify(
+                        logits,
+                        *tree,
+                        mamba_track_interval=64,
+                        simulated_acc_len=sim,
+                        real_draft_tokens=True,
+                        row_max=rm,
+                    )
+                    for logits, rm in ((y, None), (None, row_max))
+                )
+                self.assertEqual(
+                    a.accept_lens.tolist(),
+                    [sim or 1 + i % width for i in range(bs)],
+                )
+                flat = lambda r: (*r[:5], *r.commit_steps, *r.draft_extend_inputs)  # noqa: E731
+                for u, v in zip(flat(a), flat(b), strict=True):
+                    _same(self, u, v, (n, sim))
+
+    def test_fused_chain_verify_passes_it_on(self):
+        from sglang.kernels.ops.speculative import chain_greedy_verify as cg
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.speculative import eagle_utils
+        from sglang.test.test_utils import published_topology
+
+        group = SimpleNamespace(world_size=1)
+        parallel = SimpleNamespace(tp_group=group, attn_tp_group=group)
+        y = _coarse_logits(4, 1024, self.gen)
+        row_max = _row_max_of(y, True)
+        node = torch.arange(4, device=self.DEVICE).view(1, 4)
+        verify_input = SimpleNamespace(
+            tree_topk=1,
+            draft_token_num=4,
+            max_tree_depth=4,
+            draft_token=node.view(-1),
+            retrieve_index=node,
+            retrieve_next_token=node,
+            retrieve_next_sibling=node,
+        )
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+            seq_lens=torch.ones(1, dtype=torch.int64, device=self.DEVICE),
+            req_pool_indices=torch.zeros(1, dtype=torch.int64, device=self.DEVICE),
+        )
+        info = SimpleNamespace(facts=SamplingFacts(all_greedy=True, any_greedy=True))
+        spec = SimpleNamespace(speculative_use_rejection_sampling=False)
+        for logits, want in ((None, row_max), (y, None)):
+            out = LogitsProcessorOutput(logits, argmax_only=True, row_max=row_max)
+            with (
+                published_topology(),
+                mock.patch("sglang.srt.runtime_context.get_parallel", lambda: parallel),
+                mock.patch.object(eagle_utils, "get_spec", lambda: spec),
+                mock.patch.object(
+                    eagle_utils, "fused_chain_verify_enabled", lambda: True
+                ),
+                mock.patch.object(eagle_utils, "_SPEC_STEP_CHECK", False),
+                mock.patch.object(
+                    cg, "chain_greedy_verify_applies", return_value=True
+                ) as applies,
+                mock.patch.object(cg, "chain_greedy_verify") as launch,
+            ):
+                eagle_utils.fused_chain_greedy_verify(
+                    verify_input,
+                    batch,
+                    out,
+                    logits,
+                    info,
+                    watermark=False,
+                    mamba_track_interval=0,
+                )
+            self.assertIs(launch.call_args.args[0], logits)
+            self.assertIs(launch.call_args.kwargs["row_max"], want)
+            shown = applies.call_args.args[0]
+            self.assertIs(shown, y if want is None else row_max.vals)
+
+    def test_rebuilt_logits(self):
+        y = _coarse_logits(6, 1024, self.gen)
+        for rule in (False, True):
+            rebuilt = _row_max_of(y, rule).to_logits()
+            want = y if rule else y.nan_to_num(-1e30, neginf=-INF)
+            self.assertTrue(torch.equal(rebuilt.argmax(1), want.argmax(1)))
+        pick = torch.tensor([4, 0], device=self.DEVICE)
+        for index in (pick, slice(2)):
+            for a, b in zip(
+                _row_max_of(y, True).rows(index), _row_max_of(y[index], True)
+            ):
+                _same(self, a, b)
 
 
 def _scan_error(x, w, head, c, xn, dn):
@@ -399,18 +602,78 @@ class TestBinding(unittest.TestCase):
         self.assertTrue(binding.head.stale)
 
 
+class TestRowMaxBinding(unittest.TestCase):
+    def test_only_for_readers_that_take_it(self):
+        from sglang.srt.speculative import greedy_lm_head as g
+
+        def bind(**env):
+            weight = _bf(torch.zeros(256, K))
+            head = SimpleNamespace(weight=weight)
+            procs = [
+                SimpleNamespace(greedy_head_is_draft=False, greedy_row_max=False)
+                for _ in range(2)
+            ]
+            values = dict(
+                SGLANG_GFX1250_TWO_LEVEL_LM_HEAD=True,
+                SGLANG_GFX1250_TWO_LEVEL_LM_HEAD_ROW_MAX=True,
+                SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY=True,
+                SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH=False,
+            )
+            values.update(env)
+            envs = SimpleNamespace(
+                **{k: SimpleNamespace(get=lambda v=v: v) for k, v in values.items()}
+            )
+            spec = SimpleNamespace(speculative_use_rejection_sampling=False)
+            with (
+                mock.patch.object(g, "envs", envs),
+                mock.patch.object(g, "is_gfx1250_supported", lambda: True),
+                mock.patch.object(
+                    g, "get_parallel", lambda: SimpleNamespace(tp_size=1)
+                ),
+                mock.patch.object(g, "get_spec", lambda: spec),
+                mock.patch.object(g, "_unsupported", lambda *_: None),
+                mock.patch.object(g, "head_and_processor", lambda proc: (head, proc)),
+                mock.patch.object(torch.cuda, "mem_get_info", lambda: (0, 0)),
+            ):
+                g.bind_greedy_head(
+                    target_runner=SimpleNamespace(model=procs[0], canary_manager=None),
+                    draft_runner=SimpleNamespace(model=procs[1], canary_manager=None),
+                    topk=1,
+                    hot_token_id=None,
+                )
+            return tuple(p.greedy_row_max for p in procs)
+
+        self.assertEqual(bind(), (True, True))
+        self.assertEqual(
+            bind(SGLANG_GFX1250_TWO_LEVEL_LM_HEAD_ROW_MAX=False), (False, False)
+        )
+        self.assertEqual(bind(SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY=False), (False, True))
+        self.assertEqual(
+            bind(SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH=True), (False, True)
+        )
+
+
 class TestMarker(unittest.TestCase):
     """Logits with ruled out columns are marked, and only an argmax takes them."""
 
     def _forward(
-        self, *, rows=4, buffer_dtype=torch.float32, verify_lm_head=None, stale=False
+        self,
+        *,
+        rows=4,
+        buffer_dtype=torch.float32,
+        verify_lm_head=None,
+        stale=False,
+        row_max=False,
+        is_draft=True,
+        mode="DECODE",
     ):
-        from sglang.srt.layers.logits_processor import LogitsProcessor
+        from sglang.srt.layers import logits_processor as lp
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
         from sglang.srt.model_executor.forward_mode import (
             CaptureHiddenMode,
             ForwardMode,
         )
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
         from sglang.test.test_utils import published_topology
 
         gen = torch.Generator().manual_seed(0)
@@ -419,7 +682,7 @@ class TestMarker(unittest.TestCase):
         lm_head.weight = torch.nn.Parameter(w, requires_grad=False)
         ids = torch.zeros(rows, dtype=torch.int64)
         batch = ForwardBatch(
-            forward_mode=ForwardMode.DECODE,
+            forward_mode=ForwardMode[mode],
             batch_size=rows,
             input_ids=ids,
             req_pool_indices=ids,
@@ -429,22 +692,41 @@ class TestMarker(unittest.TestCase):
             next_token_logits_buffer=torch.empty((rows, 256), dtype=buffer_dtype),
             capture_hidden_mode=CaptureHiddenMode.NULL,
         )
+        batch.extend_seq_lens = ids + 1
+        greedy = SamplingFacts(all_greedy=True, any_greedy=True)
+        batch.sampling_info = SimpleNamespace(facts=greedy)
+        spec = SimpleNamespace(
+            speculative_use_rejection_sampling=False,
+            speculative_accept_threshold_single=1.0,
+            speculative_accept_threshold_acc=1.0,
+        )
+
+        def reference(x, w, head, out, **rule):
+            y = t2.reference(x, w, head)[0]
+            return _row_max_of(y, **rule) if rule else y
+
+        rules = []
         with (
             published_topology(),
+            mock.patch.object(t2, "two_level_logits", reference),
             mock.patch.object(
                 t2,
-                "two_level_logits",
-                lambda x, w, head, out: t2.reference(x, w, head)[0],
+                "two_level_row_max",
+                lambda *a, **rule: rules.append(rule) or reference(*a, **rule),
             ),
+            mock.patch.object(lp, "get_spec", lambda: spec),
         ):
-            proc = LogitsProcessor(
+            proc = lp.LogitsProcessor(
                 SimpleNamespace(vocab_size=256, final_logit_softcapping=None)
             )
-            proc.greedy_head, proc.greedy_head_is_draft = t2.build(w), True
+            proc.greedy_head, proc.greedy_head_is_draft = t2.build(w), is_draft
             proc.greedy_head.stale = stale
+            proc.greedy_row_max = row_max
             proc.verify_lm_head = verify_lm_head
             x = _bf(torch.randn(rows, K, generator=gen))
-            return proc(ids, x, lm_head, batch)
+            out = proc(ids, x, lm_head, batch)
+            self.rules = rules
+            return out
 
     def test_forward_marks_its_output(self):
         out = self._forward()
@@ -459,6 +741,28 @@ class TestMarker(unittest.TestCase):
             dict(stale=True),
         ):
             out = self._forward(**kw)
+            self.assertFalse(out.argmax_only, kw)
+            self.assertFalse(bool((out.next_token_logits == -INF).any()), kw)
+
+    def test_row_max_instead_of_logits(self):
+        want = self._forward().next_token_logits.argmax(1)
+        for is_draft, mode in ((True, "DECODE"), (False, "TARGET_VERIFY")):
+            out = self._forward(row_max=True, is_draft=is_draft, mode=mode)
+            self.assertEqual(self.rules, [dict(nan_is_max=not is_draft)])
+            self.assertTrue(out.argmax_only)
+            self.assertIsNone(out.next_token_logits)
+            self.assertTrue(torch.equal(out.row_max.to_logits().argmax(1), want))
+        # logits again: the full head, and the draft's prefill
+        for kw in (
+            dict(rows=t2.MAX_M + 1),
+            dict(buffer_dtype=torch.bfloat16),
+            dict(verify_lm_head=object()),
+            dict(stale=True),
+            dict(stale=True, is_draft=False, mode="TARGET_VERIFY"),
+            dict(mode="EXTEND"),
+        ):
+            out = self._forward(row_max=True, **kw)
+            self.assertIsNone(out.row_max, kw)
             self.assertFalse(out.argmax_only, kw)
             self.assertFalse(bool((out.next_token_logits == -INF).any()), kw)
 
@@ -669,6 +973,25 @@ class TestKernels(unittest.TestCase):
                 kept = got != -INF
                 self.assertTrue(torch.equal(got[kept], full[kept]))
                 self.assertTrue(torch.equal(got.argmax(1), full.argmax(1)))
+
+    def test_row_max(self):
+        """At the served N, against the logits of the same head reduced on the spot."""
+        gen = torch.Generator(device="cuda").manual_seed(1)
+        w = _bf(torch.randn(248320, 2560, generator=gen, device="cuda") * 0.013)
+        w[200000] = w[5]
+        head = t2.build(w)
+        for m in (1, 3, 4, 12, 16, 24, 32, 64):
+            x = _bf(torch.randn(m, 2560, generator=gen, device="cuda") * 3)
+            x[0] = w[5] * 300
+            if m > 4:
+                x[4, 9] = float("nan")
+            y = t2.two_level_logits(x, w, head)
+            buf = torch.empty_like(y)
+            for rule in (False, True):
+                got = t2.two_level_row_max(x, w, head, buf, nan_is_max=rule)
+                with self.subTest(m=m, nan_is_max=rule):
+                    for a, b in zip(got, _row_max_of(y, rule)):
+                        _same(self, a, b)
 
     def test_scan_error_is_within_the_bound(self):
         """Fails if the FP8 dot flushes subnormals: then add the flushed part of w' (and of x') to ``err``."""

@@ -71,9 +71,13 @@ def verify_reads_only_argmax(batch: ScheduleBatch) -> bool:
 
 
 def logits_to_fp32(logits_output: LogitsProcessorOutput) -> Optional[torch.Tensor]:
-    """The FP32 copy a verify's forward left out, stored back into ``logits_output``.
+    """The FP32 logits a verify's forward left out, stored back into ``logits_output``:
+    a copy of BF16 ones, or the few values of a RowMax (still ``argmax_only``).
     Vocabulary shards keep their dtype: their readers convert."""
     logits = logits_output.next_token_logits
+    if logits is None and logits_output.row_max is not None:
+        logits = logits_output.next_token_logits = logits_output.row_max.to_logits()
+        logits_output.row_max = None
     if (
         logits is not None
         and logits_output.next_token_logits_layout is None

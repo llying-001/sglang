@@ -416,6 +416,9 @@ class Envs:
     # gfx1250, EAGLE/MTP top-1, TP1: greedy verify and draft steps scan an FP8 copy of the
     # BF16 lm_head and recompute only rows that can be the argmax; the argmax is unchanged.
     SGLANG_GFX1250_TWO_LEVEL_LM_HEAD = EnvBool(False)
+    # With it: the recompute returns each row's maxima and indices instead of logits, and
+    # the draft's and the fused chain verify's argmax start from them (one launch fewer each).
+    SGLANG_GFX1250_TWO_LEVEL_LM_HEAD_ROW_MAX = EnvBool(True)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's

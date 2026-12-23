@@ -22,6 +22,7 @@ argmax nor tied with it. Every other row, NaN included, is recomputed.
 from __future__ import annotations
 
 import dataclasses
+from typing import NamedTuple
 
 import torch
 import triton
@@ -255,7 +256,7 @@ def _limit_kernel(LOW, LIMIT, M, T: tl.constexpr, B: tl.constexpr):
 
 
 @triton.jit
-def _refine_kernel(
+def _refine_tile(
     X,
     W,
     C,
@@ -264,18 +265,17 @@ def _refine_kernel(
     DN,
     ERR,
     NORM,
-    Y,
     M,
     N,
+    m,
+    n,
     K: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
     TINY: tl.constexpr,
 ):
-    pn = tl.program_id(0)
-    m = tl.arange(0, BM)
-    n = pn * BN + tl.arange(0, BN)
+    """FP32 [BM, BN] of the BF16 head for the weight rows ``n``, -inf where a row was ruled out."""
     k = tl.arange(0, BK)
     ok = m < M
     c = tl.load(C + m[:, None] * N + n[None, :], mask=ok[:, None], other=0.0)
@@ -301,7 +301,77 @@ def _refine_kernel(
             ap += BK
             bp += BK
         y = tl.where(keep, acc.to(tl.bfloat16).to(tl.float32), float("-inf"))
-    tl.store(Y + m[:, None] * N + n[None, :], y, mask=ok[:, None])
+    return y
+
+
+@triton.jit
+def _refine_kernel(
+    X,
+    W,
+    C,
+    LIMIT,
+    XN,
+    DN,
+    ERR,
+    NORM,
+    Y,
+    M,
+    N,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    TINY: tl.constexpr,
+):
+    m = tl.arange(0, BM)
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
+    y = _refine_tile(X, W, C, LIMIT, XN, DN, ERR, NORM, M, N, m, n, K, BM, BN, BK, TINY)
+    tl.store(Y + m[:, None] * N + n[None, :], y, mask=(m < M)[:, None])
+
+
+@triton.jit
+def _refine_row_max_kernel(
+    X,
+    W,
+    C,
+    LIMIT,
+    XN,
+    DN,
+    ERR,
+    NORM,
+    VALS,
+    INDICES,
+    M,
+    N,
+    T: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    TINY: tl.constexpr,
+    NAN_IS_MAX: tl.constexpr,
+):
+    """What the argmax kernels' first launch makes of ``_refine_kernel``'s output, per block of BN columns."""
+    pn = tl.program_id(0)
+    m = tl.arange(0, BM)
+    n = pn * BN + tl.arange(0, BN)
+    y = _refine_tile(X, W, C, LIMIT, XN, DN, ERR, NORM, M, N, m, n, K, BM, BN, BK, TINY)
+    nan = y != y
+    if NAN_IS_MAX:
+        # chain_greedy_verify._row_argmax_partial_kernel: torch.argmax's rule, the first NaN wins.
+        clean = tl.where(nan, float("-inf"), y)
+        any_nan = tl.max(nan.to(tl.int32), axis=1) > 0
+        val = tl.where(any_nan, float("nan"), tl.max(clean, axis=1))
+        idx = tl.where(
+            any_nan, tl.argmax(nan.to(tl.int32), axis=1), tl.argmax(clean, axis=1)
+        )
+    else:
+        # topk1._draft_topk1_partial_argmax_kernel: a NaN counts as -1e30.
+        clean = tl.where(nan, -1e30, y)
+        val = tl.max(clean, axis=1)
+        idx = tl.argmax(clean, axis=1)
+    tl.store(VALS + m * T + pn, val, mask=m < M)
+    tl.store(INDICES + m * T + pn, pn * BN + idx, mask=m < M)
 
 
 def two_level_logits(
@@ -322,6 +392,52 @@ def two_level_logits(
         k, max(16, triton.next_power_of_2(m)), REFINE_BN, REFINE_BK, BOUND_TINY, num_warps=4, num_stages=2,
     )  # fmt: skip
     return out
+
+
+class RowMax(NamedTuple):
+    """Each row's maximum and the lowest index it is at, per block of REFINE_BN vocabulary rows.
+
+    The argmax kernels build the same pairs from logits, per block of 8192, and reduce them in a second launch;
+    blocks ascend, so the result does not depend on their size."""
+
+    vals: torch.Tensor  # FP32 [M, N / REFINE_BN]
+    indices: torch.Tensor  # int32, same shape
+
+    def rows(self, index) -> RowMax:
+        return RowMax(self.vals[index], self.indices[index])
+
+    def to_logits(self) -> torch.Tensor:
+        """FP32 ``[M, N]``, -inf but at ``indices``: the same argmax under any rule for ties and NaN. Slow path."""
+        m, t = self.vals.shape
+        full = self.vals.new_full((m, t * REFINE_BN), float("-inf"))
+        return full.scatter_(1, self.indices.long(), self.vals)
+
+
+def two_level_row_max(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    head: TwoLevelHead,
+    out: torch.Tensor | None = None,
+    *,
+    nan_is_max: bool,
+) -> RowMax:
+    """``two_level_logits`` reduced to a RowMax in the same launches, in the memory of ``out`` when it is
+    ``[M, N]``. ``nan_is_max``: the rule of the target verify's argmax, else the draft's."""
+    assert applies(x, w, out)
+    m, k = x.shape
+    n = w.shape[0]
+    t = n // REFINE_BN
+    if out is None or tuple(out.shape) != (m, n) or not out.is_contiguous():
+        out = torch.empty(2 * m * t, dtype=torch.float32, device=x.device)
+    both = out.view(-1)[: 2 * m * t].view(2, m, t)
+    row_max = RowMax(both[0], both[1].view(torch.int32))
+    c, limit, xn, dn = scan(x, head)
+    _refine_row_max_kernel[(t,)](
+        x, w, c, limit, xn, dn, head.err, head.norm, *row_max, m, n, t,
+        k, max(16, triton.next_power_of_2(m)), REFINE_BN, REFINE_BK, BOUND_TINY, nan_is_max,
+        num_warps=4, num_stages=2,
+    )  # fmt: skip
+    return row_max
 
 
 def scan(x: torch.Tensor, head: TwoLevelHead) -> tuple[torch.Tensor, ...]:

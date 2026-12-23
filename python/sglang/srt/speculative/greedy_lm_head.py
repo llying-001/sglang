@@ -159,12 +159,22 @@ def bind_greedy_head(
     head = lmhead_two_level.build(target_head.weight.data)
     target_proc.greedy_head = draft_proc.greedy_head = head
     draft_proc.greedy_head_is_draft = True
+    if envs.SGLANG_GFX1250_TWO_LEVEL_LM_HEAD_ROW_MAX.get():
+        draft_proc.greedy_row_max = True
+        # Only the fused chain verify starts from the maxima; the rest would rebuild logits.
+        target_proc.greedy_row_max = (
+            envs.SGLANG_OPT_SPEC_FUSED_CHAIN_VERIFY.get()
+            and not envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
+        )
     logger.info(
         "Two-precision greedy lm_head on: %d rows, %.2f GB for the FP8 copy, %.2f GB left "
-        "before graph capture (each verify size now records two graphs).",
+        "before graph capture (each verify size now records two graphs). Row maxima "
+        "instead of logits: draft %s, verify %s.",
         target_head.weight.shape[0],
         head.nbytes() / 1e9,
         torch.cuda.mem_get_info()[0] / 1e9,
+        draft_proc.greedy_row_max,
+        target_proc.greedy_row_max,
     )
     return GreedyHeadBinding(
         head=head, models=((target_head, target_proc), (draft_head, draft_proc))
