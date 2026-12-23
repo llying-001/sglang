@@ -14,6 +14,7 @@ over a bs x num_padding x tokens-per-request matrix, on guard-padded buffers.
 
 import itertools
 import unittest
+from unittest import mock
 
 import torch
 
@@ -143,14 +144,10 @@ class TestFusedReplayMetadata(CustomTestCase):
         from sglang.kernels import fast_launch as fl
 
         gen = torch.Generator().manual_seed(1)
-        saved = fl._ENABLED
-        try:
-            for enabled in (True, False):
-                fl._ENABLED = enabled
+        for enabled in (True, False):
+            with mock.patch.object(fl, "_enabled", lambda: enabled):
                 for bs, padding in ((1, 0), (5, 2), (64, 0)):
                     self._case(bs, padding, 4, ("rows", "units", "track"), False, gen)
-        finally:
-            fl._ENABLED = saved
 
 
 if __name__ == "__main__":

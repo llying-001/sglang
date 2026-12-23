@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import re
 from dataclasses import dataclass
@@ -53,9 +54,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# Async copy of the top logprobs to the host: one copy for the [rows, k] tensor
-# (every row asks the same k), or one batched copy for the per-row list.
-_JOIN_RESULT_D2H = envs.SGLANG_OPT_SPEC_JOIN_RESULT_D2H.get()
+@functools.lru_cache(maxsize=1)
+def _joins_result_d2h() -> bool:
+    """SGLANG_OPT_SPEC_JOIN_RESULT_D2H, read by the first result copy: the default asks
+    the GPU for its arch, and the tokenizer / HTTP process imports this module too."""
+    return envs.SGLANG_OPT_SPEC_JOIN_RESULT_D2H.get()
 
 
 def _joined_view(first: Any, second: Any) -> Optional[torch.Tensor]:
@@ -80,6 +83,8 @@ def _joined_view(first: Any, second: Any) -> Optional[torch.Tensor]:
     return torch.as_strided(first.reshape(-1), (first.numel() + second.numel(),), (1,))
 
 
+# Async copy of the top logprobs to the host: one copy for the [rows, k] tensor
+# (every row asks the same k), or one batched copy for the per-row list.
 def _async_d2h_top_logprobs(
     rows: Optional[Union[torch.Tensor, List]],
 ) -> Optional[Union[torch.Tensor, List]]:
@@ -427,7 +432,7 @@ class GenerationBatchResult:
         else:
             joined = (
                 _joined_view(self.next_token_ids, self.accept_lens)
-                if _JOIN_RESULT_D2H
+                if _joins_result_d2h()
                 else None
             )
             if joined is not None:
