@@ -386,7 +386,7 @@ class Envs:
     # SGLANG_OPT_SPEC_RELAY_IN_PLACE, SGLANG_OPT_SMALL_FIELD_COPY_ROCM,
     # SGLANG_OPT_TRITON_FAST_LAUNCH, SGLANG_OPT_FUSED_REPLAY_METADATA,
     # SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT, SGLANG_OPT_SPEC_JOIN_RESULT_D2H,
-    # SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS.
+    # SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS, SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2169,6 +2169,14 @@ class Envs:
     # Same values. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the
     # two allocations and copies.
     SGLANG_OPT_SPEC_JOIN_RESULT_D2H = EnvBool(_amd_spec_step_default)
+    # The captured top-k-1 draft loop over fixed buffers: the per-step write slots and
+    # the first draft-token column are staged with the replay's other inputs, the loop's
+    # forwards read the runner's buffers instead of copies, and the MRoPE increments and
+    # the final position rewind join the step's top-1 launch
+    # (kernels/ops/speculative/draft_chain.py): 7 fewer launches per round at three
+    # draft steps; the same values. ROCm, a chain draft without rejection sampling only.
+    # Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the loop.
+    SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP = EnvBool(_amd_spec_step_default)
     # Debug: every fused speculative-step path that has a stock counterpart also runs
     # the stock one on the same inputs and raises on the first difference (device
     # syncs every step; not for serving).

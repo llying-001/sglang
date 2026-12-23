@@ -820,6 +820,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # spec.BuiltMegakernel's draft_step_fold for this EAGLE draft round
     draft_step_fold: Optional[Any] = None
 
+    # draft_chain.DraftLoopBuffers of a captured draft loop whose inputs are its
+    # runner's fixed buffers: the loop's forwards read them in place
+    draft_loop_buffers: Optional[Any] = None
+
     # Encoder-decoder cross-attention mask
     cross_attention_custom_mask: Optional[torch.Tensor] = None
 
