@@ -105,6 +105,7 @@ def _make_backend_and_batch(
         out_cache_loc=torch.arange(total_q + num_padded_rows, dtype=torch.int32),
         extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
         extend_seq_lens_cpu=list(extend_lens),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
         seq_lens_cpu=seq_lens,
         req_pool_indices=torch.tensor(req_indices, dtype=torch.int32),
     )
@@ -237,6 +238,30 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         torch.testing.assert_close(
             out[total_valid:], torch.zeros((4, 4 * 16), dtype=out.dtype)
         )
+
+    def test_cached_prefix_takes_lengths_from_the_device_batch(self):
+        """Neither cached-prefix kernel gets lengths uploaded from the host: that
+        copy blocks on the stream in every layer."""
+        case = _make_backend_and_batch()
+        kernel = Mock(side_effect=lambda q, *args, **kwargs: torch.ones_like(q))
+        pack = Mock(return_value=(torch.zeros(1), torch.zeros(1)))
+        for name, save_kv_cache in (
+            ("sparse_gqa_paged_prefill_triton", True),
+            ("sparse_gqa_fwd_interface_triton_ck", False),
+        ):
+            with (
+                self.subTest(kernel=name),
+                patch.object(qsa_backend_module, name, kernel),
+                patch.object(qsa_backend_module, "pack_qsa_prefill_kv", pack),
+                patch("torch.tensor", side_effect=AssertionError("host upload")),
+            ):
+                _forward_extend(case, save_kv_cache=save_kv_cache)
+                kv_lens = kernel.call_args.args[6]
+                self.assertEqual(kv_lens.dtype, torch.int32)
+                self.assertEqual(kv_lens.tolist(), case.seq_lens)
+                # Without it the kernel entry reads the longest entry back.
+                self.assertEqual(kernel.call_args.kwargs["max_q"], 16)
+        self.assertEqual(pack.call_args.kwargs["cu_k"].tolist(), [0, 80, 124])
 
     def test_save_kv_cache_false_keeps_packed_fallback(self):
         case = _make_backend_and_batch(with_metadata=True)
