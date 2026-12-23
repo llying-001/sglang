@@ -188,6 +188,8 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         hidden_states=hidden_states,
         positions=positions,
         forward_batch=forward_batch,
+        # gfx1250: the packed prefill selection may be written into the bridge.
+        out=output if _is_gfx1250 else None,
     )
     if output is None:
         # Separate buffers cost up to buckets * max_tokens * block_topk * 4B * QSA
@@ -195,8 +197,20 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         # shared. Graphs captured on a smaller bridge keep writing and reading it.
         output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
         layer._qsa_prefill_topk_bridges.insert(0, output)
+    rows = topk.shape[0]
+    if (
+        topk.data_ptr() == output.data_ptr()
+        and topk.dtype == output.dtype
+        and topk.dim() == output.dim() == 2
+        and topk.shape[1] == output.shape[1]
+        and topk.stride() == output.stride()
+        and rows <= output.shape[0]
+    ):
+        # Selected in place: only the rows past the selection are cleared.
+        output[rows:].fill_(0)
+        return
     output.fill_(0)
-    output[: topk.shape[0]].copy_(topk)
+    output[:rows].copy_(topk)
 
 
 def _get_ple_forward_mode(forward_batch: ForwardBatch) -> ForwardMode:
@@ -2268,6 +2282,7 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
         from sglang.srt.layers.attention.qsa.sparse_attn import (
@@ -2300,6 +2315,9 @@ class Qwen4ExpAttentionDecoderLayer(
                 if positions.ndim == 2
                 else forward_batch.positions
             )
+        if out is not None:
+            # The packed prefill selection may land in these rows in place.
+            indexer_kwargs["out"] = out
         topk_indices = self.indexer(
             hidden_states,
             positions,
