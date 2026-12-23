@@ -39,7 +39,7 @@ def _future_map(relay_bypass: bool) -> FutureMap:
 
 def setUpModule():
     # SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS, on for the tests
-    patcher = mock.patch.object(overlap_utils, "_SKIP_REDUNDANT_REFILLS", True)
+    patcher = mock.patch.object(overlap_utils, "_skips_redundant_refills", lambda: True)
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)
 
@@ -98,7 +98,9 @@ class TestFutureMapInPlaceLens(CustomTestCase):
         self.assertEqual(got.tolist(), [11, 12])
 
         # relay bypass without SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS
-        with mock.patch.object(overlap_utils, "_SKIP_REDUNDANT_REFILLS", False):
+        with mock.patch.object(
+            overlap_utils, "_skips_redundant_refills", lambda: False
+        ):
             fm = _future_map(True)
             fm.publish(idx, lens)
             got = fm._published_seq_lens(idx)

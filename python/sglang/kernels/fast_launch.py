@@ -30,6 +30,7 @@ Triton launch hook, pre-run hooks, another thread compiling) takes
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Any, Optional
 
@@ -46,7 +47,6 @@ except ImportError:  # vendor builds without the launch-hook API keep the normal
 
 logger = logging.getLogger(__name__)
 
-_ENABLED = envs.SGLANG_OPT_TRITON_FAST_LAUNCH.get()
 _MAX_INT32 = 2**31 - 1
 _MIN_INT32 = -(2**31)
 # Compiled kernels kept per Triton function; a function that exceeds it (an int
@@ -56,6 +56,13 @@ _Tensor = torch.Tensor
 _Parameter = torch.nn.Parameter
 
 _CONSTEXPR, _SPECIALIZED, _TYPE_ONLY = 0, 1, 2
+
+
+@functools.lru_cache(maxsize=1)
+def _enabled() -> bool:
+    """SGLANG_OPT_TRITON_FAST_LAUNCH, read by the first launch: the default asks the GPU
+    for its arch, and processes that never launch a kernel import this module too."""
+    return envs.SGLANG_OPT_TRITON_FAST_LAUNCH.get()
 
 
 class _State:
@@ -143,7 +150,7 @@ def _key_of(value: Any, kind: int):
 
 def fast_launch(jit_fn, grid, *args, **kwargs):
     """``jit_fn[grid](*args, **kwargs)``; see the module docstring."""
-    if not _ENABLED:
+    if not _enabled():
         return jit_fn[grid](*args, **kwargs)
     state = _state_of(jit_fn)
     if state is None or callable(grid) or _launch_hooked():

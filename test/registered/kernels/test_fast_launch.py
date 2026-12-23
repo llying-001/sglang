@@ -53,7 +53,7 @@ def _ref(x, y, n, stride, scale, negate, bias):
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestFastLaunch(CustomTestCase):
     def setUp(self):
-        self._enabled = mock.patch.object(fl, "_ENABLED", True)
+        self._enabled = mock.patch.object(fl, "_enabled", lambda: True)
         self._enabled.start()
         self.addCleanup(self._enabled.stop)
 
@@ -149,7 +149,7 @@ class TestFastLaunch(CustomTestCase):
             return run(self, *a, **k)
 
         with (
-            mock.patch.object(fl, "_ENABLED", False),
+            mock.patch.object(fl, "_enabled", lambda: False),
             mock.patch.object(type(_axpy_kernel), "run", spy),
         ):
             for _ in range(2):

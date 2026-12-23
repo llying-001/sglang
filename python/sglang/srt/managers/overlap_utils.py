@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence
@@ -79,7 +80,13 @@ _is_npu = is_npu()
 # write -1 back. Catches "gather without intermediate stash" bugs. CI enables
 # via the existing SGLANG_IS_IN_CI; off in production.
 _DEBUG_ASSERT = envs.SGLANG_IS_IN_CI.get()
-_SKIP_REDUNDANT_REFILLS = envs.SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS.get()
+
+
+@functools.lru_cache(maxsize=1)
+def _skips_redundant_refills() -> bool:
+    """SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS, read at the first publish: the default asks
+    the GPU for its arch, and the HTTP server process imports this module too."""
+    return envs.SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS.get()
 
 
 def spec_relay_bypass_enabled(
@@ -859,7 +866,7 @@ class FutureMap:
                 self._num_publishes,
             )
             if self.relay_bypass
-            and _SKIP_REDUNDANT_REFILLS
+            and _skips_redundant_refills()
             and not indices.is_inference()
             and not new_seq_lens.is_inference()
             and new_seq_lens.dtype == self.new_seq_lens_buf.dtype
