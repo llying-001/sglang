@@ -193,6 +193,8 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 class EagleDraftWorker(EagleDraftWorkerBase):
     # A class default: StandaloneDraftWorker skips this __init__.
     draft_lm_head_nvfp4: bool = False
+    # The target LogitsProcessor and lm_head whose FP8 scan copy both models use.
+    greedy_head_source: Optional[tuple] = None
 
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
@@ -278,6 +280,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def _share_target_embed_and_head(self):
         self.init_token_map()
         self.init_lm_head()
+        self._maybe_build_greedy_head()
         self.target_embed_and_head_shared = True
 
     def alloc_memory_pool(
@@ -475,8 +478,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         self.draft_lm_head_nvfp4 = True
 
+    def _maybe_build_greedy_head(self):
+        """Give the target and the draft one FP8 copy of their shared BF16 lm_head (gfx1250)."""
+        from sglang.srt.speculative.greedy_lm_head import bind_greedy_head
+
+        self.greedy_head_source = bind_greedy_head(
+            target_runner=self.target_worker.model_runner,
+            draft_runner=self.draft_runner,
+            topk=self.topk,
+            hot_token_id=self.hot_token_id,
+        )
+
     def refresh_weight_copies(self) -> None:
-        """Re-derive the draft's NVFP4 lm_head from the target's current head."""
+        """Re-derive the copies of the target's current head: greedy scan, draft NVFP4."""
+        if self.greedy_head_source is not None:
+            from sglang.srt.speculative.greedy_lm_head import refresh_greedy_head
+
+            refresh_greedy_head(self.greedy_head_source)
         if not self.draft_lm_head_nvfp4:
             return
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (

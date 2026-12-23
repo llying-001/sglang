@@ -68,7 +68,9 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.logits_processor import (
+    VERIFY_ARGMAX_ONLY,
     VERIFY_FULL_LOGITS,
+    VERIFY_GREEDY_HEAD_VARIANTS,
     VERIFY_LOGITS_VARIANTS,
     VERIFY_VOCAB_SHARDS,
     LogitsProcessor,
@@ -152,6 +154,16 @@ def _sharded_verify_logits_processor(model) -> Optional[LogitsProcessor]:
         for module in model.modules()
         if isinstance(module, LogitsProcessor)
         and getattr(module, "sharded_verify", False)
+    ]
+    return processors[0] if len(processors) == 1 else None
+
+
+def _greedy_head_logits_processor(model) -> Optional[LogitsProcessor]:
+    processors = [
+        module
+        for module in model.modules()
+        if isinstance(module, LogitsProcessor)
+        and getattr(module, "greedy_head", None) is not None
     ]
     return processors[0] if len(processors) == 1 else None
 
@@ -292,6 +304,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     # The target-verify logits formats, (None,) unless the target shards its verify
     logits_graph_variants: tuple = (None,)
     _verify_logits_processor: Optional[LogitsProcessor] = None
+    _greedy_head_processor: Optional[LogitsProcessor] = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _metadata_glue: Optional[MetadataGlueGraph] = None
     _draft_metadata_glue = False
@@ -457,6 +470,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self._verify_logits_processor is not None
             else (None,)
         )
+        # So does a target with a two-precision greedy head (TP1, so never both).
+        if (
+            self._verify_logits_processor is None
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not model_runner.is_draft_worker
+        ):
+            self._greedy_head_processor = _greedy_head_logits_processor(
+                model_runner.model
+            )
+            if self._greedy_head_processor is not None:
+                self.logits_graph_variants = VERIFY_GREEDY_HEAD_VARIANTS
 
         self.ragged_verify_mode = (
             ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
@@ -794,6 +818,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _resolve_logits_variant(
         self, forward_batch: ForwardBatch, *, padded: bool = False
     ) -> Optional[str]:
+        if self._greedy_head_processor is not None:
+            if self._greedy_head_processor.verify_needs_argmax_only(forward_batch):
+                return VERIFY_ARGMAX_ONLY
+            return VERIFY_FULL_LOGITS
         processor = self._verify_logits_processor
         if processor is None:
             return None

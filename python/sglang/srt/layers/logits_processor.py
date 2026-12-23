@@ -103,6 +103,7 @@ from sglang.srt.utils.device import (
 )
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.lmhead_two_level import TwoLevelHead
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
 
 logger = logging.getLogger(__name__)
@@ -155,6 +156,9 @@ def _runtime_optimized_vocab_shards_enabled() -> bool:
 VERIFY_VOCAB_SHARDS = "vocab_shards"
 VERIFY_FULL_LOGITS = "full_logits"
 VERIFY_LOGITS_VARIANTS = (VERIFY_VOCAB_SHARDS, VERIFY_FULL_LOGITS)
+# Formats captured for a target with a two-precision greedy head (``greedy_head``).
+VERIFY_ARGMAX_ONLY = "argmax_only"
+VERIFY_GREEDY_HEAD_VARIANTS = (VERIFY_ARGMAX_ONLY, VERIFY_FULL_LOGITS)
 
 _GFX1250_LMHEAD = None
 
@@ -492,6 +496,9 @@ class LogitsMetadata:
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
 
+    # The only reader of these logits takes their argmax (``LogitsProcessor.greedy_head``).
+    argmax_only: bool = False
+
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
@@ -709,6 +716,11 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a megakernel binding that computes the target-verify
         # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
         self.verify_lm_head = None
+        # Two-precision copy of the BF16 head (kernels/ops/gemm/lmhead_two_level.py), set before
+        # graph capture by a speculative worker whose readers take only the argmax. A draft's
+        # DECODE / DRAFT_EXTEND_V2 steps always do; a target verify when its batch is greedy.
+        self.greedy_head: Optional[TwoLevelHead] = None
+        self.greedy_head_is_draft = False
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
         self._sharded_verify_eligible = (
             _runtime_optimized_vocab_shards_enabled()
@@ -804,6 +816,46 @@ class LogitsProcessor(nn.Module):
             and not info.facts.seeded,
         ) and spec_allows_vocab_shards(get_spec())
 
+    def verify_needs_argmax_only(self, forward_batch: ForwardBatch) -> bool:
+        """Whether nothing but the argmax of this target verify's logits is read."""
+        info = forward_batch.sampling_info
+        if (
+            self.greedy_head is None
+            or info is None
+            or not forward_batch.forward_mode.is_target_verify()
+        ):
+            return False
+        from sglang.srt.speculative.sharded_verify import (
+            sampling_allows_vocab_shards,
+            spec_allows_vocab_shards,
+        )
+
+        # Same readers as a vocabulary shard on greedy rows: no logprobs, no logits edits.
+        return sampling_allows_vocab_shards(
+            info.facts,
+            return_logprob=forward_batch.return_logprob,
+            has_local_keys=False,
+        ) and spec_allows_vocab_shards(get_spec())
+
+    def _batch_argmax_only(self, forward_batch: ForwardBatch) -> bool:
+        if self.greedy_head is None:
+            return False
+        mode = forward_batch.forward_mode
+        if self.greedy_head_is_draft:
+            # The draft's prefill (EXTEND) takes a softmax and stays on the full head.
+            return mode == ForwardMode.DECODE or mode.is_draft_extend_v2()
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_capture_logits_variant,
+            get_is_capture_mode,
+        )
+
+        if get_is_capture_mode():
+            return (
+                mode.is_target_verify()
+                and get_capture_logits_variant() == VERIFY_ARGMAX_ONLY
+            )
+        return self.verify_needs_argmax_only(forward_batch)
+
     def _batch_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         if not self.sharded_verify:
             return False
@@ -872,8 +924,10 @@ class LogitsProcessor(nn.Module):
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             token_indices_to_pool = logits_metadata.token_indices_to_pool
             verify_vocab_shards = self._batch_vocab_shards(logits_metadata)
+            argmax_only = self._batch_argmax_only(logits_metadata)
             logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
             logits_metadata.verify_vocab_shards = verify_vocab_shards
+            logits_metadata.argmax_only = argmax_only
 
         # Autotune dummy run discards this output. `is False` not `not`: None
         # means no autotune pass, which must not skip. Placed before the MIS /
@@ -1537,6 +1591,18 @@ class LogitsProcessor(nn.Module):
                 embedding_bias=embedding_bias,
                 use_logits_buffer=use_logits_buffer,
             )
+        if logits_metadata.argmax_only and embedding_bias is None:
+            from sglang.kernels.ops.gemm import lmhead_two_level
+
+            if lmhead_two_level.applies(hidden_states, lm_head.weight):
+                return lmhead_two_level.two_level_logits(
+                    hidden_states,
+                    lm_head.weight,
+                    self.greedy_head,
+                    logits_metadata.next_token_logits_buffer
+                    if use_logits_buffer
+                    else None,
+                )
         _trace_e2e_logits(
             "get_logits_enter",
             hidden_shape=tuple(hidden_states.shape),
