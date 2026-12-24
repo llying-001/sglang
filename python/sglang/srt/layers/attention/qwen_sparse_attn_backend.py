@@ -2314,6 +2314,30 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         return self._pad_extend_output(output, num_output_rows)
 
+    def store_kv_ahead(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
+        """Write the K / V of ``layer`` now, for an attention that is then called with
+        ``save_kv_cache=False``. False where the attention has to write them itself."""
+        if (
+            (
+                self._fused_kv_pool_eligible
+                and _resolve_trtllm_sparse_decode() is not None
+            )
+            or k is None
+            or v is None
+            or (
+                getattr(forward_batch, "attn_cp_metadata", None) is not None
+                and is_cp_active(forward_batch)
+            )
+        ):
+            return False
+        self.kv_layers.layer(layer.layer_id).store(
+            layer,
+            forward_batch.out_cache_loc,
+            k.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+            v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+        )
+        return True
+
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
         """Run ``layer``'s prefill-CP K/V gather on a side stream; the layer's
         forward_extend then joins it instead of gathering inline.

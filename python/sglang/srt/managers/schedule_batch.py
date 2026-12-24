@@ -172,6 +172,18 @@ def _gather_mamba_track_indices(
     """Each request's ping-pong slot id at its track position, read on the device.
     A negative position has no slot and gives the reserved slot 0, which a
     forward may write but nothing reads."""
+    if envs.SGLANG_OPT_QWEN4_FUSED_VERIFY_GLUE.get():
+        from sglang.kernels.ops.mamba.track_slots import (
+            can_fuse_mamba_track_slots,
+            fused_mamba_track_slots,
+        )
+
+        if can_fuse_mamba_track_slots(
+            ping_pong_mapping, req_pool_indices, track_positions
+        ):
+            return fused_mamba_track_slots(
+                ping_pong_mapping, req_pool_indices, track_positions
+            )
     slots = ping_pong_mapping[req_pool_indices, track_positions.clamp(min=0)]
     return torch.where(track_positions >= 0, slots, 0)
 

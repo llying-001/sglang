@@ -386,7 +386,8 @@ class Envs:
     # SGLANG_OPT_SMALL_FIELD_COPY_ROCM, SGLANG_OPT_TRITON_FAST_LAUNCH,
     # SGLANG_OPT_FUSED_REPLAY_METADATA, SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT,
     # SGLANG_OPT_SPEC_JOIN_RESULT_D2H, SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS,
-    # SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP, SGLANG_OPT_SPEC_ARGMAX_IN_HEAD_DTYPE.
+    # SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP, SGLANG_OPT_SPEC_ARGMAX_IN_HEAD_DTYPE,
+    # SGLANG_OPT_QWEN4_FUSED_VERIFY_GLUE, SGLANG_OPT_QSA_KV_STORE_AHEAD.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2148,6 +2149,16 @@ class Envs:
     # (fused_replay_metadata); the same values. Follows
     # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the copies.
     SGLANG_OPT_FUSED_REPLAY_METADATA = EnvBool(_amd_spec_step_default)
+    # Qwen4's small launches around a target verify, bit-identical: the PLE layout, N-gram
+    # ids and per-token histories in one launch instead of 23, the N-gram embedding's
+    # gather, cast and scale in one instead of 3, the opening of the streams without
+    # torch.cat, and the checkpoint slots of a batch in one launch instead of 5. Follows
+    # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the launches.
+    SGLANG_OPT_QWEN4_FUSED_VERIFY_GLUE = EnvBool(_amd_spec_step_default)
+    # QSA layers of a captured decode / verify write their K / V before they wait for the
+    # top-k of the indexer stream instead of after it; the same launches and bits. Follows
+    # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION.
+    SGLANG_OPT_QSA_KV_STORE_AHEAD = EnvBool(_amd_spec_step_default)
     # ROCm: the CUDA graph runners stage their small per-step inputs (ids, positions,
     # lengths, cache locs, ...) through the cached one-launch small-field copy, as on
     # CUDA, instead of the Triton small copy, whose per-call host checks and launch

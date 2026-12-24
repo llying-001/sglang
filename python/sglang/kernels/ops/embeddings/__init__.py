@@ -29,9 +29,11 @@ __all__ = []
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
-register_op(
+for _op in (
     "embeddings.fused_qwen4_ngram_hash",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="qwen4_ngram",
-)
+    "embeddings.fused_qwen4_ple_verify_prologue",
+    "embeddings.fused_scaled_embed",
+    "embeddings.repeat_columns",
+):
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="qwen4_ngram")
+del _op

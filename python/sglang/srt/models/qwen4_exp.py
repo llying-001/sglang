@@ -144,6 +144,7 @@ from sglang.srt.utils import (
     logger,
 )
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.async_probe import maybe_detect_oob
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -254,6 +255,9 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     ngram_context: Optional[torch.Tensor]
     ngram_eos_token_id: Optional[int]
     intermediate_state_indices: torch.Tensor | None = None
+    # Set by the one-launch prologue of a target verify, which has also written the
+    # per-token histories: ngram_context is None then and nothing is left to commit.
+    ngram_ids: torch.Tensor | None = None
 
 
 class _BreakablePLEBatch:
@@ -344,11 +348,14 @@ def _prepare_ple_batch(
     ngram_size: Optional[int],
     ngram_eos_token_id: Optional[int],
     host_layout: bool = False,
+    ngram_embedding: Optional["Qwen4ExpNGramEmbedding"] = None,
 ) -> Optional[_PLEBatch]:
     """Prepare the token layout and the shared N-gram history once per forward.
 
     ``host_layout``: an extend may take its layout from the host lengths. Only for calls
-    outside a graph capture, which would record the copy with this batch's tables."""
+    outside a graph capture, which would record the copy with this batch's tables.
+    ``ngram_embedding``: the model's only N-gram table, whose ids a target verify may then
+    compute along with the layout."""
 
     if forward_batch.tbo_parent_token_range is not None:
         raise NotImplementedError("Qwen4 PLE is not compatible with two-batch overlap")
@@ -373,6 +380,18 @@ def _prepare_ple_batch(
     physical_tokens = input_ids.shape[0]
     processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
     tokens = input_ids[:processed_tokens]
+    if ngram_embedding is not None and mode.is_target_verify():
+        batch = _fused_verify_ple_batch(
+            tokens,
+            forward_batch,
+            mode=mode,
+            physical_tokens=physical_tokens,
+            ngram_size=ngram_size,
+            ngram_eos_token_id=ngram_eos_token_id,
+            ngram_embedding=ngram_embedding,
+        )
+        if batch is not None:
+            return batch
     extend_layout = None
     if (
         host_layout
@@ -550,6 +569,83 @@ def _prepare_ple_batch(
         ngram_context=ngram_context,
         ngram_eos_token_id=ngram_eos_token_id,
         intermediate_state_indices=intermediate_state_indices,
+    )
+
+
+def _fused_verify_ple_batch(
+    tokens: torch.Tensor,
+    forward_batch: ForwardBatch,
+    *,
+    mode: ForwardMode,
+    physical_tokens: int,
+    ngram_size: Optional[int],
+    ngram_eos_token_id: Optional[int],
+    ngram_embedding: "Qwen4ExpNGramEmbedding",
+) -> Optional[_PLEBatch]:
+    """_prepare_ple_batch, compute_ngram_ids and _commit_ple_batch of a target verify in
+    one launch, or None where it does not apply.
+
+    The histories are written ahead of the layers: only the commit after the verify
+    reads them."""
+    tokens_per_seq = int(forward_batch.spec_info.draft_token_num)
+    if (
+        not _is_gfx1250
+        or not envs.SGLANG_OPT_QWEN4_FUSED_VERIFY_GLUE.get()
+        or not ngram_embedding.enable_ple_fusion
+        or ngram_size != ngram_embedding.ngram_size
+        or ngram_eos_token_id != ngram_embedding.eos_token_id
+        or pp_spec_stable_rows_enabled()
+        # Eager verify rows can be shorter than the row stride.
+        or (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.extend_seq_lens is not None
+        )
+        or tokens_per_seq <= 0
+        or not tokens.shape[0]
+        or tokens.shape[0] % tokens_per_seq
+        or forward_batch.out_cache_loc is None
+    ):
+        return None
+    from sglang.kernels.ops.embeddings.qwen4_ngram import (
+        can_fuse_qwen4_ple_verify_prologue,
+        fused_qwen4_ple_verify_prologue,
+    )
+
+    router = get_token_to_kv_pool().layer_router
+    ngram = router.part_view(NGRAM_PART)
+    args = (
+        tokens,
+        forward_batch.out_cache_loc[: tokens.shape[0]],
+        get_attn_backend()
+        .forward_state_slots(tokens.shape[0] // tokens_per_seq, None)
+        .working,
+        tokens_per_seq,
+        ngram.context,
+        ngram.intermediate_context,
+        ngram_embedding.layer_multipliers,
+        ngram_embedding.ngram_heads_vocab_sizes,
+        ngram_embedding.ngram_heads_offsets,
+    )
+    if not can_fuse_qwen4_ple_verify_prologue(*args):
+        return None
+    router.wait_for_part(NGRAM_PART)
+    prologue = fused_qwen4_ple_verify_prologue(*args, ngram_eos_token_id)
+    return _PLEBatch(
+        mode=mode,
+        use_decode_fast_path=False,
+        physical_tokens=physical_tokens,
+        processed_tokens=tokens.shape[0],
+        lengths=prologue.lengths,
+        valid_rows=prologue.valid_rows,
+        tokens_per_seq=tokens_per_seq,
+        req_indices=prologue.req_indices,
+        token_offsets=prologue.token_offsets,
+        valid_tokens=prologue.valid_tokens,
+        state_indices=prologue.state_indices,
+        query_start_loc=None,
+        ngram_context=None,
+        ngram_eos_token_id=ngram_eos_token_id,
+        ngram_ids=prologue.ngram_ids,
     )
 
 
@@ -938,11 +1034,34 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         lookup_ids, semantic_tokens = self._prepare_embedding_lookup(
             ngram_ids, forward_batch, physical_tokens
         )
-        embeddings = self.ngram_embedding(lookup_ids)
-        embeddings = embeddings * self.ngram_embedding.weight_scale
+        embeddings = self._fused_lookup(lookup_ids)
+        if embeddings is None:
+            embeddings = self.ngram_embedding(lookup_ids)
+            embeddings = embeddings * self.ngram_embedding.weight_scale
         return self._finish_embedding_lookup(
             embeddings, semantic_tokens, forward_batch, physical_tokens
         )
+
+    def _fused_lookup(self, lookup_ids: torch.Tensor) -> Optional[torch.Tensor]:
+        """The scaled BF16 rows of an unsharded table on the GPU in one launch."""
+        table = self.ngram_embedding
+        if (
+            not _is_gfx1250
+            or not envs.SGLANG_OPT_QWEN4_FUSED_VERIFY_GLUE.get()
+            or type(table) is not VocabParallelEmbedding
+            or table.tp_size != 1
+            or table.output_dtype not in (None, torch.bfloat16)
+        ):
+            return None
+        from sglang.kernels.ops.embeddings.qwen4_ngram import (
+            can_fuse_scaled_embed,
+            fused_scaled_embed,
+        )
+
+        if not can_fuse_scaled_embed(lookup_ids, table.weight, table.weight_scale):
+            return None
+        maybe_detect_oob(lookup_ids, 0, table.num_embeddings, "PLE N-gram id")
+        return fused_scaled_embed(lookup_ids, table.weight, table.weight_scale)
 
     def _prepare_embedding_lookup(
         self,
@@ -1080,6 +1199,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         return embeddings.flatten(start_dim=-2)
 
     def compute_ngram_ids(self, batch: _PLEBatch) -> torch.Tensor:
+        if batch.ngram_ids is not None:
+            return batch.ngram_ids
         assert batch.ngram_context is not None
         pool = get_req_to_token_pool()
         cached = pool.ple_window_cache
@@ -2065,6 +2186,18 @@ class Qwen4ExpLayerExtensionMixin:
         if hidden_states.shape[-1] == hc_dim:
             return hidden_states
         assert hidden_states.shape[-1] == self.hidden_size
+        if (
+            _is_gfx1250
+            and envs.SGLANG_OPT_QWEN4_FUSED_VERIFY_GLUE.get()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.dim() == 2
+            and hidden_states.stride(1) == 1
+            and hidden_states.shape[0] <= _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
+        ):
+            from sglang.kernels.ops.embeddings.qwen4_ngram import repeat_columns
+
+            return repeat_columns(hidden_states, self.hc_count)
         return torch.cat([hidden_states for _ in range(self.hc_count)], dim=-1)
 
     def _attn_mix(self, residual: torch.Tensor):
@@ -2426,6 +2559,11 @@ class Qwen4ExpAttentionDecoderLayer(
             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
         )
         attention_kwargs = {}
+        store_kv_ahead = (
+            overlap_indexer
+            and _is_gfx1250
+            and envs.SGLANG_OPT_QSA_KV_STORE_AHEAD.get()
+        )
         if overlap_indexer:
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
@@ -2454,6 +2592,13 @@ class Qwen4ExpAttentionDecoderLayer(
                     topk_indices = self._compute_qsa_topk_indices(
                         hidden_states, positions, forward_batch
                     )
+            if store_kv_ahead and (
+                get_attn_backend()
+                .resolve(forward_batch.forward_mode)
+                .store_kv_ahead(self.attn, k, v, forward_batch)
+            ):
+                # The top-k takes longer than q / k / v, and the store needs only these.
+                attention_kwargs["save_kv_cache"] = False
             current_stream.wait_stream(indexer_stream)
             # Allocated on the side stream, consumed by attention on the current
             # stream; tell the caching allocator before the side stream is reused.
@@ -2624,6 +2769,15 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         if self.pp_group.is_last_rank:
             self.hyper_connection_mixer.prewarm_fused_hc()
 
+    def _only_ngram_embedding(self) -> Optional[Qwen4ExpNGramEmbedding]:
+        """The N-gram embedding of the only PLE layer, None where there are several."""
+        ples = [
+            ple
+            for i in range(self.start_layer, self.end_layer)
+            if (ple := self.layers[i].ple) is not None
+        ]
+        return getattr(ples[0], "ple_embedding", None) if len(ples) == 1 else None
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -2675,6 +2829,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 forward_batch=forward_batch,
                 ngram_size=self.ple_ngram_size,
                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
+                ngram_embedding=self._only_ngram_embedding(),
             )
         aux_hidden_states = AuxHiddenStateList()
         prepared_norm = None
