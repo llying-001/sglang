@@ -2,6 +2,7 @@
 
 import gc
 import sys
+import warnings
 import weakref
 from contextlib import contextmanager
 from contextvars import Context
@@ -81,6 +82,61 @@ def test_method_replay_reads_current_batch_and_preserves_output_address(monkeypa
     assert output.item() == 20 and output.data_ptr() == pointer
     with pytest.raises(RuntimeError, match="No forward batch"):
         graph.replay()
+
+
+def test_replay_skips_segments_that_recorded_nothing(monkeypatch):
+    events = []
+
+    class Graph:
+        """Warns like torch.cuda.CUDAGraph when a segment recorded no kernel."""
+
+        made = 0
+
+        def __init__(self):
+            self.name = Graph.made
+            Graph.made += 1
+
+        def capture_begin(self, **_):
+            pass
+
+        def capture_end(self):
+            if self.name in (1, 2):
+                warnings.warn("The CUDA Graph is empty. This usually means that ...")
+            if self.name == 3:
+                warnings.warn("another warning")
+
+        def replay(self):
+            events.append(self.name)
+
+        def reset(self):
+            events.append(f"reset {self.name}")
+
+    device = SimpleNamespace(
+        current_stream=lambda *_: None,
+        Stream=SimpleNamespace(wait_stream=lambda *_: None),
+    )
+    monkeypatch.setattr(bcg, "get_device_module", lambda: device)
+    monkeypatch.setattr(bcg, "_device_graph_cls", lambda: Graph)
+    monkeypatch.setattr(bcg, "is_cuda_alike", lambda: False)
+
+    @bcg.eager_on_graph
+    def note(name):
+        events.append(name)
+
+    graph = bcg.BreakableCUDAGraph()
+    with pytest.warns(UserWarning, match="another warning") as caught:
+        with bcg.BreakableCUDAGraphCapture(graph):
+            for name in "abc":
+                note(name)
+    assert len(caught) == 1
+    assert len(graph._segments) == 4 and events == []
+    graph.replay()
+    assert events == [0, "a", "b", "c", 3]
+    # The skipped segments hold the pool like the others and are released with them.
+    events.clear()
+    graph.reset()
+    assert events == [f"reset {i}" for i in range(4)]
+    assert not graph._empty_segments
 
 
 def test_method_on_capture_and_real_replay():
