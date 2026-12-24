@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -641,6 +642,28 @@ class QSAIndexer(MultiPlatformOp):
         # same values, without the per-chunk zeros / lengths / offsets kernels
         # and the copy.
         glue = _is_gfx1250 and relative and q.is_cuda and compressed_keys.shape[0] > 0
+        if (
+            glue
+            and not defer_expansion
+            and envs.SGLANG_QSA_PREFILL_SELECT.get()
+            and (self.block_topk, self.compress_ratio, self.token_topk)
+            == (512, 4, 2048)
+        ):
+            from sglang.kernels.ops.attention import qsa_prefill_select_gluon as select
+
+            if select.can_select_prefill_tokens(q, compressed_keys, max_row_keys):
+                tensors = (
+                    row_starts,
+                    row_ends,
+                    query_positions,
+                    sequence_lengths_for_rows,
+                )
+                tensors = [t.to(q.device).contiguous() for t in tensors]
+                keys = compressed_keys[:, 0].contiguous()
+                select.select_prefill_tokens(
+                    q.contiguous(), keys, *tensors, max_row_keys, output
+                )
+                return output
         if glue:
             if row_lengths is None:
                 row_lengths = (row_ends - row_starts).to(torch.int32)
