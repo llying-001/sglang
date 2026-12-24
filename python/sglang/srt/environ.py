@@ -424,6 +424,10 @@ class Envs:
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
     SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # QSA attention: keep the split outputs of the sparse attention allocated until o_proj
+    # is launched. Otherwise its split-K partials can get their memory, and on gfx1250
+    # storing over what another kernel has just written takes longer than the GEMM.
+    SGLANG_QSA_HOLD_SPLIT_OUTPUTS = EnvBool(False)
     # QSA indexer scoring on HIP without TileLang (gfx1250): Triton MQA kernels
     # instead of the torch reference implementations.
     SGLANG_QSA_HIP_TRITON_MQA = EnvBool(True)

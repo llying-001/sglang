@@ -41,6 +41,7 @@ from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
 from sglang.srt.layers.attention.qsa.prefill_tables import upload_tables
+from sglang.srt.layers.attention.qsa.sparse_attn import hold_split_outputs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
@@ -2490,7 +2491,12 @@ class Qwen4ExpAttentionDecoderLayer(
         fp8_gate_output = "output_gate" in attention_kwargs and _takes_fp8_gate_output(
             self.o_proj, num_tokens=q.shape[0], forward_batch=forward_batch
         )
-        with per_token_fp8_gate_output() if fp8_gate_output else nullcontext():
+        # Lives until this returns: o_proj is launched before the split outputs are free.
+        split_outputs = []
+        with (
+            hold_split_outputs(split_outputs),
+            per_token_fp8_gate_output() if fp8_gate_output else nullcontext(),
+        ):
             attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if fp8_gate_output:
             fp8 = take_per_token_fp8(attn_output)

@@ -1,5 +1,7 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+import contextlib
+import contextvars
 import functools
 from typing import Optional
 
@@ -998,6 +1000,22 @@ def _use_sparse_decode_blocks_tdm(
     )
 
 
+_split_output_holder = contextvars.ContextVar("split_output_holder", default=None)
+
+
+@contextlib.contextmanager
+def hold_split_outputs(holder: list):
+    """Inside, the split outputs of the sparse attention are also put into ``holder``: their
+    memory is not reused before the caller drops it (SGLANG_QSA_HOLD_SPLIT_OUTPUTS)."""
+    token = _split_output_holder.set(
+        holder if envs.SGLANG_QSA_HOLD_SPLIT_OUTPUTS.get() else None
+    )
+    try:
+        yield
+    finally:
+        _split_output_holder.reset(token)
+
+
 def _split_outputs(q: torch.Tensor, num_splits: int):
     rows, num_q_heads, head_dim = q.shape
     part_out = torch.empty(
@@ -1008,6 +1026,9 @@ def _split_outputs(q: torch.Tensor, num_splits: int):
     part_lse = torch.empty(
         (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
     )
+    holder = _split_output_holder.get()
+    if holder is not None:
+        holder.append((part_out, part_lse))
     return part_out, part_lse
 
 
