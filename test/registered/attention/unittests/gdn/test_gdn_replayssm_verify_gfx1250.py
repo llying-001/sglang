@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -280,12 +281,17 @@ def _forward_extend(rows):
 
 @pytest.mark.parametrize("rows", [1, 12])
 def test_verify_with_its_convolution_equals_two_launches(rows):
-    """The window for the commit bit for bit; the norms of q and k add in another order."""
+    """The window for the commit bit for bit; the norms of q and k add in another order.
+    Only in batch-invariant mode does the separate convolution round its products to bf16 as
+    the one in the verify does."""
     from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn
 
     launches, window, results = _forward_extend(rows)
     assert launches == 0
-    with mock.patch.object(gdn, "gdn_replayssm_verify_conv", return_value=None):
+    with (
+        mock.patch.object(gdn, "gdn_replayssm_verify_conv", return_value=None),
+        set_batch_invariant_mode(),
+    ):
         launches, two_window, two_results = _forward_extend(rows)
     assert launches == 1
     assert torch.equal(window.view(torch.int16), two_window.view(torch.int16))

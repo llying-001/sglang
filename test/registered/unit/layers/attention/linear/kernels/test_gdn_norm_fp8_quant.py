@@ -13,6 +13,7 @@ import torch
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm, _layer_norm_fwd
 from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels
 from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import qwen3_5
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
@@ -36,6 +37,14 @@ NV, DV = 48, 128
 EPS = 1e-6
 
 
+def _assert_rarely_one_step_apart(q: torch.Tensor, want: torch.Tensor) -> None:
+    a, b = want.float(), q.float()
+    diff = (a - b).abs()
+    one_step = diff <= torch.maximum(a.abs(), b.abs()) / 8 + 2.0**-9
+    assert bool(one_step.all())
+    assert int((diff > 0).sum()) <= max(1, int(1e-4 * diff.numel()))
+
+
 @pytest.mark.parametrize("t", [4, 8, 16, 40, 96, 256])
 def test_fused_quant_equals_norm_then_quant(t: int) -> None:
     g = torch.Generator(device="cuda").manual_seed(t)
@@ -53,11 +62,7 @@ def test_fused_quant_equals_norm_then_quant(t: int) -> None:
         x, w, None, EPS, z=z, is_rms_norm=True, activation="sigmoid", quant_heads=NV
     )
     torch.testing.assert_close(s1.view(-1), s0.view(-1), rtol=0, atol=0)
-    a, b = q0.float(), q1.float()
-    diff = (a - b).abs()
-    one_step = diff <= torch.maximum(a.abs(), b.abs()) / 8 + 2.0**-9
-    assert bool(one_step.all())
-    assert int((diff > 0).sum()) <= max(1, int(1e-4 * diff.numel()))
+    _assert_rarely_one_step_apart(q1, q0)
 
 
 @pytest.mark.skipif(not is_gfx1250_supported(), reason="kernel for gfx1250")
@@ -79,7 +84,8 @@ def test_gfx1250_norm_quant_has_the_bits_of_norm_then_quant(
     t: int, nv: int, activation: str
 ) -> None:
     """A GDN prefill's call: the recurrence's contiguous output and the gate as a view of
-    the projection's rows. No element may differ, and the gfx1250 kernel has to run."""
+    the projection's rows. The gfx1250 kernel has to run; in batch-invariant mode, where it
+    divides as the norm does, no element may differ."""
     g = torch.Generator(device="cuda").manual_seed(t)
     x = (torch.randn(t * nv, DV, device="cuda", generator=g) * 0.5).bfloat16()
     rows = torch.randn(t, 16512, device="cuda", generator=g).bfloat16()
@@ -89,13 +95,22 @@ def test_gfx1250_norm_quant_has_the_bits_of_norm_then_quant(
 
     y, _, _ = _layer_norm_fwd(x, w, None, EPS, **args)
     q0, s0 = per_token_group_quant_fp8(y.view(t, nv * DV), group_size=nv * DV)
-    with patch.object(
-        layernorm_gated_gfx1250, "launch", wraps=layernorm_gated_gfx1250.launch
-    ) as launch:
-        (q1, s1), _, _ = _layer_norm_fwd(x, w, None, EPS, quant_heads=nv, **args)
-    launch.assert_called_once()
-    assert torch.equal(q1.view(torch.uint8), q0.view(torch.uint8))
+    results = []
+    for batch_invariant in (False, True):
+        with (
+            set_batch_invariant_mode(batch_invariant),
+            patch.object(
+                layernorm_gated_gfx1250, "launch", wraps=layernorm_gated_gfx1250.launch
+            ) as launch,
+        ):
+            quantized, _, _ = _layer_norm_fwd(x, w, None, EPS, quant_heads=nv, **args)
+        launch.assert_called_once()
+        results.append(quantized)
+    (q1, s1), (q2, s2) = results
+    _assert_rarely_one_step_apart(q1, q0)
     assert torch.equal(s1.flatten(), s0.flatten())
+    assert torch.equal(q2.view(torch.uint8), q0.view(torch.uint8))
+    assert torch.equal(s2.flatten(), s0.flatten())
 
 
 @pytest.mark.skipif(not is_gfx1250_supported(), reason="kernel for gfx1250")
@@ -139,5 +154,5 @@ def test_gfx1250_prefill_forward_hands_out_proj_the_quantized_norm() -> None:
     z = qkvz[:, (2 * hk + NV) * DV :].unflatten(-1, (NV, DV))
     y = norm(core.view(-1, DV), z)
     q0, scale0 = per_token_group_quant_fp8(y.view(t, NV * DV), group_size=NV * DV)
-    assert torch.equal(q.view(torch.uint8), q0.view(torch.uint8))
+    _assert_rarely_one_step_apart(q, q0)
     assert torch.equal(scale.flatten(), scale0.flatten())

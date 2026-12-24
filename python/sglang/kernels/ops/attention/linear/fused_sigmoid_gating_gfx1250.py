@@ -15,6 +15,8 @@ import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
 
+from sglang.kernels.ops.attention.fla.utils import gdn_rsqrt_reciprocals
+
 WINDOW = 4
 HEAD_DIM = 128
 SOFTPLUS_THRESHOLD = 20.0
@@ -57,8 +59,11 @@ def _load_window(p, stride: ttgl.constexpr):
 
 
 @gluon.jit
-def _rnorm(x):
-    return 1.0 / ttgl.sqrt(ttgl.sum(x * x, axis=0) + 1e-6)
+def _rnorm(x, RSQRT: ttgl.constexpr):
+    square = ttgl.sum(x * x, axis=0) + 1e-6
+    if RSQRT:
+        return ttgl.rsqrt(square)
+    return 1.0 / ttgl.sqrt(square)
 
 
 @gluon.jit
@@ -90,6 +95,7 @@ def _snapshot_verify_kernel(
     BV: ttgl.constexpr,
     S: ttgl.constexpr,
     THRESHOLD: ttgl.constexpr,
+    RSQRT: ttgl.constexpr,
 ):
     f32: ttgl.constexpr = ttgl.float32
     # A row of K over sixteen threads, eight columns each.
@@ -132,8 +138,8 @@ def _snapshot_verify_kernel(
         x = gs[t].to(f32) + bias
         softplus = ttgl.where(x <= THRESHOLD, ttgl.log(1.0 + ttgl.exp(x)), x)
         beta = 1.0 / (1.0 + ttgl.exp(-bs[t].to(f32)))
-        b_q *= _rnorm(b_q) * scale
-        b_k *= _rnorm(b_k)
+        b_q *= _rnorm(b_q, RSQRT) * scale
+        b_k *= _rnorm(b_k, RSQRT)
         h *= ttgl.exp(neg_A * softplus)
         d = (vs[t].to(f32) - ttgl.sum(h * b_k[None, :], axis=1)) * beta
         h += d[:, None] * b_k[None, :]
@@ -191,5 +197,6 @@ def launch(
         BV=block_v,
         S=WINDOW,
         THRESHOLD=SOFTPLUS_THRESHOLD,
+        RSQRT=gdn_rsqrt_reciprocals(),
         num_warps=1,
     )

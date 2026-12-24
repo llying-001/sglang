@@ -17,6 +17,7 @@ import torch
 import triton
 from packaging import version
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_gfx1250_supported
 from sglang.srt.utils.common import torch_release
 
@@ -215,6 +216,14 @@ def gfx1250_kernels(module: str, group: str = "attention.fla") -> Optional[Modul
         return importlib.import_module(f"sglang.kernels.ops.{group}.{module}")
     except ImportError:  # Triton without Gluon's gfx1250 (cdna5) ops
         return None
+
+
+def gdn_rsqrt_reciprocals() -> bool:
+    """Whether gfx1250's GDN decode and norm kernels compute 1 / d as rsqrt(d) ** 2: a few
+    instructions instead of a correctly rounded fp32 division, other last bits, no larger
+    error against fp64. Batch-invariant mode keeps the division, as its prefill does: both
+    must give a token the same bits."""
+    return not is_batch_invariant_mode_enabled()
 
 
 def has_packed_slots(state: torch.Tensor) -> bool:

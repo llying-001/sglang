@@ -1543,22 +1543,47 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 track_dst=meta.track_dst,
                 num_tokens=meta.num_logical_tokens,
             )
-        mixed_qkv = causal_conv1d_fn_triton(
-            mixed_qkv.transpose(0, 1),
-            layer.conv_weights,
-            layer.bias,
-            conv_states=conv_states,
-            query_start_loc=meta.cu_seqlens,
-            seq_lens_cpu=None,
-            cache_indices=meta.cache_indices,
-            has_initial_state=meta.has_initial_state,
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        prologue = getattr(extend_kernel, "prologue", None)
+        fused = prologue and prologue(
+            mixed_qkv,
+            key_heads=layer.num_k_heads,
+            value_heads=layer.num_v_heads,
+            weight=layer.conv_weights,
+            bias=layer.bias,
             activation=layer.activation,
-            block_table=meta.conv_block_table,
-        ).transpose(0, 1)
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            conv_states=conv_states,
+            has_initial_state=meta.has_initial_state,
+            ssm_states=ssm_states,
+            cache_indices=meta.cache_indices,
+            query_start_loc=meta.cu_seqlens,
+            chunk_indices=meta.chunk_indices,
+            a=a,
+            b=b,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+        )
         g = beta = None
-        if not self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
-            g, beta = self._prefill_gates(layer, a, b)
+        extend_args = {}
+        if fused:
+            query, key, value, g, beta = fused
+            extend_args["after_prologue"] = True
+        else:
+            mixed_qkv = causal_conv1d_fn_triton(
+                mixed_qkv.transpose(0, 1),
+                layer.conv_weights,
+                layer.bias,
+                conv_states=conv_states,
+                query_start_loc=meta.cu_seqlens,
+                seq_lens_cpu=None,
+                cache_indices=meta.cache_indices,
+                has_initial_state=meta.has_initial_state,
+                activation=layer.activation,
+                block_table=meta.conv_block_table,
+            ).transpose(0, 1)
+            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            if not self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+                g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
         h_track = None
@@ -1590,6 +1615,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             track_state=h_track,
             needs_track_state=meta.track and h_track is None,
             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
+            **extend_args,
         )
         if h_track is not None:
             kda_track_ssm_state(

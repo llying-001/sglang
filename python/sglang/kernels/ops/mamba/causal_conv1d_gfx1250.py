@@ -2,7 +2,9 @@
 
 The conv state, the weight and the verify window interleave their columns by channel. A
 thread reads and writes them as whole 8-byte words and picks the columns in registers, so
-a wave issues all its loads at once. Same bits as ``_causal_conv1d_update_kernel``.
+a wave issues all its loads at once. State and window have the bits of
+``_causal_conv1d_update_kernel``, and so has the output in batch-invariant mode; otherwise the
+output is closer to fp64 (gdn_rsqrt_reciprocals).
 
 Covers width 4, windows of four tokens in a linear chain, the deduplicated verify window
 and packed channels, without a bias.
@@ -13,6 +15,8 @@ from typing import Optional
 import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
+
+from sglang.kernels.ops.attention.fla.utils import gdn_rsqrt_reciprocals
 
 WIDTH = 4
 TOKENS = 4
@@ -123,6 +127,20 @@ def filter_token(
 
 
 @gluon.jit
+def _filter_token_rsqrt(
+    history, b_w, t: ttgl.constexpr, W: ttgl.constexpr, TILE: ttgl.constexpr
+):
+    """filter_token with fp32 products and 1 / d as rsqrt(d) ** 2: fewer instructions, and
+    closer to the exact value than products rounded to bf16."""
+    f32: ttgl.constexpr = ttgl.float32
+    acc = ttgl.zeros(history[t].shape, f32, TILE)
+    for j in ttgl.static_range(W):
+        acc += history[t + j].to(f32) * b_w[j].to(f32)
+    root = ttgl.rsqrt(1 + ttgl.exp(-acc))
+    return acc * root * root
+
+
+@gluon.jit
 def _conv_update_kernel(
     x,
     weight,
@@ -144,6 +162,7 @@ def _conv_update_kernel(
     W: ttgl.constexpr,
     G: ttgl.constexpr,
     C: ttgl.constexpr,
+    RSQRT: ttgl.constexpr,
 ):
     TILE: ttgl.constexpr = ttgl.BlockedLayout([1, C], [G, 1], [1, 1], [1, 0])
     i_n = ttgl.program_id(0)
@@ -167,7 +186,10 @@ def _conv_update_kernel(
 
     p_o = o + i_n * stride_o + channels
     for t in ttgl.static_range(S):
-        y = filter_token(history, b_w, t, W, TILE)
+        if RSQRT:
+            y = _filter_token_rsqrt(history, b_w, t, W, TILE)
+        else:
+            y = filter_token(history, b_w, t, W, TILE)
         ttgl.store(p_o + t * stride_o_token, y.to(o.dtype.element_ty))
     # Step t's window is columns t + 1 .. t + 3 of the history: one row holds them all.
     p_window = window + row * stride_window + channel * (S + W - 2)
@@ -208,5 +230,6 @@ def launch(
         W=WIDTH,
         G=THREADS,
         C=CHANNELS_PER_THREAD,
+        RSQRT=gdn_rsqrt_reciprocals(),
         num_warps=1,
     )

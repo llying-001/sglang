@@ -7,6 +7,9 @@ unaligned prefix-cache snapshots, and a batch without tracking. Each replay must
 match the eager path bit for bit on the output, the conv / SSM state pools and
 the track slots, for FP32 and BF16 SSM states. Building the eager metadata of a
 tracked batch must not sync the host.
+
+On gfx1250 the captured extend has to take the prologue (gdn_prologue_gfx1250.py) for the
+model's own call, and a sequence without a slot must leave the state pools alone.
 """
 
 import unittest
@@ -16,6 +19,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
@@ -34,6 +38,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 if is_gfx1250_supported():
+    from sglang.kernels.ops.attention.fla import gdn_prologue_gfx1250
     from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250
 
 register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -45,11 +50,11 @@ NUM_SLOTS = 48
 CHUNK = 64
 
 
-def _dim(v_heads):
-    return (2 * HEADS + v_heads) * HEAD_DIM
+def _dim(v_heads, k_heads=HEADS):
+    return (2 * k_heads + v_heads) * HEAD_DIM
 
 
-def _layer(v_heads):
+def _layer(v_heads, k_heads=HEADS):
     g = torch.Generator(device="cuda").manual_seed(7)
 
     def randn(*shape, dtype=torch.bfloat16, scale=0.2):
@@ -57,16 +62,16 @@ def _layer(v_heads):
 
     return SimpleNamespace(
         layer_id=0,
-        num_q_heads=HEADS,
-        num_k_heads=HEADS,
+        num_q_heads=k_heads,
+        num_k_heads=k_heads,
         num_v_heads=v_heads,
         head_q_dim=HEAD_DIM,
         head_k_dim=HEAD_DIM,
         head_v_dim=HEAD_DIM,
-        q_dim=HEADS * HEAD_DIM,
-        k_dim=HEADS * HEAD_DIM,
+        q_dim=k_heads * HEAD_DIM,
+        k_dim=k_heads * HEAD_DIM,
         v_dim=v_heads * HEAD_DIM,
-        conv_weights=randn(_dim(v_heads), CONV),
+        conv_weights=randn(_dim(v_heads, k_heads), CONV),
         bias=None,
         activation="silu",
         A_log=randn(v_heads, dtype=torch.float32),
@@ -107,10 +112,15 @@ def _backend(conv_pool, ssm_pool):
     return backend
 
 
-def _batch(extend_lens, prefix_lens, track=None):
+def _difference(got, want):
+    return float((got.double() - want.double()).norm() / want.double().norm())
+
+
+def _batch(extend_lens, prefix_lens, track=None, real_bs=None):
     """A ForwardBatch stand-in. ``track[row] = tracked length`` (from the
     prefix) marks prefix-cache snapshot rows; their track slots follow the
-    cache slots (NUM_SLOTS // 2 + row)."""
+    cache slots (NUM_SLOTS // 2 + row). ``real_bs``: the rows from there on are padding
+    without a slot, as the one request of an idle data-parallel rank."""
     bs = len(extend_lens)
     dev = "cuda"
     starts = [sum(extend_lens[:i]) for i in range(bs)]
@@ -119,7 +129,7 @@ def _batch(extend_lens, prefix_lens, track=None):
         logical_forward_mode=ForwardMode.EXTEND,
         batch_size=bs,
         eager_mixed_as_extend=False,
-        _original_batch_size=None,
+        _original_batch_size=real_bs,
         req_pool_indices=torch.arange(bs, device=dev),
         extend_seq_lens=torch.tensor(extend_lens, device=dev),
         extend_prefix_lens=torch.tensor(prefix_lens, device=dev),
@@ -153,11 +163,10 @@ def _batch(extend_lens, prefix_lens, track=None):
     return batch
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
-class TestGDNPrefillGraph(CustomTestCase):
-    def _setup(self, ssm_dtype, v_heads=4):
-        self.layer = _layer(v_heads)
-        self.v_heads, self.dim = v_heads, _dim(v_heads)
+class _PrefillGraphCase(CustomTestCase):
+    def _setup(self, ssm_dtype, v_heads=4, k_heads=HEADS):
+        self.layer = _layer(v_heads, k_heads)
+        self.v_heads, self.dim = v_heads, _dim(v_heads, k_heads)
         g = torch.Generator(device="cuda").manual_seed(11)
         self.conv_pool = (
             torch.randn(NUM_SLOTS, self.dim, CONV - 1, generator=g, device="cuda") * 0.3
@@ -226,7 +235,9 @@ class TestGDNPrefillGraph(CustomTestCase):
         self.ssm_pool.copy_(snapshot[1])
         return meta, graph, out
 
-    def _check_replay(self, meta, graph, out, *, lens, prefixes, track, seed):
+    def _check_replay(
+        self, meta, graph, out, *, lens, prefixes, track, seed, exact=True
+    ):
         batch = _batch(lens, prefixes, track=track)
         total = sum(batch.extend_seq_lens_cpu)
         g = torch.Generator(device="cuda").manual_seed(seed)
@@ -257,11 +268,20 @@ class TestGDNPrefillGraph(CustomTestCase):
         graph.replay()
         torch.cuda.synchronize()
 
-        self.assertTrue(torch.equal(out[:, :total], ref_out[:, :total]))
         self.assertTrue(bool((out[:, total:] == 0).all()), "padded rows not zeroed")
         self.assertTrue(torch.equal(self.conv_pool, ref_conv), "conv pool differs")
-        self.assertTrue(torch.equal(self.ssm_pool, ref_ssm), "ssm pool differs")
+        if exact:
+            self.assertTrue(torch.equal(out[:, :total], ref_out[:, :total]))
+            self.assertTrue(torch.equal(self.ssm_pool, ref_ssm), "ssm pool differs")
+        else:
+            # Other last bits of bf16 inputs; the error against fp64 is checked in
+            # test_gdn_prologue_gfx1250.py.
+            self.assertLess(_difference(out[:, :total], ref_out[:, :total]), 1e-2)
+            self.assertLess(_difference(self.ssm_pool, ref_ssm), 1e-2)
 
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestGDNPrefillGraph(_PrefillGraphCase):
     def test_replays_match_eager(self):
         cases = [
             # (extend lens, prefix lens, track {row: tracked length from prefix}).
@@ -333,6 +353,89 @@ class TestGDNPrefillGraph(CustomTestCase):
                         self.backend.init_forward_metadata(batch)
                     finally:
                         torch.cuda.set_sync_debug_mode("default")
+
+
+@unittest.skipUnless(is_gfx1250_supported(), "the prologue is gfx1250 only")
+class TestGfx1250PrologueGraph(_PrefillGraphCase):
+    """GDNAttnBackend.forward_extend, the call of the server."""
+
+    def _setup_model_call(self, k_heads, v_heads):
+        """Inputs as qwen3_5.py passes them: columns of one packed projection row
+        [q | k | v | z | b | a | padding]. The pools are the middle layer of three, as in
+        the server, where slot -1 of a layer is the last slot of the layer before."""
+        self._setup(torch.bfloat16, v_heads, k_heads)
+        self.conv_layers = torch.stack([self.conv_pool] * 3)
+        self.ssm_layers = torch.stack([self.ssm_pool] * 3)
+        self.conv_pool, self.ssm_pool = self.conv_layers[1], self.ssm_layers[1]
+        self.backend = _backend(self.conv_pool, self.ssm_pool)
+        ba = self.dim + v_heads * HEAD_DIM
+        width = -(-(ba + 2 * v_heads) // 128) * 128
+        rows = torch.zeros(BUCKET, width, device="cuda", dtype=torch.bfloat16)
+        self.mixed = rows[:, : self.dim]
+        self.b = rows[:, ba : ba + v_heads]
+        self.a = rows[:, ba + v_heads : ba + 2 * v_heads]
+
+    def _capture_prologue(self):
+        """Falling back to the separate kernels is silent in the server, only slower."""
+        with (
+            patch.object(
+                gdn_prologue_gfx1250, "launch", wraps=gdn_prologue_gfx1250.launch
+            ) as prologue,
+            patch.object(
+                gdn_backend,
+                "causal_conv1d_fn_triton",
+                side_effect=AssertionError("the extend did not take the prologue"),
+            ),
+        ):
+            captured = self._capture()
+        self.assertEqual(prologue.call_count, 2)  # warmup and capture
+        return captured
+
+    def test_server_extend_takes_the_prologue(self):
+        """One graph for every batch: other lengths, fresh sequences of one and two
+        tokens, prefix-cache snapshots; for the whole model and for half of its heads.
+        The last sequence fills its last chunk: the eager reference copies whole chunks
+        and would read past the end of its rows."""
+        cases = [
+            ([37, 100, 5, 192], [0, 64, 130, 0], {1: 70, 3: 192}),
+            ([1, 2, 65, 1, 2, 64], [0, 0, 64, 7, 9, 0], None),
+            ([BUCKET], [256], {0: 300}),
+            ([1, 64], [0, 0], None),
+        ]
+        for k_heads, v_heads in ((16, 48), (8, 24)):
+            self._setup_model_call(k_heads, v_heads)
+            meta, graph, out = self._capture_prologue()
+            for i, (lens, prefixes, track) in enumerate(cases):
+                with self.subTest(v_heads=v_heads, case=i):
+                    self._check_replay(
+                        meta,
+                        graph,
+                        out,
+                        lens=lens,
+                        prefixes=prefixes,
+                        track=track,
+                        seed=200 + i,
+                        exact=False,
+                    )
+
+    def test_sequence_without_a_slot_leaves_the_pools_alone(self):
+        self._setup_model_call(8, 24)
+        meta, graph, _ = self._capture_prologue()
+        for lens, prefixes, real_bs in (
+            ([BUCKET], [0], 0),  # an idle data-parallel rank
+            ([BUCKET], [64], 0),
+            ([70, 100], [64, 64], 1),
+        ):
+            with self.subTest(lens=lens, prefixes=prefixes, real_bs=real_bs):
+                self.mixed.normal_()
+                want = self.conv_layers.clone(), self.ssm_layers.clone()
+                self._fill(meta, _batch(lens, prefixes, real_bs=real_bs))
+                graph.replay()
+                torch.cuda.synchronize()
+                for pool, before in zip((self.conv_layers, self.ssm_layers), want):
+                    slots = (pool != before).flatten(2).any(2).nonzero().tolist()
+                    # Request i has slot i + 1 of layer 1.
+                    self.assertEqual(slots, [[1, i + 1] for i in range(real_bs)])
 
 
 if __name__ == "__main__":

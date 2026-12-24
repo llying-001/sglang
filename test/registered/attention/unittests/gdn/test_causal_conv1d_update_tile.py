@@ -1,6 +1,7 @@
 """causal_conv1d_update at the GDN verify shape (deduplicated conv window): gfx1250's Gluon
 kernel, and the channel tile of the Triton kernel where it is kept, give the output, conv
-state and window bits of the 256-channel tile."""
+state and window bits of the 256-channel tile. The output of the Gluon kernel only does in
+batch-invariant mode; test_gdn_prologue_gfx1250.py checks its error otherwise."""
 
 import sys
 from unittest import mock
@@ -8,6 +9,7 @@ from unittest import mock
 import pytest
 import torch
 
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -100,9 +102,10 @@ def test_tile_equals_256_channels(batch, dim):
     assert not torch.equal(reference[1], case["conv_state"])
 
 
+@pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("batch", [1, 5, 24, 100])
-def test_gluon_kernel_equals_triton(batch, weight_dtype):
+def test_gluon_kernel_equals_triton(batch, weight_dtype, batch_invariant):
     """Taken for the model's shape, eagerly and in a graph; a padding row of the batch
     changes neither state nor window."""
     from sglang.kernels.ops.mamba import causal_conv1d_triton as mod
@@ -115,20 +118,23 @@ def test_gluon_kernel_equals_triton(batch, weight_dtype):
     with mock.patch.object(mod, "gfx1250_kernels", return_value=None):
         tiles, reference = _update(**case)
     assert tiles == [128]
-    tiles, eager = _update(**case)
-    assert tiles == []
     # Everything the graph reads or writes outlives its replay.
     graph, fixed = torch.cuda.CUDAGraph(), {k: v.clone() for k, v in case.items()}
-    with torch.cuda.graph(graph):
-        _, captured = _run(**fixed)
+    with set_batch_invariant_mode(batch_invariant):
+        tiles, eager = _update(**case)
+        assert tiles == []
+        with torch.cuda.graph(graph):
+            _, captured = _run(**fixed)
     fixed["conv_state"].copy_(case["conv_state"])
     fixed["window_storage"].copy_(case["window_storage"])
     graph.replay()
     torch.cuda.synchronize()
+    assert torch.equal(eager[0][live], captured[0][live])
     for result in (eager, captured):
         for i, (a, b) in enumerate(zip(reference, result)):
-            a, b = (x[live] if i == 0 else x for x in (a, b))
-            assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+            if i > 0 or batch_invariant:
+                a, b = (x[live] if i == 0 else x for x in (a, b))
+                assert torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
 @pytest.mark.parametrize("change", ["bias", "tokens", "activation", "strided"])

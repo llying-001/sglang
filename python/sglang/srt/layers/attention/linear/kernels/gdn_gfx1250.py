@@ -660,6 +660,7 @@ def chunk_gated_delta_rule_gfx1250(
     chunk_tables=None,
     captured=False,
     cu_seqlens_by_count=None,
+    gates=None,
 ):
     """(o, h or None) of chunk_gated_delta_rule(q, k, v, *fused_gdn_gating(A_log, a, b,
     dt_bias), use_qk_l2norm_in_kernel=True) for the inputs Gfx1250GDNKernel checks.
@@ -667,20 +668,26 @@ def chunk_gated_delta_rule_gfx1250(
     ``captured``: for a graph replayed with other batches. The tables may hold empty
     sequences and T unused rows, which come out zero; the host's launches cost nothing
     then, so the steps are split at every length. ``cu_seqlens_by_count``: see
-    _captured_recurrence."""
+    _captured_recurrence. ``gates``: (g, beta) of Gfx1250GDNKernel.prologue, whose q and k
+    are normalized."""
     if chunk_tables is None:
         chunk_tables = (
             prepare_chunk_indices(cu_seqlens, CHUNK_SIZE),
             prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE),
         )
     chunk_indices, chunk_offsets = chunk_tables
-    g, beta = gdn_gate_cumsum(A_log, a, b, dt_bias, cu_seqlens, chunk_indices)
+    if gates is not None:
+        g, beta = gates
+    else:
+        g, beta = gdn_gate_cumsum(A_log, a, b, dt_bias, cu_seqlens, chunk_indices)
     output_kernel = gfx1250_kernels("chunk_o_gfx1250")
     split = output_kernel is not None and (
         captured or len(chunk_indices) >= _SPLIT_MIN_CHUNKS
     )
     split_output = split and v.shape[2] == output_kernel.HEADS_PER_KEY * k.shape[2]
-    if split_output:
+    if gates is not None:
+        assert split_output, "only the split steps take the prologue's outputs"
+    elif split_output:
         q, k = l2norm_fwd(q), l2norm_fwd(k)
     else:
         q, k, A_qk = qk_l2norm_gated_qk(q, k, g, cu_seqlens, chunk_indices)
@@ -808,6 +815,59 @@ class Gfx1250GDNKernel(TritonGDNKernel):
             and not is_batch_invariant_mode_enabled()
         )
 
+    def prologue(
+        self,
+        x: torch.Tensor,
+        *,
+        key_heads: int,
+        value_heads: int,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        activation: Optional[str],
+        conv_states: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        chunk_indices: torch.Tensor,
+        **gate_args,
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """Convolution, q / k norm and gates of a captured extend in one launch: (q, k, v, g,
+        beta) for ``extend`` with ``after_prologue``; None if it or the extend after it does
+        not cover the call. ``x``: the q | k | v columns of the input projection."""
+        kernel = gfx1250_kernels("gdn_prologue_gfx1250")
+        heads = (key_heads, key_heads, value_heads)
+        if kernel is None or x.shape[1] != sum(heads) * kernel.HEAD_DIM:
+            return None
+        q, k, v = (
+            part.unflatten(-1, (-1, kernel.HEAD_DIM))[None]
+            for part in x.split([n * kernel.HEAD_DIM for n in heads], dim=-1)
+        )
+        if not self._fused_supported(
+            q, k, v, ssm_states, cache_indices, query_start_loc, gate_args
+        ) or not self._captured_supported(k, v):
+            return None
+        args = dict(
+            x=x,
+            weight=weight,
+            conv_states=conv_states,
+            a=gate_args["a"],
+            b=gate_args["b"],
+            key_heads=key_heads,
+            value_heads=value_heads,
+        )
+        if not kernel.supports(bias=bias, activation=activation, **args):
+            return None
+        return kernel.launch(
+            has_initial_state=has_initial_state,
+            cache_indices=cache_indices,
+            A_log=gate_args["A_log"],
+            dt_bias=gate_args["dt_bias"],
+            cu_seqlens=query_start_loc,
+            chunk_indices=chunk_indices,
+            **args,
+        )
+
     def extend(
         self,
         q: torch.Tensor,
@@ -824,12 +884,13 @@ class Gfx1250GDNKernel(TritonGDNKernel):
         **kwargs,
     ) -> tuple:
         gates = tuple(kwargs.get(n) for n in _GATE_ARGS)
+        after_prologue = kwargs.pop("after_prologue", False)
         chunk_tables = kwargs.get("prefill_metadata")
         captured = kwargs.get("chunk_indices") is not None
         if captured:
             chunk_tables = kwargs["chunk_indices"], kwargs["chunk_offsets"]
         if (
-            g is None
+            (g is None or after_prologue)
             and use_qk_l2norm_in_kernel
             and self._fused_supported(
                 q, k, v, ssm_states, cache_indices, query_start_loc, kwargs
@@ -858,8 +919,11 @@ class Gfx1250GDNKernel(TritonGDNKernel):
                 chunk_tables=chunk_tables,
                 captured=captured,
                 cu_seqlens_by_count=kwargs.get("cu_seqlens_by_count"),
+                gates=(g, beta) if after_prologue else None,
             )
             return o, None, h
+        if after_prologue:
+            raise RuntimeError("the prologue's q and k are normalized already")
         if g is None:
             g, beta = fused_gdn_gating(*gates)
         if chunk_tables is not None:

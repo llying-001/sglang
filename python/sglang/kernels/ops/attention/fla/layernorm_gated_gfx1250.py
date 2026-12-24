@@ -3,7 +3,8 @@
 
 x and the gate stream into LDS through the Tensor Data Mover, so a program needs registers
 only while it computes and more of them overlap on a CU. A row reduces in the order of the
-norm without quantization: same bits as that norm followed by the per-token quantization.
+norm without quantization. Same bits as that norm followed by the per-token quantization in
+batch-invariant mode; otherwise the gate's sigmoid has other last bits (gdn_rsqrt_reciprocals).
 """
 
 from typing import Optional
@@ -14,6 +15,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
 from triton.experimental.gluon.language.amd import cdna5
 
+from sglang.kernels.ops.attention.fla.utils import gdn_rsqrt_reciprocals
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_max
 
 NUM_WARPS = 4
@@ -56,12 +58,17 @@ def _gated_norm(
     SILU: ttgl.constexpr,
     DT: ttgl.constexpr,
     ROWS: ttgl.constexpr,
+    RSQRT: ttgl.constexpr,
 ):
     x = x_in.load(layout=ROWS).to(ttgl.float32)
     z = z_in.load(layout=ROWS).to(ttgl.float32)
     rstd = ttgl.rsqrt(ttgl.sum(x * x, axis=1) / N + eps)
     y = x * rstd[:, None] * b_w[None, :]
-    sigmoid = 1 / (1 + ttgl.exp(-z))
+    if RSQRT:
+        root = ttgl.rsqrt(1 + ttgl.exp(-z))
+        sigmoid = root * root
+    else:
+        sigmoid = 1 / (1 + ttgl.exp(-z))
     if SILU:
         y *= z * sigmoid
     else:
@@ -92,6 +99,7 @@ def _norm_gate_quant_kernel(
     N: ttgl.constexpr,
     SILU: ttgl.constexpr,
     W: ttgl.constexpr,
+    RSQRT: ttgl.constexpr,
 ):
     """The token's H rows as ROWS_A + ROWS_B: powers of two, no row of padding at 48."""
     TILE: ttgl.constexpr = 2 * ROWS_A if ROWS_B > 0 else ROWS_A
@@ -125,7 +133,7 @@ def _norm_gate_quant_kernel(
     cdna5.tdm.async_wait(0)
 
     y_a = _gated_norm(
-        x_in.slice(0, ROWS_A), z_in.slice(0, ROWS_A), b_w, eps, N, SILU, dt, ROWS
+        x_in.slice(0, ROWS_A), z_in.slice(0, ROWS_A), b_w, eps, N, SILU, dt, ROWS, RSQRT
     )
     absmax = ttgl.max(ttgl.max(ttgl.abs(y_a), axis=1), axis=0)
     if ROWS_B > 0:
@@ -138,6 +146,7 @@ def _norm_gate_quant_kernel(
             SILU,
             dt,
             ROWS,
+            RSQRT,
         )
         absmax = ttgl.maximum(absmax, ttgl.max(ttgl.max(ttgl.abs(y_b), axis=1), axis=0))
     y_s = ttgl.maximum(absmax, quant_eps) / limit
@@ -193,5 +202,6 @@ def launch(
         N=N,
         SILU=activation != "sigmoid",
         W=NUM_WARPS,
+        RSQRT=gdn_rsqrt_reciprocals(),
         num_warps=NUM_WARPS,
     )
