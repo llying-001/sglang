@@ -30,6 +30,7 @@ BF16 before the GEMM instead of ``h * rstd * (1 + w)``.
 from __future__ import annotations
 
 import importlib
+import math
 from functools import lru_cache
 
 import torch
@@ -211,6 +212,9 @@ _CFG = dict(
     # The reduce and the up kernel in one launch where hc_mix_wide_gfx1250 has a kernel for the
     # shape (20 to 32 rows). None: SGLANG_ROCM_HC_MIX_WIDE_ONE_LAUNCH decides.
     WIDE_ONE_LAUNCH=None,
+    # Partials, norms and t of a site in one buffer for all sites. None:
+    # SGLANG_ROCM_HC_MIX_SCRATCH decides.
+    SCRATCH=None,
 )
 
 
@@ -269,6 +273,32 @@ def _one_launch(c: dict) -> bool:
     from sglang.srt.environ import envs
 
     return envs.SGLANG_ROCM_HC_MIX_WIDE_ONE_LAUNCH.get()
+
+
+# Device -> buffers for what lives only inside a site, the last one in use. Older ones stay
+# alive: a captured graph may have them.
+_scratch_buffers: dict[torch.device, list[torch.Tensor]] = {}
+
+
+def _site_buffers(m: int, s: int, np_: int, r: int, hc: int, dt, dev):
+    """(ss, rstd, t, part) of a site in one buffer per device: the same addresses at every
+    site, and not blocks that the kernels between two sites have just used. All sites run in
+    one stream, one after the other."""
+    # Offsets for MAX_ROWS: only the ends depend on the rows.
+    parts, end = [], 0
+    for shape, d in (
+        ((s, m), torch.float32),
+        ((m, hc), torch.float32),
+        ((m, r), dt),
+        ((s, m, np_), torch.float32),
+    ):
+        row = d.itemsize * math.prod(shape) // m
+        parts.append((end, row * m, d, shape))
+        end += triton.cdiv(row * MAX_ROWS, 4096) * 4096
+    held = _scratch_buffers.setdefault(dev, [])
+    if not held or held[-1].numel() < end:
+        held.append(torch.empty(end, dtype=torch.uint8, device=dev))
+    return [held[-1][lo : lo + n].view(d).view(shape) for lo, n, d, shape in parts]
 
 
 @lru_cache(maxsize=1)
@@ -359,8 +389,16 @@ def hc_mix_opt(
     np_ = nb * block_n
     g_col = nb_down * block_n
     dev = x.device
-    part = torch.empty((s, m, np_), dtype=torch.float32, device=dev)
-    ss = torch.empty((s, m), dtype=torch.float32, device=dev)
+    scratch = c["SCRATCH"]
+    if scratch is None:
+        from sglang.srt.environ import envs
+
+        scratch = envs.SGLANG_ROCM_HC_MIX_SCRATCH.get()
+    if scratch:
+        ss, rstd, t, part = _site_buffers(m, s, np_, r, hc, x.dtype, dev)
+    else:
+        part = torch.empty((s, m, np_), dtype=torch.float32, device=dev)
+        ss = torch.empty((s, m), dtype=torch.float32, device=dev)
     out = torch.empty((m, hs), dtype=x.dtype, device=dev)
     g = torch.empty((m, hc), dtype=torch.float32, device=dev) if ni else None
     if pending is not None:
@@ -411,8 +449,9 @@ def hc_mix_opt(
     if reduce_in_up:
         t = rstd = part
     else:
-        t = torch.empty((m, r), dtype=x.dtype, device=dev)
-        rstd = torch.empty((m, hc), dtype=torch.float32, device=dev)
+        if not scratch:
+            t = torch.empty((m, r), dtype=x.dtype, device=dev)
+            rstd = torch.empty((m, hc), dtype=torch.float32, device=dev)
         red_bm, red_br = c["RED_BLOCK_M"], c["RED_BLOCK_R"]
         _hcx_reduce_kernel[(triton.cdiv(m, red_bm), r // red_br + 1)](
             part,

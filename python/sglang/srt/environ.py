@@ -1293,6 +1293,9 @@ class Envs:
     # HC mix sites of 20 to 32 rows on gfx1250 (decode steps of 5 to 8 Qwen3.8 requests): the
     # reduce and the up projection of hc_mix_opt in one launch. Same bits, two launches a site.
     SGLANG_ROCM_HC_MIX_WIDE_ONE_LAUNCH = EnvBool(False)
+    # hc_mix_opt on gfx1250: what lives only inside a site (split partials, norms, t) in one
+    # buffer for all sites instead of new blocks of the allocator at each.
+    SGLANG_ROCM_HC_MIX_SCRATCH = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.
