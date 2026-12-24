@@ -1696,7 +1696,7 @@ class ModelRunner:
 
         set_cuda_arch()
         # before the model looks up an aiter GEMM or fused-MoE config
-        install_aiter_tuned_tables()
+        install_aiter_tuned_tables(self.model_config.hf_config.architectures or ())
 
         draft_load_format = self.draft_load_format
         self.load_config = build_load_config(

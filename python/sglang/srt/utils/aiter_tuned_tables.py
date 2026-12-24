@@ -1,8 +1,9 @@
 """In-tree rows for aiter's tuned-config tables, for shapes the aiter pin lacks.
 
 ``aiter_tuned_configs/<table>/<model>.csv`` holds rows in one table's columns, keyed by exact
-shape like aiter's ``model_configs/``, so they apply to whichever model runs that shape. A
-table whose ``AITER_CONFIG_*`` the user set is left alone.
+shape like aiter's ``model_configs/``, so they apply to whichever model runs that shape; a
+row with an ``architectures`` column (names joined by ``;``) applies to those models only,
+on top of the others. A table whose ``AITER_CONFIG_*`` the user set is left alone.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import glob
 import hashlib
 import logging
 import os
+import re
 import tempfile
 from typing import Optional, Sequence
 
@@ -22,6 +24,8 @@ logger = logging.getLogger(__name__)
 CONFIG_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "aiter_tuned_configs"
 )
+
+ARCHITECTURES = "architectures"
 
 APPLIED, UPSTREAM, SUPERSEDED, MISSING, ADDED = (
     "applied",
@@ -196,9 +200,31 @@ def uses_flydsl(rows, kernel_cols):
     return flydsl
 
 
-def read_intree_rows(table: AiterTable, csvs: Sequence[str]):
-    """The rows of ``csvs`` this runtime can use: a hipBLASLt row's solution index belongs
-    to the ROCm in its ``rocm`` column, and a FlyDSL row needs an aiter that imports FlyDSL."""
+def _aiter_runs_tile(name: str) -> bool:
+    try:
+        from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import parse_wmma_kernel_name
+    except ImportError:
+        return False
+    return parse_wmma_kernel_name(name) is not None
+
+
+def _skips_tile(name) -> bool:
+    """Whether ``name`` is a loads-ahead tile (``..._la<D>``) that is switched off or that
+    this aiter does not know."""
+    from sglang.srt.environ import envs
+
+    if not re.search(r"_la\d+$", str(name)):
+        return False
+    return not (envs.SGLANG_AITER_LOADS_AHEAD_TILES.get() and _aiter_runs_tile(name))
+
+
+def read_intree_rows(
+    table: AiterTable, csvs: Sequence[str], architectures: Sequence[str] = ()
+):
+    """The rows of ``csvs`` this runtime can use: a row of other models than
+    ``architectures`` is left out, a hipBLASLt row's solution index belongs to the ROCm in
+    its ``rocm`` column, and a FlyDSL row needs an aiter that imports FlyDSL and has its tile.
+    """
     import pandas as pd
 
     from sglang.srt.utils.device import get_hip_version
@@ -206,6 +232,13 @@ def read_intree_rows(table: AiterTable, csvs: Sequence[str]):
     rows = pd.concat(
         [pd.read_csv(p, dtype={"rocm": str}) for p in csvs], ignore_index=True
     )
+    if ARCHITECTURES in rows.columns:
+        served = set(architectures)
+        rows = rows[
+            rows[ARCHITECTURES].map(
+                lambda names: pd.isna(names) or bool(served & set(names.split(";")))
+            )
+        ]
     if not _aiter_has_flydsl():
         flydsl = uses_flydsl(rows, table.kernel_cols)
         if flydsl.any():
@@ -215,6 +248,15 @@ def read_intree_rows(table: AiterTable, csvs: Sequence[str]):
                 int(flydsl.sum()),
             )
             rows = rows[~flydsl]
+    if "kernelName" in rows.columns:
+        skipped = rows["kernelName"].map(_skips_tile).astype(bool)
+        if skipped.any():
+            logger.info(
+                "aiter %s: %d rows with a loads-ahead tile skipped (off, or not in this aiter)",
+                table.name,
+                int(skipped.sum()),
+            )
+            rows = rows[~skipped]
     if "rocm" in rows.columns:
         rocm = ".".join(map(str, get_hip_version()[:2]))
         other = rows["rocm"].notna() & (rows["rocm"] != rocm)
@@ -247,21 +289,30 @@ def _write_atomic(df, out_dir: str, stem: str) -> str:
 
 
 def install_intree_table(
-    table: AiterTable, csvs: Sequence[str], out_dir: Optional[str] = None
+    table: AiterTable,
+    csvs: Sequence[str],
+    out_dir: Optional[str] = None,
+    architectures: Sequence[str] = (),
 ):
-    """Hand aiter its resolved ``table`` with the rows of ``csvs`` applied. Returns
-    ``({status: count}, the file aiter reads)``."""
+    """Hand aiter its resolved ``table`` with the rows of ``csvs`` applied, those of the
+    served ``architectures`` last. Returns ``({status: count}, the file aiter reads)``."""
     import pandas as pd
     from aiter.jit.core import AITER_CONFIGS
 
     out_dir = out_dir or intree_out_dir()
     base = getattr(AITER_CONFIGS, table.attr)
-    merged, stats = apply_intree_rows(
-        pd.read_csv(base),
-        read_intree_rows(table, csvs),
-        table.key_cols,
-        table.kernel_cols,
+    rows = read_intree_rows(table, csvs, architectures)
+    own = (
+        rows[ARCHITECTURES].notna()
+        if ARCHITECTURES in rows.columns
+        else pd.Series(False, index=rows.index)
     )
+    merged, stats = pd.read_csv(base), {}
+    for part in (rows[~own], rows[own]):
+        merged, counts = apply_intree_rows(
+            merged, part, table.key_cols, table.kernel_cols
+        )
+        stats = {status: stats.get(status, 0) + n for status, n in counts.items()}
     if stats[APPLIED] + stats[ADDED] == 0:
         return stats, base
     path = _write_atomic(merged, out_dir, table.name)
@@ -287,9 +338,10 @@ def install_intree_table(
 _report: Optional[dict] = None
 
 
-def install_aiter_tuned_tables() -> Optional[dict]:
-    """Idempotent; call before the first aiter GEMM or fused-MoE config lookup. Returns
-    ``{table: outcome}``, or None when aiter is off or missing."""
+def install_aiter_tuned_tables(architectures: Sequence[str] = ()) -> Optional[dict]:
+    """Idempotent (the first call's ``architectures`` count); call before the first aiter
+    GEMM or fused-MoE config lookup. Returns ``{table: outcome}``, or None when aiter is
+    off or missing."""
     global _report
     if _report is not None:
         return _report
@@ -315,7 +367,9 @@ def install_aiter_tuned_tables() -> Optional[dict]:
             report[table.name] = f"user {table.env}"
             continue
         try:
-            report[table.name] = install_intree_table(table, csvs, out_dir)
+            report[table.name] = install_intree_table(
+                table, csvs, out_dir, architectures
+            )
         except Exception as err:  # noqa: BLE001 - keep aiter's stock tables
             report[table.name] = repr(err)
             logger.warning("aiter in-tree table %s skipped: %r", table.name, err)
