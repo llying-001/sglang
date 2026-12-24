@@ -9,6 +9,7 @@ from functools import partial
 from typing import Any, Iterable, Optional, Set, Tuple, Union
 
 import msgspec
+import numpy as np
 import sympy
 import torch
 import torch.nn.functional as F
@@ -39,6 +40,7 @@ from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
+from sglang.srt.layers.attention.qsa.prefill_tables import upload_tables
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
@@ -272,6 +274,8 @@ def _breakable_prepare_ple_batch(
         forward_batch=get_tc_piecewise_forward_context().forward_batch,
         ngram_size=ngram_size,
         ngram_eos_token_id=ngram_eos_token_id,
+        # A break runs outside every graph, so it may copy from the host.
+        host_layout=True,
     )
 
 
@@ -311,14 +315,40 @@ def _breakable_commit_ple_batch(batch):
     )
 
 
+def _upload_extend_layout(
+    forward_batch: ForwardBatch, processed_tokens: int, device: torch.device
+) -> Optional[Tuple[torch.Tensor, ...]]:
+    """The int64 layout of a packed extend, built from the lengths the host has and copied
+    to the device at once: request lengths, query starts, and each token's request row and
+    offset in it. None where a row is empty or the host lengths do not describe the
+    batch's rows and tokens; the device lengths then give the layout."""
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    if (
+        not extend_lens
+        or len(extend_lens) != forward_batch.extend_seq_lens.shape[0]
+        or min(extend_lens) <= 0
+        or sum(extend_lens) != processed_tokens
+    ):
+        return None
+    lengths = np.asarray(extend_lens, dtype=np.int64)
+    starts = np.concatenate(([0], np.cumsum(lengths)))
+    rows = np.repeat(np.arange(lengths.size), lengths)
+    offsets = np.arange(processed_tokens) - starts[rows]
+    return tuple(upload_tables([lengths, starts, rows, offsets], device))
+
+
 def _prepare_ple_batch(
     input_ids: torch.Tensor,
     forward_batch: ForwardBatch,
     *,
     ngram_size: Optional[int],
     ngram_eos_token_id: Optional[int],
+    host_layout: bool = False,
 ) -> Optional[_PLEBatch]:
-    """Prepare the token layout and the shared N-gram history once per forward."""
+    """Prepare the token layout and the shared N-gram history once per forward.
+
+    ``host_layout``: an extend may take its layout from the host lengths. Only for calls
+    outside a graph capture, which would record the copy with this batch's tables."""
 
     if forward_batch.tbo_parent_token_range is not None:
         raise NotImplementedError("Qwen4 PLE is not compatible with two-batch overlap")
@@ -343,7 +373,19 @@ def _prepare_ple_batch(
     physical_tokens = input_ids.shape[0]
     processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
     tokens = input_ids[:processed_tokens]
-    positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
+    extend_layout = None
+    if (
+        host_layout
+        and mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and forward_batch.extend_seq_lens is not None
+    ):
+        extend_layout = _upload_extend_layout(
+            forward_batch, processed_tokens, tokens.device
+        )
+    if extend_layout is None:
+        positions = torch.arange(
+            processed_tokens, device=tokens.device, dtype=torch.long
+        )
     packed_query_start_loc = None
     # Every row holds tokens_per_seq tokens, known without reading the lengths.
     full_rows = False
@@ -385,6 +427,10 @@ def _prepare_ple_batch(
         tokens_per_seq = 1
         req_indices = positions
         token_offsets = torch.zeros_like(positions)
+    elif extend_layout is not None:
+        lengths, packed_query_start_loc, req_indices, token_offsets = extend_layout
+        tokens_per_seq = max(forward_batch.extend_seq_lens_cpu)
+        full_rows = processed_tokens == lengths.shape[0] * tokens_per_seq
     else:
         if forward_batch.extend_seq_lens is None:
             raise RuntimeError(f"PLE requires sequence lengths in {mode!r}")
@@ -429,15 +475,18 @@ def _prepare_ple_batch(
         valid_tokens = valid_rows
     else:
         valid_rows = state_indices.ne(0)
-        if not full_rows:
+        if not full_rows and extend_layout is None:
             valid_rows = lengths.ne(0) & valid_rows
         if out_cache_loc is not None and mode.is_target_verify():
             valid_rows = valid_rows & out_cache_loc[:processed_tokens].reshape(
                 sequence_count, tokens_per_seq
             ).ne(0).any(dim=1)
-        state_indices = torch.where(valid_rows, state_indices, 0)
+        if extend_layout is None:
+            state_indices = torch.where(valid_rows, state_indices, 0)
         if full_rows:
             valid_tokens = valid_rows[:, None].expand(-1, tokens_per_seq).reshape(-1)
+        elif extend_layout is not None:
+            valid_tokens = valid_rows.index_select(0, req_indices)
         else:
             valid_tokens = (
                 token_offsets < lengths.index_select(0, req_indices)
@@ -939,11 +988,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         dp_scatter(local_embeddings, embeddings.contiguous(), forward_batch)
         return local_embeddings[:semantic_tokens]
 
-    def _hash_contexts(
-        self, contexts: torch.Tensor, *, decode_sized: bool = False
-    ) -> torch.Tensor:
+    def _hash_contexts(self, contexts: torch.Tensor) -> torch.Tensor:
         contexts = contexts.to(torch.long)
-        if self.enable_ple_fusion and decode_sized:
+        if self.enable_ple_fusion:
             from sglang.kernels.ops.embeddings.qwen4_ngram import (
                 can_fuse_qwen4_ngram_hash,
                 fused_qwen4_ngram_hash,
@@ -1047,10 +1094,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ]
             contexts = contexts.to(torch.long)
             pool.ple_window_cache = (batch, contexts, None)
-        return self._hash_contexts(
-            contexts,
-            decode_sized=batch.mode.is_decode() or batch.mode.is_target_verify(),
-        )
+        return self._hash_contexts(contexts)
 
 
 @triton.jit
@@ -1690,7 +1734,13 @@ class Qwen4ExpPLELayer(nn.Module):
 
         fused_gate_reduce = (
             self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
+            and (
+                batch.mode.is_target_verify()
+                or (
+                    _is_gfx1250
+                    and batch.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+                )
+            )
             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
         )
         if fused_gate_reduce:
@@ -2635,7 +2685,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     next_ple = self.layers[i + 1].ple
                     if next_ple is not None:
                         if breakable_ple:
-                            _breakable_ple_prefetch(ple=next_ple, batch=ple_batch)
+                            # Without a prefetch stream start_prefetch does nothing.
+                            if next_ple._prefetch_stream is not None:
+                                _breakable_ple_prefetch(ple=next_ple, batch=ple_batch)
                         else:
                             next_ple.start_prefetch(
                                 batch=ple_batch, forward_batch=forward_batch

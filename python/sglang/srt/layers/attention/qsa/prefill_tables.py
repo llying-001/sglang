@@ -34,7 +34,9 @@ class QSAPrefillTables(msgspec.Struct, frozen=True):
     pending_ring_slots: torch.Tensor  # [T] int64, as build_pending_ring_slots
 
 
-def _upload(arrays: Sequence[np.ndarray], device: torch.device) -> list[torch.Tensor]:
+def upload_tables(
+    arrays: Sequence[np.ndarray], device: torch.device
+) -> list[torch.Tensor]:
     """Same-dtype arrays in one asynchronous copy. The pinned block of the caching host
     allocator is not reused before the copy completes."""
     packed = torch.from_numpy(np.concatenate([a.ravel() for a in arrays]))
@@ -87,7 +89,7 @@ def build_qsa_prefill_tables(
     ring_offsets = positions % ring_size
     pending = positions >= blocks[rows] * ratio
 
-    int32_tables = _upload(
+    int32_tables = upload_tables(
         [
             a.astype(np.int32)
             for a in (
@@ -110,7 +112,7 @@ def build_qsa_prefill_tables(
         member_rows,
         ring_offsets,
         ring_strides,
-    ) = _upload(
+    ) = upload_tables(
         [
             group_rows * token_slot_table.shape[1] + group_blocks * ratio,
             group_blocks * ratio + ratio - 1,
