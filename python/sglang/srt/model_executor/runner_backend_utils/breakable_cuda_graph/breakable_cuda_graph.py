@@ -23,6 +23,7 @@ captured region needs no other owner.
 """
 
 import functools
+import re
 import threading
 import warnings
 from contextlib import AbstractContextManager, contextmanager
@@ -78,6 +79,8 @@ def _check_cuda_bindings():
             "Install it with: pip install cuda-python"
         )
 
+
+_EMPTY_GRAPH_WARNING = re.compile(r"The (CUDA|MLU) Graph is empty")
 
 # Active device-specific recorder for the currently-capturing thread.
 _current_capture_var: ContextVar[BreakableCaptureRecorder | None] = ContextVar(
@@ -383,6 +386,9 @@ class BreakableCUDAGraph:
         hicache_graph_events: "HiCacheGraphEvents | None" = None,
     ) -> None:
         self._segments: list[Any] = []
+        # Indices of the segments that recorded nothing. They stay in _segments, where
+        # they keep the pool alive, but a launch of them is host time for no work.
+        self._empty_segments: set[int] = set()
         self._break_fns: list[Callable[[], Any]] = []
         self._last_pool = None
         self._deduped_cuda_graph = deduped_cuda_graph
@@ -398,13 +404,18 @@ class BreakableCUDAGraph:
                     self._segments, self._hicache_wait_nodes
                 )
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                if i not in self._empty_segments:
+                    seg.replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()
         finally:
             _current_stream_var.reset(token)
 
-    def _append_segment(self, graph, needs_instantiate: bool) -> None:
+    def _append_segment(
+        self, graph, needs_instantiate: bool, is_empty: bool = False
+    ) -> None:
+        if is_empty:
+            self._empty_segments.add(len(self._segments))
         if self._deduped_cuda_graph is not None:
             self._segments.append(self._deduped_cuda_graph.register(graph))
             return
@@ -424,6 +435,7 @@ class BreakableCUDAGraph:
             if graph is not None:
                 graph.reset()
         self._segments.clear()
+        self._empty_segments.clear()
         self._break_fns.clear()
         self._hicache_wait_nodes.clear()
 
@@ -590,15 +602,26 @@ class BreakableCUDAGraphCapture:
         assert graph is not None
         # A segment that enqueued no kernels (back-to-back breaks, or a segment
         # whose ops all ran eagerly) captures an empty graph, which replays as a
-        # no-op. Torch warns about it on every such capture_end; expected here.
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=r"The (CUDA|MLU) Graph is empty")
+        # no-op. Torch warns about it on every such capture_end; expected here,
+        # and what tells replay() to skip the segment.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             if self._segment_ctx is not None:
                 segment_ctx, self._segment_ctx = self._segment_ctx, None
                 segment_ctx.__exit__(None, None, None)
             else:
                 graph.capture_end()
-        self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
+        is_empty = False
+        for warning in caught:
+            if _EMPTY_GRAPH_WARNING.match(str(warning.message)):
+                is_empty = True
+            else:
+                warnings.warn_explicit(
+                    warning.message, warning.category, warning.filename, warning.lineno
+                )
+        self.cuda_graph._append_segment(
+            graph, self._current_graph_needs_instantiate, is_empty
+        )
         self._current_graph = None
         self._current_graph_needs_instantiate = False
 
