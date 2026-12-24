@@ -1264,6 +1264,11 @@ class Envs:
     # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
     # attention, GDN prefill); each also falls back to the generic path where it does not apply.
     SGLANG_DISABLE_GFX115_KERNELS = EnvBool(False)
+    # GDN on gfx1250 with cheap reciprocals (rsqrt instead of correctly rounded fp32 divisions)
+    # and fp32 products in the convolution, not larger errors against fp64 but other last bits;
+    # a captured prefill then runs convolution, q / k norm and gates as one kernel
+    # (gdn_prologue_gfx1250.py).
+    SGLANG_GFX1250_GDN_FAST_MATH = EnvBool(False)
     # In-tree rows for aiter's GEMM and fused-MoE tuned tables (utils/aiter_tuned_tables.py)
     # and DeepSeek-V4's in-tree Triton GEMM configs. 0 = use aiter as is.
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
