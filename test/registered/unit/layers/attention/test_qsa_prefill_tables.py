@@ -9,6 +9,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_qsa_row_ranges,
 )
 from sglang.srt.layers.attention.qsa.prefill_tables import build_qsa_prefill_tables
+from sglang.srt.layers.attention.qsa.qsa_indexer import _topk_row_offsets
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     _extend_token_to_batch_idx,
@@ -97,7 +98,10 @@ class TestQSAPrefillTables(CustomTestCase):
                         is_extend=True,
                     ),
                 )
-                self.assertEqual(set(expected), set(got.__struct_fields__))
+                self.assertEqual(
+                    set(expected) | {"topk_row_offsets"}, set(got.__struct_fields__)
+                )
+                self.assertEqual(got.topk_row_offsets, {})
                 for name, want in expected.items():
                     self.assertEqual(
                         getattr(got, name).tolist(), want.tolist(), msg=name
@@ -106,6 +110,26 @@ class TestQSAPrefillTables(CustomTestCase):
     def test_a_prefix_inside_a_group_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "not aligned"):
             _tables([6], [10], torch.ones(1, 16, dtype=torch.int32), torch.tensor([1]))
+
+    def test_layers_share_the_topk_row_offsets(self):
+        slot_table = torch.ones((1, 128), dtype=torch.int32)
+        first, second = (
+            _tables([64], [64], slot_table, torch.tensor([1])) for _ in range(2)
+        )
+        shared = first.topk_row_offsets
+        offsets = _topk_row_offsets(64, 192, "cpu", shared)
+        self.assertEqual(offsets.dtype, torch.int32)
+        self.assertEqual(offsets.tolist(), [r * 192 for r in range(64)])
+        self.assertIs(_topk_row_offsets(64, 192, "cpu", shared), offsets)
+        for rows, stride in ((32, 192), (64, 256)):
+            other = _topk_row_offsets(rows, stride, "cpu", shared)
+            self.assertEqual(other.tolist(), [r * stride for r in range(rows)])
+        # Another forward starts empty, and without tables nothing is kept.
+        self.assertEqual(second.topk_row_offsets, {})
+        self.assertIsNot(
+            _topk_row_offsets(64, 192, "cpu", None),
+            _topk_row_offsets(64, 192, "cpu", None),
+        )
 
 
 if __name__ == "__main__":

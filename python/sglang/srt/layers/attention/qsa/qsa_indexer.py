@@ -88,6 +88,19 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     return min(rows, max_padded_rows)
 
 
+def _topk_row_offsets(
+    rows: int, stride: int, device: torch.device, shared: Optional[dict]
+) -> torch.Tensor:
+    """int32 ``r * stride`` for ``rows`` rows; from ``shared``, the tables of this forward,
+    when another layer has made them."""
+    offsets = None if shared is None else shared.get((rows, stride))
+    if offsets is None:
+        offsets = torch.arange(rows, dtype=torch.int32, device=device) * stride
+        if shared is not None:
+            shared[(rows, stride)] = offsets
+    return offsets
+
+
 class QSAIndexer(MultiPlatformOp):
     """Config-driven fused-QK, weight-free sparse-attention indexer."""
 
@@ -573,6 +586,7 @@ class QSAIndexer(MultiPlatformOp):
         defer_expansion: bool = False,
         out: Optional[torch.Tensor] = None,
         row_lengths: Optional[torch.Tensor] = None,
+        shared_row_offsets: Optional[dict] = None,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
 
@@ -586,7 +600,8 @@ class QSAIndexer(MultiPlatformOp):
 
         ``out``: an int32 buffer of at least ``rows`` contiguous rows of the
         output's width; the result is then ``out[:rows]``, written in place.
-        ``row_lengths``: ``row_ends - row_starts`` as int32 where the caller has it."""
+        ``row_lengths``: ``row_ends - row_starts`` as int32 where the caller has it.
+        ``shared_row_offsets``: see ``QSAPrefillTables.topk_row_offsets``."""
         rows = q.shape[0]
         width = (
             self.block_topk
@@ -659,11 +674,11 @@ class QSAIndexer(MultiPlatformOp):
                     chunk_rows = row_end - row_start
                     if row_offsets is None or row_offsets_stride != logits.stride(0):
                         row_offsets_stride = logits.stride(0)
-                        row_offsets = (
-                            torch.arange(
-                                row_chunk_size, dtype=torch.int32, device=q.device
-                            )
-                            * row_offsets_stride
+                        row_offsets = _topk_row_offsets(
+                            row_chunk_size,
+                            row_offsets_stride,
+                            q.device,
+                            shared_row_offsets,
                         )
                     if defer_expansion:
                         block_out = output[chunk_slice]
@@ -1080,6 +1095,7 @@ class QSAIndexer(MultiPlatformOp):
             defer_expansion=layout is not None,
             out=out if layout is None else None,
             row_lengths=None if tables is None else tables.row_lengths,
+            shared_row_offsets=None if tables is None else tables.topk_row_offsets,
         )
         if layout is not None:
             selected = self._exchange_prefill_blocks(
