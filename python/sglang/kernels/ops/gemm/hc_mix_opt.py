@@ -36,6 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm import hc_mix_wide_gfx1250
+
 # Up to here the split-K down kernel beats the old path (47 vs 60 us per stage at 350 rows);
 # from 512 rows on the old path's BLAS GEMMs win. ``hc_mix_opt_prefill``
 # takes over earlier for the operands it accepts.
@@ -206,6 +208,9 @@ _CFG = dict(
     # Column blocks likewise: with three row blocks, wider ones win.
     UP_BLOCK_J=((1, 16), (33, 32), (49, 16), (65, 32), (97, 16)),
     UP_WARPS=4,
+    # The reduce and the up kernel in one launch where hc_mix_wide_gfx1250 has a kernel for the
+    # shape (20 to 44 rows). None: SGLANG_ROCM_HC_MIX_WIDE_ONE_LAUNCH decides.
+    WIDE_ONE_LAUNCH=None,
 )
 
 
@@ -255,6 +260,15 @@ def _holds_combine(rows: int, hs: int, r: int, ni: int, c: dict) -> bool:
     the combined residual, so there must be a block for every chunk."""
     spb, block_n, _ = _down_tile(rows, hs, c)
     return triton.cdiv(r, block_n) + (1 if ni else 0) >= hs // spb // c["BK"]
+
+
+def _one_launch(c: dict) -> bool:
+    """Whether the reduce may share a launch with the up projection."""
+    if c["WIDE_ONE_LAUNCH"] is not None:
+        return c["WIDE_ONE_LAUNCH"]
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_ROCM_HC_MIX_WIDE_ONE_LAUNCH.get()
 
 
 @lru_cache(maxsize=1)
@@ -386,6 +400,13 @@ def hc_mix_opt(
         bk=c["BK"],
         num_warps=c["DOWN_WARPS"],
     )
+    if _one_launch(c) and hc_mix_wide_gfx1250.supported(
+        x, w_up, norm_weight, inject_weight, hc, hs, spb, block_n
+    ):
+        hc_mix_wide_gfx1250.launch_reduce_up(
+            part, ss, g, w_up, x, norm_weight, out, eps
+        )
+        return out, g
     reduce_in_up = m <= c["UP_REDUCE_MAX_ROWS"]
     if reduce_in_up:
         t = rstd = part

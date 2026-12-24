@@ -4,6 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.gemm import hc_mix_wide_gfx1250
 from sglang.kernels.ops.gemm.hc_mix_opt import (
     MAX_ROWS,
     hc_mix_opt,
@@ -128,6 +129,80 @@ def test_graphs_with_changing_rows_repeat_bitwise():
         graphs[i * 7 % len(graphs)][0].replay()
     torch.cuda.synchronize()
     assert wrong.item() == 0
+
+
+# Both sides of the range, every row count a decode step of 4 rows a request has in it, 32 (its
+# own reduce kernel in Triton) and counts that fill no row block.
+@pytest.mark.parametrize("rows", [19, 20, 21, 24, 28, 31, 32, 33, 36, 40, 44, 45])
+def test_one_launch_for_reduce_and_up_repeats_the_bits(rows, monkeypatch):
+    """The same bits as the three launches, for rows of very different size, a row of zeros,
+    rows that are not finite, a strided residual and a deferred combine; and only in range."""
+    launches = []
+    launch = hc_mix_wide_gfx1250.launch_reduce_up
+    monkeypatch.setattr(
+        hc_mix_wide_gfx1250,
+        "launch_reduce_up",
+        lambda *args: (launches.append(rows), launch(*args)),
+    )
+    torch.manual_seed(rows)
+    w_down, w_up, w_norm = _weights()
+    w_inject = _bf16(HC, K, scale=0.02)
+    size = torch.logspace(-1.5, 1.5, rows, device="cuda")[:, None]
+    plain = (torch.randn(rows, K, device="cuda") * size).to(torch.bfloat16)
+    odd = plain.clone()
+    odd[1], odd[3], odd[5, 77], odd[-1, 5000] = 0, 3e37, float("nan"), float("inf")
+    wide = torch.zeros(rows, K + 256, dtype=torch.bfloat16, device="cuda")
+    wide[:, :K] = plain
+    combine = (plain, _bf16(rows, HS), _logits(rows))
+    in_range = 20 <= rows <= 44
+    for x, pending, inject in (
+        (plain, None, w_inject),
+        (odd, None, w_inject),
+        (wide[:, :K], None, w_inject),
+        (torch.empty_like(plain), combine, w_inject),
+        (plain, None, None),  # no inject block, no cells for the hand-off
+    ):
+        launches.clear()
+        three, one = (
+            hc_mix_opt(
+                x,
+                w_down,
+                w_up,
+                w_norm,
+                HC,
+                HS,
+                EPS,
+                inject,
+                pending,
+                dict(WIDE_ONE_LAUNCH=on),
+            )
+            for on in (False, True)
+        )
+        assert len(launches) == (in_range and inject is not None)
+        for a, b in zip(three, one):
+            if a is not None:
+                torch.testing.assert_close(b, a, rtol=0, atol=0, equal_nan=True)
+
+
+def test_reduce_that_never_comes_ends_in_nan(monkeypatch):
+    """Without its reduce programs the launch ends at the poll limit, and the output shows it."""
+    monkeypatch.setattr(hc_mix_wide_gfx1250, "POLL_LIMIT", 64)
+    monkeypatch.setattr(hc_mix_wide_gfx1250, "grid_of", lambda rows: (0, 1))
+    hc_mix_wide_gfx1250._launcher.cache_clear()
+    try:
+        mixed, _ = hc_mix_opt(
+            _bf16(24, K),
+            *_weights(),
+            HC,
+            HS,
+            EPS,
+            _bf16(HC, K),
+            None,
+            dict(WIDE_ONE_LAUNCH=True),
+        )
+        assert mixed.isnan().all()
+    finally:
+        hc_mix_wide_gfx1250._launcher.cache_clear()
 
 
 def test_low_rank_declines_a_deferred_combine():
