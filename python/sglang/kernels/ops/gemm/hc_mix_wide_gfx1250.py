@@ -1,5 +1,5 @@
 """The reduce and the up projection of ``hc_mix_opt`` in one launch, for the wide decode steps
-of Qwen3.8-Flash-Next on gfx1250 (20 to 44 rows: 5 to 11 requests in the target verify).
+of Qwen3.8-Flash-Next on gfx1250 (20 to 32 rows: 5 to 8 requests in the target verify).
 
 ``hc_mix_opt`` runs a site in three launches: down (split K), reduce (the 20 split partials to
 t = SiLU(sum / 4), the norms and the inject logits) and up. The reduce computes for a few tenths
@@ -43,7 +43,7 @@ NP = R + BLOCK_N
 G_COL = R  # the inject partials, HC columns
 # t of 64 columns (32 words) goes into the zero half of the inject block.
 MAIL_COL = R + BLOCK_N // 2
-MIN_ROWS, MAX_ROWS = 20, 44
+MIN_ROWS, MAX_ROWS = 20, 32  # measured on MI455X: no gain at 36 rows, a loss at 44
 
 WAVE = 32
 UP_WAVES = 4  # up projection waves of a program, and as many that wait for t
@@ -62,7 +62,8 @@ OOB = 0x7FFFFFF0 // 4
 CFG = dict(
     # s_sleep units (64 clocks) between the start of a program and its first poll. Loads of a
     # program return in order: a first poll that is too early comes back empty behind the weights.
-    POLL_DELAY=0,
+    # Measured with the real weights of all sites, 24 rows: 0 is slower than three launches, 32 best.
+    POLL_DELAY=32,
     # Programs on the GPU at once, one a WGP: with more, the reducers take two waves each.
     MAX_GRID=256,
 )

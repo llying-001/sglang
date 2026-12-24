@@ -209,7 +209,7 @@ _CFG = dict(
     UP_BLOCK_J=((1, 16), (33, 32), (49, 16), (65, 32), (97, 16)),
     UP_WARPS=4,
     # The reduce and the up kernel in one launch where hc_mix_wide_gfx1250 has a kernel for the
-    # shape (20 to 44 rows). None: SGLANG_ROCM_HC_MIX_WIDE_ONE_LAUNCH decides.
+    # shape (20 to 32 rows). None: SGLANG_ROCM_HC_MIX_WIDE_ONE_LAUNCH decides.
     WIDE_ONE_LAUNCH=None,
 )
 

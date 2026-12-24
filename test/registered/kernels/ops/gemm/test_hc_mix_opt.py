@@ -154,7 +154,7 @@ def test_one_launch_for_reduce_and_up_repeats_the_bits(rows, monkeypatch):
     wide = torch.zeros(rows, K + 256, dtype=torch.bfloat16, device="cuda")
     wide[:, :K] = plain
     combine = (plain, _bf16(rows, HS), _logits(rows))
-    in_range = 20 <= rows <= 44
+    in_range = 20 <= rows <= 32
     for x, pending, inject in (
         (plain, None, w_inject),
         (odd, None, w_inject),

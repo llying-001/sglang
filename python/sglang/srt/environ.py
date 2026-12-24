@@ -1250,7 +1250,7 @@ class Envs:
     # BLAS down projection and a Triton up projection with the gate in its epilogue; on
     # gfx1250 above 384 rows hc_mix_opt_prefill.
     SGLANG_HIP_HC_MIX_PREFILL = EnvBool(True)
-    # HC mix sites of 20 to 44 rows on gfx1250 (decode steps of 5 to 11 Qwen3.8 requests): the
+    # HC mix sites of 20 to 32 rows on gfx1250 (decode steps of 5 to 8 Qwen3.8 requests): the
     # reduce and the up projection of hc_mix_opt in one launch. Same bits, two launches a site.
     SGLANG_ROCM_HC_MIX_WIDE_ONE_LAUNCH = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
