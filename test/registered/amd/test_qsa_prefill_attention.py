@@ -362,6 +362,7 @@ _MOST = 16384
 
 def _serving_backend(kv_dtype):
     """A QSA backend over an empty pool, and the attention layer it serves."""
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
     from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
         QwenSparseAttnBackend,
     )
@@ -376,9 +377,16 @@ def _serving_backend(kv_dtype):
             get_value_buffer=lambda layer_id: kv,
             set_kv_buffer=lambda *args: None,
             page_size=PAGE,
+            # An index of this type has no selection kernels to warm up.
+            qsa_compressed_dtype=torch.float8_e4m3fn,
         )
     )
-    backend.qsa_profile = SimpleNamespace(block_topk=TOPK // 4)
+    backend.runner = SimpleNamespace(
+        model_config=SimpleNamespace(context_len=262144), is_draft_worker=False
+    )
+    backend.qsa_profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=HEAD_DIM, budget=TOPK, compress_ratio=4
+    )
     backend.compress_ratio = 4
     backend.req_to_token_pool = SimpleNamespace(
         req_to_token=torch.zeros((17, _MOST + 64), dtype=torch.int32, device=DEVICE)

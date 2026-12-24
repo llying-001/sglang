@@ -17,6 +17,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.qsa_prefill_select import prewarm_prefill_selection
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -1161,8 +1162,23 @@ class QwenSparseAttnBackend(AttentionBackend):
             pool is None
             or self.qsa_profile is None
             or self.compress_ratio != QSA_BLOCK_RATIO
-            or self._kv_shard_pool is not None
         ):
+            return
+        # Whatever the KV cache holds: the selection reads the index keys only.
+        tic = time.perf_counter()
+        selections = prewarm_prefill_selection(
+            self.qsa_profile,
+            pool.qsa_compressed_dtype,
+            self.runner.model_config.context_len,
+            self.device,
+        )
+        if selections:
+            logger.info(
+                "Prewarmed QSA prefill selection with %d selections in %.1f s",
+                selections,
+                time.perf_counter() - tic,
+            )
+        if self._kv_shard_pool is not None:
             return
         # One layer of each geometry: the pool lays out all of its layers alike.
         layers = {

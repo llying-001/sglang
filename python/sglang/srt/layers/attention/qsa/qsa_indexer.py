@@ -7,6 +7,10 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.qsa_prefill_select import (
+    can_select_prefill_tokens,
+    select_prefill_tokens,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -626,6 +630,26 @@ class QSAIndexer(MultiPlatformOp):
         # same values, without the per-chunk zeros / lengths / offsets kernels
         # and the copy.
         glue = _is_gfx1250 and relative and q.is_cuda and compressed_keys.shape[0] > 0
+        if (
+            glue
+            and not defer_expansion
+            and can_select_prefill_tokens(
+                q, compressed_keys, max_row_keys, self.token_topk, self.compress_ratio
+            )
+        ):
+            tensors = (
+                row_starts,
+                row_ends,
+                query_positions,
+                sequence_lengths_for_rows,
+            )
+            tensors = [t.to(q.device).contiguous() for t in tensors]
+            keys = compressed_keys[:, 0].contiguous()
+            flags = select_prefill_tokens(
+                q.contiguous(), keys, *tensors, max_row_keys, output
+            )
+            if flags is not None:
+                return output
         if glue:
             if row_lengths is None:
                 row_lengths = (row_ends - row_starts).to(torch.int32)
