@@ -841,10 +841,12 @@ class TestRouting(unittest.TestCase):
         spec=None,
         head=SimpleNamespace(stale=False),
         verify_lm_head=None,
+        hip=True,
     ):
         from sglang.srt.layers import logits_processor as lp
         from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.speculative import argmax_dtype, eagle_utils
 
         facts = SamplingFacts(**(facts or dict(all_greedy=True, any_greedy=True)))
         batch = SimpleNamespace(
@@ -860,7 +862,11 @@ class TestRouting(unittest.TestCase):
                 **(spec or {}),
             }
         )
-        with mock.patch.object(lp, "get_spec", lambda: spec):
+        with (
+            mock.patch.object(lp, "get_spec", lambda: spec),
+            mock.patch.object(argmax_dtype, "get_spec", lambda: spec),
+            mock.patch.multiple(eagle_utils, _is_hip=hip, _is_cpu=False, _is_xpu=False),
+        ):
             return lp.LogitsProcessor.verify_needs_argmax_only(
                 SimpleNamespace(greedy_head=head, verify_lm_head=verify_lm_head), batch
             )
@@ -872,8 +878,22 @@ class TestRouting(unittest.TestCase):
         self.assertFalse(self._verify(head=SimpleNamespace(stale=True)))
         self.assertFalse(self._verify(logprob=True))
         self.assertFalse(self._verify(verify_lm_head=object()))
-        # one sampled row among greedy ones
-        self.assertFalse(self._verify(facts=dict(any_greedy=True)))
+        for facts in (
+            dict(any_greedy=True),  # one sampled row among greedy ones
+            dict(need_top_k=True, need_top_p=True),  # generation_config.json's
+        ):
+            # ROCm commits the argmax of these too
+            self.assertTrue(self._verify(facts=facts))
+            self.assertFalse(self._verify(facts=facts, hip=False))
+            self.assertFalse(self._verify(facts=facts, logprob=True))
+            self.assertFalse(self._verify(facts={**facts, "penalties": True}))
+            sampled = dict(speculative_use_rejection_sampling=True)
+            self.assertFalse(self._verify(facts=facts, spec=sampled))
+            with mock.patch.dict(
+                os.environ, {"SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH": "1"}
+            ):
+                self.assertFalse(self._verify(facts=facts))
+                self.assertTrue(self._verify())
         for stage in (
             "grammar",
             "watermark",

@@ -15,6 +15,7 @@ from sglang.srt.utils.device import is_hip
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 
 logger = logging.getLogger(__name__)
 
@@ -59,14 +60,34 @@ def bind_argmax_in_head_dtype(
     )
 
 
-def verify_reads_only_argmax(batch: ScheduleBatch) -> bool:
-    """Whether nothing but the argmax of this verify's logits is read: no logprobs, no
-    stage that edits them, greedy rows."""
-    from sglang.srt.speculative.sharded_verify import sampling_allows_vocab_shards
+def verify_commits_argmax(facts: SamplingFacts, *, return_logprob: bool) -> bool:
+    """Whether an EAGLE verify with these sampling parameters reads nothing of its
+    logits but their argmax: no logprobs, no stage that edits them, and an accept that
+    commits the argmax (``_verify_uses_greedy``: on ROCm without rejection sampling
+    that is every accept, whatever the temperature)."""
+    if return_logprob or facts.edits_logits:
+        return False
+    if facts.all_greedy:
+        return True
+    # The post-verify graphs pick a sampled batch's accept by its own parameters.
+    if envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get():
+        return False
+    from sglang.srt.speculative import eagle_utils
 
+    return eagle_utils._verify_uses_greedy(
+        is_all_greedy=False,
+        is_cpu=eagle_utils._is_cpu,
+        is_hip=eagle_utils._is_hip,
+        is_xpu=eagle_utils._is_xpu,
+        use_rejection_sampling=get_spec().speculative_use_rejection_sampling,
+    )
+
+
+def verify_reads_only_argmax(batch: ScheduleBatch) -> bool:
+    """``verify_commits_argmax`` of a verify batch."""
     info = batch.sampling_info
-    return info is not None and sampling_allows_vocab_shards(
-        info.facts, return_logprob=batch.return_logprob, has_local_keys=False
+    return info is not None and verify_commits_argmax(
+        info.facts, return_logprob=batch.return_logprob
     )
 
 

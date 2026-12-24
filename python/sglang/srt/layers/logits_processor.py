@@ -852,16 +852,11 @@ class LogitsProcessor(nn.Module):
             or not forward_batch.forward_mode.is_target_verify()
         ):
             return False
-        from sglang.srt.speculative.sharded_verify import (
-            sampling_allows_vocab_shards,
-            spec_allows_vocab_shards,
-        )
+        from sglang.srt.speculative.argmax_dtype import verify_commits_argmax
+        from sglang.srt.speculative.sharded_verify import spec_allows_vocab_shards
 
-        # Same readers as a vocabulary shard on greedy rows: no logprobs, no logits edits.
-        return sampling_allows_vocab_shards(
-            info.facts,
-            return_logprob=forward_batch.return_logprob,
-            has_local_keys=False,
+        return verify_commits_argmax(
+            info.facts, return_logprob=forward_batch.return_logprob
         ) and spec_allows_vocab_shards(get_spec())
 
     def _batch_argmax_only(self, forward_batch: ForwardBatch) -> bool:

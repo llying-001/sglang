@@ -31,7 +31,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorO
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.speculative import argmax_dtype, eagle_worker_common
+from sglang.srt.speculative import argmax_dtype, eagle_utils, eagle_worker_common
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 ROWS, HIDDEN, VOCAB, HEAD_ROWS = 4, 16, 37, 40
@@ -198,7 +198,16 @@ class TestVerifyReaders(CustomTestCase):
     """run_eagle_verify up to its accept, with the forward's logits in BF16."""
 
     def _run(
-        self, *, facts, logprob=False, fused=True, post=None, layout=None, row_max=None
+        self,
+        *,
+        facts,
+        logprob=False,
+        fused=True,
+        post=None,
+        layout=None,
+        row_max=None,
+        hip=True,
+        rejection=False,
     ):
         seen = {}
         logits = torch.randn(4, 9).to(torch.bfloat16)
@@ -245,7 +254,10 @@ class TestVerifyReaders(CustomTestCase):
             return run
 
         c = eagle_worker_common
+        spec = SimpleNamespace(speculative_use_rejection_sampling=rejection)
         with (
+            mock.patch.object(argmax_dtype, "get_spec", lambda: spec),
+            mock.patch.multiple(eagle_utils, _is_hip=hip, _is_cpu=False, _is_xpu=False),
             mock.patch.object(c, "record_stream_for_v2_verify", lambda *a: None),
             mock.patch.object(c, "record_stream_each", lambda *a: None),
             mock.patch.object(c, "VerifyRows", mock.MagicMock()),
@@ -283,11 +295,22 @@ class TestVerifyReaders(CustomTestCase):
             self._run(facts=GREEDY), dict(adjust=bf16, fused=bf16, output=bf16)
         )
 
+    def test_sampled_rows_that_commit_the_argmax_read_bf16(self):
+        """ROCm without rejection sampling accepts greedily at any temperature."""
+        bf16 = torch.bfloat16
+        for facts in (dict(), dict(any_greedy=True), dict(need_top_p=True)):
+            self.assertEqual(
+                self._run(facts=facts), dict(adjust=bf16, fused=bf16, output=bf16)
+            )
+
     def test_every_other_reader_gets_fp32(self):
         fp32 = torch.float32
         for name, kw in {
-            "sampled": dict(facts=dict()),
-            "one sampled row": dict(facts=dict(any_greedy=True)),
+            "sampled": dict(facts=dict(), hip=False),
+            "one sampled row": dict(facts=dict(any_greedy=True), hip=False),
+            "rejection sampling": dict(facts=dict(), rejection=True),
+            "sampled, logprobs": dict(facts=dict(), logprob=True),
+            "sampled, penalties": dict(facts=dict(penalties=True)),
             "logprobs": dict(facts=GREEDY, logprob=True),
             "grammar": dict(facts={**GREEDY, "grammar": True}),
             "penalties": dict(facts={**GREEDY, "penalties": True}),
