@@ -13,7 +13,11 @@ the leading ``[num_layers, pool_size]`` dims + dtype, so they are addressed via 
 per-tensor pointer / stride / feature-length array. The kernel reads each
 tensor's real ``layer_stride`` / ``slot_stride``, so it is layout-general; it
 only requires the per-slot feature block to be contiguous. Temporal state
-(different dtype/shape) is handled by the caller with a plain indexed op.
+(different dtype/shape) is handled by the caller: with a plain indexed op, or where
+``can_fuse_state_slots`` holds with ``fused_copy_state_slots`` /
+``fused_clear_state_slots``. PyTorch splits the indexed op of a pool above its 32-bit
+offset range into many launches (for one slot of a 50 GB pool 40 to copy, 20 to clear)
+and copies through a scratch tensor.
 """
 
 from __future__ import annotations
@@ -170,6 +174,99 @@ def fused_copy_conv_slots(
         dst_arr,
         MAX_FEAT_BLOCKS=desc.max_feat_blocks,
         BLOCK=_BLOCK,
+    )
+
+
+@triton.jit
+def _state_slot_copy_kernel(
+    state_ptr,
+    src_arr,
+    dst_arr,
+    layer_stride,
+    slot_stride,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Strides and WORDS (one slot of one layer) in 8-byte words.
+    i = tl.program_id(1)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < WORDS
+    layer = state_ptr + tl.program_id(2).to(tl.int64) * layer_stride
+    src = layer + tl.load(src_arr + i).to(tl.int64) * slot_stride
+    dst = layer + tl.load(dst_arr + i).to(tl.int64) * slot_stride
+    tl.store(dst + offs, tl.load(src + offs, mask=mask, other=0), mask=mask)
+
+
+@triton.jit
+def _state_slot_clear_kernel(
+    state_ptr,
+    index_arr,
+    layer_stride,
+    slot_stride,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Strides and WORDS as in _state_slot_copy_kernel.
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    layer = state_ptr + tl.program_id(2).to(tl.int64) * layer_stride
+    slot = tl.load(index_arr + tl.program_id(1)).to(tl.int64) * slot_stride
+    zeros = tl.zeros((BLOCK,), dtype=tl.int64)
+    tl.store(layer + slot + offs, zeros, mask=offs < WORDS)
+
+
+def can_fuse_state_slots(state: torch.Tensor) -> bool:
+    """Whether fused_copy_state_slots / fused_clear_state_slots serve this ``[layers, slots, ...]`` pool."""
+    if not (state.is_cuda and state.dim() >= 3 and state.numel()):
+        return False
+    size = state.element_size()
+    return (
+        state[0, 0].is_contiguous()
+        and state[0, 0].numel() * size % 8 == 0
+        and state.stride(0) * size % 8 == 0
+        and state.stride(1) * size % 8 == 0
+        and state.data_ptr() % 8 == 0
+    )
+
+
+def fused_copy_state_slots(
+    state: torch.Tensor, src_indices: torch.Tensor, dst_indices: torch.Tensor
+) -> None:
+    """``state[:, dst] = state[:, src]`` in one launch, without a scratch tensor.
+    ``src`` and ``dst`` must be disjoint, as for ``fused_copy_conv_slots``."""
+    assert src_indices.shape == dst_indices.shape and src_indices.dim() == 1
+    if src_indices.numel() == 0:
+        return
+    size = state.element_size()
+    words = state[0, 0].numel() * size // 8
+    grid = (triton.cdiv(words, _BLOCK), src_indices.numel(), state.shape[0])
+    _state_slot_copy_kernel[grid](
+        state.view(torch.int64) if size != 8 else state,
+        src_indices.contiguous(),
+        dst_indices.contiguous(),
+        state.stride(0) * size // 8,
+        state.stride(1) * size // 8,
+        WORDS=words,
+        BLOCK=_BLOCK,
+        num_warps=4,
+    )
+
+
+def fused_clear_state_slots(state: torch.Tensor, indices: torch.Tensor) -> None:
+    """``state[:, indices] = 0`` in one launch."""
+    assert indices.dim() == 1
+    if indices.numel() == 0:
+        return
+    size = state.element_size()
+    words = state[0, 0].numel() * size // 8
+    grid = (triton.cdiv(words, _BLOCK), indices.numel(), state.shape[0])
+    _state_slot_clear_kernel[grid](
+        state.view(torch.int64) if size != 8 else state,
+        indices.contiguous(),
+        state.stride(0) * size // 8,
+        state.stride(1) * size // 8,
+        WORDS=words,
+        BLOCK=_BLOCK,
+        num_warps=4,
     )
 
 

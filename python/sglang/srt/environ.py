@@ -387,7 +387,8 @@ class Envs:
     # SGLANG_OPT_FUSED_REPLAY_METADATA, SGLANG_OPT_QSA_UNIFORM_EXTEND_LAYOUT,
     # SGLANG_OPT_SPEC_JOIN_RESULT_D2H, SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS,
     # SGLANG_OPT_SPEC_STATIC_DRAFT_LOOP, SGLANG_OPT_SPEC_ARGMAX_IN_HEAD_DTYPE,
-    # SGLANG_OPT_QWEN4_FUSED_VERIFY_GLUE, SGLANG_OPT_QSA_KV_STORE_AHEAD.
+    # SGLANG_OPT_QWEN4_FUSED_VERIFY_GLUE, SGLANG_OPT_QSA_KV_STORE_AHEAD,
+    # SGLANG_OPT_FUSED_STATE_SLOT_OPS, SGLANG_OPT_SPLIT_PLAIN_SOFTMAX.
     SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION = EnvBool(_default_gfx1250)
 
     # ===================================================================
@@ -2155,6 +2156,16 @@ class Envs:
     # torch.cat, and the checkpoint slots of a batch in one launch instead of 5. Follows
     # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION; 0 restores the launches.
     SGLANG_OPT_QWEN4_FUSED_VERIFY_GLUE = EnvBool(_amd_spec_step_default)
+    # The recurrent state (temporal) of a slot copy (cache hit) or clear (fresh request) in
+    # one launch in place, instead of indexed ops that PyTorch splits into ~40 / ~20
+    # launches for a pool above its 32-bit offset range; the same bytes. Follows
+    # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION.
+    SGLANG_OPT_FUSED_STATE_SLOT_OPS = EnvBool(_amd_spec_step_default)
+    # ROCm: a softmax without temperature over the vocabulary (the draft's proposal after a
+    # prefill) through the split-row kernels that the sampler's temperature softmax uses;
+    # torch.softmax gives a row to one work-group. Same argmax, probabilities within
+    # rounding. Follows SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION.
+    SGLANG_OPT_SPLIT_PLAIN_SOFTMAX = EnvBool(_amd_spec_step_default)
     # QSA layers of a captured decode / verify write their K / V before they wait for the
     # top-k of the indexer stream instead of after it; the same launches and bits. Follows
     # SGLANG_ENABLE_AMD_SPEC_STEP_OPTIMIZATION.

@@ -1449,6 +1449,16 @@ class MambaPool:
     def _should_fuse_slot_ops(self) -> bool:
         return self._conv_fuse_ok and not envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.get()
 
+    def _should_fuse_state_ops(self) -> bool:
+        from sglang.srt.mem_cache.mamba_slot_fused import can_fuse_state_slots
+
+        # Verified on gfx1250 only.
+        return (
+            envs.SGLANG_OPT_FUSED_STATE_SLOT_OPS.get()
+            and self._should_fuse_slot_ops()
+            and can_fuse_state_slots(self.mamba_cache.temporal)
+        )
+
     def _warmup_fused_copy_slot_kernel(self) -> None:
         """Warm the cache-hit-only fused COW kernel during pool initialization."""
         if not self._should_fuse_slot_ops() or self.mamba_cache.conv[0].shape[1] < 2:
@@ -1459,6 +1469,12 @@ class MambaPool:
 
         started = time.perf_counter()
         warmup_fused_copy_conv_slots(self._conv_slot_desc)
+        if self._should_fuse_state_ops():
+            from sglang.srt.mem_cache.mamba_slot_fused import fused_clear_state_slots
+
+            slots = torch.tensor([0, 1], device=self.mamba_cache.temporal.device)
+            self._copy_temporal_slots(src_indices=slots[:1], dst_indices=slots[1:])
+            fused_clear_state_slots(self.mamba_cache.temporal, slots[1:])
         logger.info(
             "Warmed fused Mamba slot copy kernel in %.3f ms",
             (time.perf_counter() - started) * 1000,
@@ -1477,7 +1493,11 @@ class MambaPool:
             for conv in self.mamba_cache.conv:
                 conv.index_fill_(1, idx64, 0)
         temporal = self.mamba_cache.temporal
-        if temporal.numel() > 0:
+        if self._should_fuse_state_ops():
+            from sglang.srt.mem_cache.mamba_slot_fused import fused_clear_state_slots
+
+            fused_clear_state_slots(temporal, idx64)
+        elif temporal.numel() > 0:
             temporal.index_fill_(1, idx64, 0)
 
     def _copy_temporal_slots(
@@ -1485,6 +1505,11 @@ class MambaPool:
     ) -> None:
         temporal = self.mamba_cache.temporal
         if temporal.numel() == 0:
+            return
+        if self._should_fuse_state_ops():
+            from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_state_slots
+
+            fused_copy_state_slots(temporal, src_indices, dst_indices)
             return
         num_slots = dst_indices.shape[0]
         slot_bytes = temporal.element_size() * (temporal.numel() // temporal.shape[1])

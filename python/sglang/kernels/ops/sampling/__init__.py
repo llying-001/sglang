@@ -61,6 +61,12 @@ def _use_jit_softmax() -> bool:
     return _JIT_SOFTMAX_CAPABILITY.is_satisfied_by(PlatformInfo.detect())
 
 
+def _split_plain_softmax() -> bool:
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_OPT_SPLIT_PLAIN_SOFTMAX.get()
+
+
 def softmax(
     logits: torch.Tensor,
     temperatures: Optional[torch.Tensor] = None,
@@ -84,7 +90,11 @@ def softmax(
             )
     if temperatures is not None and rows_per_request > 1:
         temperatures = temperatures.repeat_interleave(rows_per_request, dim=0)
-    if temperatures is not None and logits.is_cuda and torch.version.hip is not None:
+    if (
+        logits.is_cuda
+        and torch.version.hip is not None
+        and (temperatures is not None or _split_plain_softmax())
+    ):
         from sglang.kernels.ops.sampling.softmax_triton import (
             temperature_softmax,
         )

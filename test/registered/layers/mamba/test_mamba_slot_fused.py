@@ -17,8 +17,11 @@ import torch
 
 from sglang.srt.mem_cache.mamba_slot_fused import (
     build_conv_slot_descriptor,
+    can_fuse_state_slots,
     fused_clear_conv_slots,
+    fused_clear_state_slots,
     fused_copy_conv_slots,
+    fused_copy_state_slots,
     warmup_fused_copy_conv_slots,
 )
 from sglang.srt.utils import get_device
@@ -169,6 +172,60 @@ class TestMambaSlotFused(CustomTestCase):
                 get_device_module().synchronize()
                 for r, g in zip(ref, got):
                     self.assertTrue(torch.equal(r, g))
+
+    def test_state_copy_matches_reference(self):
+        # (layers, slots, per-slot shape, dtype, slots to copy); the odd block is
+        # shorter than one BLOCK of the kernel.
+        for layers, pool, shape, dtype, n in (
+            (3, 7, (6, 32, 64), torch.bfloat16, 1),
+            (2, 9, (6, 32, 64), torch.float32, 3),
+            (2, 5, (3, 4, 20), torch.bfloat16, 2),
+        ):
+            for index_dtype in (torch.int32, torch.int64):
+                with self.subTest(shape=shape, dtype=dtype, index=index_dtype):
+                    base = torch.randn(layers, pool, *shape, device=DEVICE).to(dtype)
+                    perm = torch.randperm(pool, device=DEVICE).to(index_dtype)
+                    src, dst = perm[:n], perm[n : 2 * n]
+                    ref, got = base.clone(), base.clone()
+                    _ref_copy([ref], src.long(), dst.long())
+                    self.assertTrue(can_fuse_state_slots(got))
+                    fused_copy_state_slots(got, src, dst)
+                    self.assertTrue(torch.equal(ref, got))
+                    _ref_clear([ref], src.long())
+                    fused_clear_state_slots(got, src)
+                    self.assertTrue(torch.equal(ref, got))
+
+    def test_state_copy_far_offsets(self):
+        # A pool of 9.4 GB: a 32-bit byte offset would wrap to another slot. Only the
+        # touched slots are written.
+        pool = torch.empty(
+            2, 3000, 48, 128, 128, dtype=torch.bfloat16, device=DEVICE
+        )
+        src, dst = (torch.tensor([i], device=DEVICE) for i in (2900, 2999))
+        value = torch.randn(2, 1, 48, 128, 128).to(torch.bfloat16)
+        pool[:, 2900:2901] = value.to(DEVICE)
+        pool[:, 2999:] = float("nan")
+        fused_copy_state_slots(pool, src, dst)
+        self.assertTrue(torch.equal(pool[:, 2999:].cpu(), value))
+        self.assertTrue(torch.equal(pool[:, 2900:2901].cpu(), value))
+        fused_clear_state_slots(pool, dst)
+        self.assertTrue((pool[:, 2999:] == 0).all().item())
+        self.assertTrue(torch.equal(pool[:, 2900:2901].cpu(), value))
+
+    def test_state_copy_strided_slots(self):
+        # The state inside a wider per-slot entry: the other bytes stay.
+        buf = torch.randn(2, 6, 5000, device=DEVICE).to(torch.bfloat16)
+        view = lambda b: b[:, :, 200:4296].unflatten(2, (4, 32, 32))
+        src = torch.tensor([4, 1], device=DEVICE)
+        dst = torch.tensor([0, 5], device=DEVICE)
+        ref, got = buf.clone(), buf.clone()
+        _ref_copy([view(ref)], src, dst)
+        self.assertTrue(can_fuse_state_slots(view(got)))
+        fused_copy_state_slots(view(got), src, dst)
+        self.assertTrue(torch.equal(ref, got))
+        _ref_clear([view(ref)], dst)
+        fused_clear_state_slots(view(got), dst)
+        self.assertTrue(torch.equal(ref, got))
 
     def test_strided_envelope_layout(self):
         # Page-major / unified pools store conv tensors as strided views into a
