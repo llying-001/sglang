@@ -218,7 +218,7 @@ def _runner(worker, *, static):
     worker.can_use_static_draft_loop = lambda max_bs: static
     server = {
         "deployment_attn_dp_size": 1,
-        "get_parallel": SimpleNamespace(pp_size=1),
+        "get_parallel": SimpleNamespace(pp_size=1, moe_ep_size=1),
         "get_flags": SimpleNamespace(
             capture=SimpleNamespace(enable_torch_compile=False)
         ),
