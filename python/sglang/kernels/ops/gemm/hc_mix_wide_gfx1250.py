@@ -1,5 +1,5 @@
 """The reduce and the up projection of ``hc_mix_opt`` in one launch, for the wide decode steps
-of Qwen3.8-Flash-Next on gfx1250 (20 to 32 rows: 5 to 8 requests in the target verify).
+of Qwen3.8-Flash-Next on gfx1250 (from 20 rows: 5 requests in the target verify).
 
 ``hc_mix_opt`` runs a site in three launches: down (split K), reduce (the 20 split partials to
 t = SiLU(sum / 4), the norms and the inject logits) and up. The reduce computes for a few tenths
@@ -8,11 +8,10 @@ the up projection's cold weights are not asked for before it has ended. Here bot
 
 * programs ``[0, n_red)`` reduce. They wait for nobody: they load partials that the launch before
   has written, and publish t with device-scope stores.
-* the other ``HS / 16`` programs project up. Waves 0 to 3 ask for their weights (four output
+* the other programs project up, ``HS / 16`` for each block of ``16 ROW_TILES`` rows. Waves 0 to 3 ask for their weights (four output
   columns of all four streams, the whole K = 320 in registers) and for the residual right away.
   Waves 4 to 7 poll t with device-scope loads, stage it in LDS and meet the others at the
-  program's only barrier. A program holds all rows, so the up weights are read once a site, not
-  once a row block.
+  program's only barrier. Up to one row block the up weights are read once a site.
 
 The hand-off needs no flag, no fence and no reset. t goes into cells of ``part`` that the down
 launch before has just set to zero: its inject block writes 64 columns but there are 4 inject
@@ -22,8 +21,8 @@ gives the same products. Every word is checked on its own, so the order in which
 arrive does not matter. A residual that is not finite makes these cells NaN, which reads as
 "there": such a row's output is NaN either way.
 
-No order of dispatch is assumed. The launch is taken only if the GPU has a WGP for each of its
-programs (``fits``), so the reducers run whether they start first or last; and they wait for
+No order of dispatch is assumed. The launch is taken only if all of its programs can be on the
+GPU at once (``fits``), so the reducers run whether they start first or last; and they wait for
 nobody, so they also end when another queue holds a part of the GPU for a while.
 
 A poll ends after ``POLL_LIMIT`` rounds at the latest. Words that are missing then become NaN: the
@@ -43,7 +42,7 @@ NP = R + BLOCK_N
 G_COL = R  # the inject partials, HC columns
 # t of 64 columns (32 words) goes into the zero half of the inject block.
 MAIL_COL = R + BLOCK_N // 2
-MIN_ROWS, MAX_ROWS = 20, 32  # measured on MI455X: no gain at 36 rows, a loss at 44
+MIN_ROWS, MAX_ROWS = 20, 96
 
 WAVE = 32
 UP_WAVES = 4  # up projection waves of a program, and as many that wait for t
@@ -64,9 +63,16 @@ CFG = dict(
     # program return in order: a first poll that is too early comes back empty behind the weights.
     # Measured with the real weights of all sites, 24 rows: 0 is slower than three launches, 32 best.
     POLL_DELAY=32,
-    # Programs on the GPU at once, one a WGP: with more, the reducers take two waves each.
-    MAX_GRID=256,
+    # 16-row tiles an up program holds. One program with all of 33 to 48 rows (three tiles) is
+    # slower than the reduce and the up kernel on their own.
+    ROW_TILES=2,
+    # Programs of a launch, for one and for more row blocks: with more, the reducers take two
+    # waves each.
+    MAX_GRID=(256, 512),
 )
+# Programs a WGP holds at least: eight waves of at most 144 VGPRs each (a SIMD has 1024 or more,
+# so seven such waves; a WGP has four SIMDs) and 21.5 KB of the 320 KB LDS.
+PROGRAMS_PER_WGP = 3
 
 
 @functools.lru_cache(maxsize=1)
@@ -82,11 +88,13 @@ def available() -> bool:
 
 @functools.lru_cache(maxsize=None)
 def fits(device_index: int, rows: int) -> bool:
-    """Whether every program can be resident at once with one a WGP (two fit: 32 KB of LDS and
-    eight waves of 192 VGPRs each). A compute partition or a smaller part has fewer WGPs: then
-    programs that wait for t could keep the ones that make it from starting."""
+    """Whether every program can be resident at once. A compute partition or a smaller part has
+    fewer WGPs: then programs that wait for t could keep the ones that make it from starting.
+    One row block keeps to one program a WGP."""
     count = torch.cuda.get_device_properties(device_index).multi_processor_count
-    return grid_of(rows)[0] + UP_PROGRAMS <= count
+    blocks = row_blocks(rows)
+    limit = count if blocks == 1 else PROGRAMS_PER_WGP * count
+    return grid_of(rows)[0] + UP_PROGRAMS * blocks <= limit
 
 
 def supported(x, w_up, norm_weight, inject_weight, hc, hs, spb, block_n) -> bool:
@@ -104,11 +112,16 @@ def supported(x, w_up, norm_weight, inject_weight, hc, hs, spb, block_n) -> bool
     )
 
 
+def row_blocks(rows: int) -> int:
+    return -(-rows // (16 * CFG["ROW_TILES"]))
+
+
 def grid_of(rows: int) -> tuple[int, int]:
     """(reduce programs, waves that work in each)."""
     lanes = rows * (T_QUADS + 1)
     one = -(-lanes // WAVE)
-    if one + UP_PROGRAMS <= CFG["MAX_GRID"]:
+    blocks = row_blocks(rows)
+    if one + UP_PROGRAMS * blocks <= CFG["MAX_GRID"][blocks > 1]:
         return one, 1
     return -(-lanes // (2 * WAVE)), 2
 
@@ -277,12 +290,12 @@ def _launcher(row_tiles: int, rows_16: bool, eps: float, poll_delay: int):
         return v
 
     @flyc.jit
-    def stage_program(lds_t, lds_rstd, r_part, r_ss, rows, lane_id):
+    def stage_program(lds_t, lds_rstd, r_part, r_ss, rows, row0, lane_id):
         # The norms of the rows, from the sums of squares (as the reducers take them).
         items = [lane_id + i * (UP_WAVES * WAVE) for i in range(N_RSTD)]
         sqs = []
         for it in items:
-            row, b = it // HC, it % HC
+            row, b = row0 + it // HC, it % HC
             live = row < rows
             sqs.append(
                 [
@@ -310,9 +323,9 @@ def _launcher(row_tiles: int, rows_16: bool, eps: float, poll_delay: int):
         its = [lane_id + i * (UP_WAVES * WAVE) for i in range(N_POLL)]
         rws = [it // (R // 8) for it in its]
         qs = [it - rw * (R // 8) for it, rw in zip(its, rws)]
-        lives = [rw < rows for rw in rws]
+        lives = [row0 + rw < rows for rw in rws]
         words = [
-            ((q // 8) * rows + rw) * NP + MAIL_COL + (q % 8) * 4
+            ((q // 8) * rows + row0 + rw) * NP + MAIL_COL + (q % 8) * 4
             for q, rw in zip(qs, rws)
         ]
 
@@ -367,7 +380,19 @@ def _launcher(row_tiles: int, rows_16: bool, eps: float, poll_delay: int):
 
     @flyc.jit
     def up_wave(
-        lds_t, lds_rstd, r_w, r_x, r_n, r_out, rows, stride_x, stride_out, u, wave, lane
+        lds_t,
+        lds_rstd,
+        r_w,
+        r_x,
+        r_n,
+        r_out,
+        rows,
+        stride_x,
+        stride_out,
+        row0,
+        u,
+        wave,
+        lane,
     ):
         # Lane (n, h): rows n + 16 ct of streams 2 h (accumulators 0 to 3) and 2 h + 1 (4 to 7),
         # output columns j0 to j0 + 3.
@@ -387,7 +412,9 @@ def _launcher(row_tiles: int, rows_16: bool, eps: float, poll_delay: int):
             [
                 load(
                     r_x,
-                    (t < rows).select((t * stride_x + b * HS + j0) // 2, OOB),
+                    (row0 + t < rows).select(
+                        ((row0 + t) * stride_x + b * HS + j0) // 2, OOB
+                    ),
                     2,
                 )
                 for b in brs
@@ -444,13 +471,13 @@ def _launcher(row_tiles: int, rows_16: bool, eps: float, poll_delay: int):
                     far = (gate * xn).shuffle_xor(fx.Int32(16), fx.Int32(WAVE))
                     part.append(fmath.fma(gate, xn, far))
                 out.append((part[0] + part[1]) * (1.0 / HC))
-            if (h == 0) & (ts[ct] < rows):
+            if (h == 0) & (row0 + ts[ct] < rows):
                 bo.buffer_store(
                     fx.Vector.from_elements(
                         [pair(out[0], out[1]), pair(out[2], out[3])], fx.Int32
                     ),
                     r_out,
-                    (ts[ct] * stride_out + j0) // 2,
+                    ((row0 + ts[ct]) * stride_out + j0) // 2,
                 )
 
     @flyc.kernel(name=f"hc_mix_wide_reduce_up_{ROWS_P}{'_full' if rows_16 else ''}")
@@ -488,6 +515,9 @@ def _launcher(row_tiles: int, rows_16: bool, eps: float, poll_delay: int):
                 wave,
             )
         else:
+            u = bid - n_red
+            block = (u * 205) >> 15  # u // UP_PROGRAMS, for u < 960
+            row0 = block * ROWS_P
             if wave < UP_WAVES:
                 up_wave(
                     lds_t,
@@ -499,13 +529,14 @@ def _launcher(row_tiles: int, rows_16: bool, eps: float, poll_delay: int):
                     rows,
                     stride_x,
                     stride_out,
-                    bid - n_red,
+                    row0,
+                    u - block * UP_PROGRAMS,
                     wave,
                     tid % WAVE,
                 )
             else:
                 stage_program(
-                    lds_t, lds_rstd, r_part, r_ss, rows, tid - UP_WAVES * WAVE
+                    lds_t, lds_rstd, r_part, r_ss, rows, row0, tid - UP_WAVES * WAVE
                 )
                 lds_barrier()
 
@@ -560,13 +591,13 @@ def launch_reduce_up(part, ss, g, w_up, x, norm_weight, out, eps: float) -> None
     assert part.is_contiguous() and ss.is_contiguous() and g.is_contiguous()
     n_red, red_waves = grid_of(m)
     _run_compiled(
-        _launcher(-(-m // 16), m % 16 == 0, float(eps), int(CFG["POLL_DELAY"])),
+        _launcher(CFG["ROW_TILES"], m % 16 == 0, float(eps), int(CFG["POLL_DELAY"])),
         *(int(t.data_ptr()) for t in (part, ss, g, w_up, x, norm_weight, out)),
         m,
         int(x.stride(0)),
         int(out.stride(0)),
         n_red,
         red_waves,
-        n_red + UP_PROGRAMS,
+        n_red + UP_PROGRAMS * row_blocks(m),
         fx.Stream(torch.cuda.current_stream(x.device).cuda_stream),
     )
