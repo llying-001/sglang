@@ -227,7 +227,8 @@ class TestInTreeTables(CustomTestCase):
             w_shuffled = shuffle_weight(w, (16, 16))
             if picks is None:
                 tuned = sorted(m for m in kernels if m & (m - 1))
-                picks = [*zip(tuned, tuned), (321, 352), (801, 832)]
+                decode = ((8, 8), (12, 16), (24, 32), (40, 48))
+                picks = [*decode, *zip(tuned, tuned), (321, 352), (801, 832)]
             for m, row in picks:
                 with self.subTest(n=n, m=m):
                     config = gemm_op_a8w8.get_GEMM_config_with_quant_type(
