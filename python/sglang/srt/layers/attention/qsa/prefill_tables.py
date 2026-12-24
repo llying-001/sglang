@@ -32,6 +32,11 @@ class QSAPrefillTables(msgspec.Struct, frozen=True):
     group_sequence_ids: torch.Tensor  # [G] int64
     member_rows: torch.Tensor  # [G] int64, query row of a group's first member
     pending_ring_slots: torch.Tensor  # [T] int64, as build_pending_ring_slots
+    # (rows, stride) -> int32 row starts in the top-k's logits, filled by the first layer
+    # of the forward for the others.
+    topk_row_offsets: dict[tuple[int, int], torch.Tensor] = msgspec.field(
+        default_factory=dict
+    )
 
 
 def upload_tables(
