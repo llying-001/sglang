@@ -14,6 +14,8 @@ import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
 
+from sglang.srt.environ import envs
+
 WIDTH = 4
 TOKENS = 4
 THREADS = 32
@@ -123,6 +125,20 @@ def filter_token(
 
 
 @gluon.jit
+def _filter_token_fast(
+    history, b_w, t: ttgl.constexpr, W: ttgl.constexpr, TILE: ttgl.constexpr
+):
+    """filter_token with fp32 products and 1 / d as rsqrt(d) ** 2: fewer instructions, and
+    closer to the exact value than products rounded to bf16."""
+    f32: ttgl.constexpr = ttgl.float32
+    acc = ttgl.zeros(history[t].shape, f32, TILE)
+    for j in ttgl.static_range(W):
+        acc += history[t + j].to(f32) * b_w[j].to(f32)
+    root = ttgl.rsqrt(1 + ttgl.exp(-acc))
+    return acc * root * root
+
+
+@gluon.jit
 def _conv_update_kernel(
     x,
     weight,
@@ -144,6 +160,7 @@ def _conv_update_kernel(
     W: ttgl.constexpr,
     G: ttgl.constexpr,
     C: ttgl.constexpr,
+    FAST: ttgl.constexpr,
 ):
     TILE: ttgl.constexpr = ttgl.BlockedLayout([1, C], [G, 1], [1, 1], [1, 0])
     i_n = ttgl.program_id(0)
@@ -167,7 +184,10 @@ def _conv_update_kernel(
 
     p_o = o + i_n * stride_o + channels
     for t in ttgl.static_range(S):
-        y = filter_token(history, b_w, t, W, TILE)
+        if FAST:
+            y = _filter_token_fast(history, b_w, t, W, TILE)
+        else:
+            y = filter_token(history, b_w, t, W, TILE)
         ttgl.store(p_o + t * stride_o_token, y.to(o.dtype.element_ty))
     # Step t's window is columns t + 1 .. t + 3 of the history: one row holds them all.
     p_window = window + row * stride_window + channel * (S + W - 2)
@@ -208,5 +228,6 @@ def launch(
         W=WIDTH,
         G=THREADS,
         C=CHANNELS_PER_THREAD,
+        FAST=envs.SGLANG_GFX1250_GDN_FAST_MATH.get(),
         num_warps=1,
     )
