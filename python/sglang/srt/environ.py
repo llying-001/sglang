@@ -1267,6 +1267,9 @@ class Envs:
     # In-tree rows for aiter's GEMM and fused-MoE tuned tables (utils/aiter_tuned_tables.py)
     # and DeepSeek-V4's in-tree Triton GEMM configs. 0 = use aiter as is.
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
+    # The rows of those tables whose gfx1250 FP8 GEMM tile runs its LDS loads ahead of the
+    # WMMAs (kernelName ..._la<D>). 0 = the tiles aiter and the other rows name.
+    SGLANG_AITER_LOADS_AHEAD_TILES = EnvBool(True)
     # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /

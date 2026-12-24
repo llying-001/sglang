@@ -99,6 +99,43 @@ class TestHipblasltRows(CustomTestCase):
                     self.assertEqual(out["M"].tolist(), kept)
 
 
+class TestModelRows(CustomTestCase):
+    def test_rows_with_architectures_are_for_those_models(self):
+        """A row that names architectures is read for them only, and goes on top of the rows
+        for every model; the switch leaves the loads-ahead tiles out."""
+        row = {"M": 1, "N": 2560, "K": 6144, "libtype": "flydsl", "splitK": 0}
+        tile = "flydsl_bpreshuffle_wmma_t32x32x1024_mw2_nw2_nb4_sk1_cm1_cn1"
+        with tempfile.TemporaryDirectory() as tmp:
+            csvs = _write_rows(
+                tmp,
+                "rows.csv",
+                [
+                    {**row, "kernelName": tile},
+                    {**row, "kernelName": tile + "_la3", "architectures": "A;B"},
+                    {**row, "kernelName": tile, "architectures": "C"},
+                ],
+            )
+            for switch, architectures, kept in (
+                ("1", (), [0]),
+                ("1", ("Other",), [0]),
+                ("1", ("B",), [0, 1]),
+                ("0", ("B",), [0]),
+                ("0", ("C",), [0, 2]),
+            ):
+                with (
+                    self.subTest(switch=switch, architectures=architectures),
+                    mock.patch.dict(
+                        os.environ, {"SGLANG_AITER_LOADS_AHEAD_TILES": switch}
+                    ),
+                    mock.patch.object(tables, "_aiter_has_flydsl", return_value=True),
+                    mock.patch.object(tables, "_aiter_runs_tile", return_value=True),
+                ):
+                    out = tables.read_intree_rows(
+                        tables.A8W8_BPRESHUFFLE, csvs, architectures
+                    )
+                    self.assertEqual(out.index.tolist(), kept)
+
+
 def _aiter_commit() -> str:
     try:
         version = importlib.metadata.version("amd-aiter")
@@ -107,6 +144,8 @@ def _aiter_commit() -> str:
     match = re.search(r"\+g([0-9a-f]+)", version)
     return match.group(1) if match else ""
 
+
+_QWEN38_FLASH_NEXT = "Qwen4ExpForConditionalGeneration"
 
 # the aiter the in-tree rows were checked against
 _TABLES_AITER = "acf8fdf93"
@@ -151,6 +190,39 @@ class TestInTreeTables(CustomTestCase):
                     self.assertEqual(
                         stats[tables.SUPERSEDED] + stats[tables.MISSING], 0, stats
                     )
+
+    def _merged(self, csvs, architectures):
+        table = tables.A8W8_BPRESHUFFLE
+        os.environ.pop(table.env, None)
+        type(AITER_CONFIGS).get_config_file.cache_clear()
+        out_dir = os.path.join(self.tmp, "out")
+        stats, path = tables.install_intree_table(table, csvs, out_dir, architectures)
+        return stats, pd.read_csv(path)
+
+    def test_loads_ahead_rows_leave_other_models_alone(self):
+        """Without Qwen3.8-Flash-Next's architecture aiter reads the table it reads without
+        the loads-ahead rows; with it only their rows (32 to 128 tokens) differ."""
+        table = tables.A8W8_BPRESHUFFLE
+        csvs = table.csv_paths()
+        others = [p for p in csvs if "loads_ahead" not in os.path.basename(p)]
+        self.assertEqual(len(others), len(csvs) - 1)
+        _, before = self._merged(others, ())
+        for architectures in ((), ("MiniMaxM3SparseForConditionalGeneration",)):
+            _, after = self._merged(csvs, architectures)
+            pd.testing.assert_frame_equal(before, after)
+        own = tables.read_intree_rows(table, csvs, (_QWEN38_FLASH_NEXT,))
+        own = own[own[tables.ARCHITECTURES].notna()]
+        if own.empty:
+            self.skipTest("this aiter has no loads-ahead tiles")
+        stats, after = self._merged(csvs, (_QWEN38_FLASH_NEXT,))
+        kernels = [
+            dict(zip(tables.row_keys(t, table.key_cols), t["kernelName"]))
+            for t in (before, after)
+        ]
+        changed = {k: v for k, v in kernels[1].items() if kernels[0].get(k) != v}
+        wanted = dict(zip(tables.row_keys(own, table.key_cols), own["kernelName"]))
+        self.assertEqual(changed, wanted)
+        self.assertEqual(len(after), len(kernels[1]))
 
     def test_bpreshuffle_gemm_takes_a_column_major_x_scale(self):
         """The gfx950 bpreshuffle GEMM takes a column-major x_scale at N=7168 K=768
@@ -243,6 +315,43 @@ class TestInTreeTables(CustomTestCase):
                         w_scale,
                         torch.empty(m, n, dtype=torch.bfloat16, device="cuda"),
                         config,
+                    )
+                    ref = (x.float() @ w.float().t()) * x_scale * w_scale.t()
+                    self.assertLess(rel_err(out, ref), 5e-3)
+
+        # Qwen3.8-Flash-Next's own rows, through the lookup it serves with
+        table = tables.A8W8_BPRESHUFFLE
+        _, path = tables.install_intree_table(
+            table,
+            table.csv_paths(),
+            out_dir=os.path.join(self.tmp, "out"),
+            architectures=(_QWEN38_FLASH_NEXT,),
+        )
+        rows = tables.read_intree_rows(table, table.csv_paths(), (_QWEN38_FLASH_NEXT,))
+        ahead = rows[rows[tables.ARCHITECTURES].notna()]
+        row_counts = (
+            *(1, 5, 16, 17, 20, 32, 33, 48, 52, 64, 76, 92, 116, 128, 129),
+            *(300, 900, 2700, 4200, 16384),
+        )
+        for (n, k), own in ahead.groupby(["N", "K"]):
+            w = (torch.randn(n, k, device="cuda") / 4).to(fp8)
+            w_scale = torch.rand(n, 1, device="cuda") + 0.5
+            w_shuffled = shuffle_weight(w, (16, 16))
+            own = dict(zip(own["M"], own["kernelName"]))
+            for m in row_counts:
+                with self.subTest(n=n, m=m):
+                    row = next((r for r in sorted(own) if m <= r), None)
+                    config = gemm_op_a8w8.get_GEMM_config_with_quant_type(
+                        m, n, k, fp8, path
+                    )
+                    if m > 16 and row is not None:
+                        self.assertEqual(config["kernelName"], own[row])
+                    else:
+                        self.assertNotIn("_la", config["kernelName"])
+                    x = (torch.randn(m, k, device="cuda") / 4).to(fp8)
+                    x_scale = torch.rand(m, 1, device="cuda") + 0.5
+                    out = aiter.gemm_a8w8_bpreshuffle(
+                        x, w_shuffled, x_scale, w_scale, dtype=torch.bfloat16
                     )
                     ref = (x.float() @ w.float().t()) * x_scale * w_scale.t()
                     self.assertLess(rel_err(out, ref), 5e-3)
