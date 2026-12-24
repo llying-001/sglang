@@ -155,8 +155,6 @@ def _solve_kernel(
     m_buf = ttgl.allocate_shared_memory(f32, [BT, BT], PLAIN)
     diag = ttgl.allocate_shared_memory(f32, [1, NB, BC, BC], PLAIN_3D).index(0)
     diag_rows = diag.reshape([NB * BC, BC])
-    x_buf = ttgl.allocate_shared_memory(f32, [NB * NB, BC, BC], PLAIN)
-    out = ttgl.allocate_shared_memory(dt, [BT, BT], OUT_SMEM)
     cdna5.tdm.async_wait(0)
 
     ROWS: ttgl.constexpr = ttgl.SliceLayout(1, ACC)
@@ -176,6 +174,10 @@ def _solve_kernel(
     b_beta = beta_in.reshape([BT]).load(layout=ROWS).to(f32)
     m_buf.store(ttgl.where(lower, b_kk, 0.0) * b_beta[:, None])
     diag.store(_invert_diagonal(m_buf, NB, BC, BT, DIAG))
+    # Allocated after the last read of k_in, whose memory they take: LDS bounds how many
+    # chunks a WGP solves at once.
+    x_buf = ttgl.allocate_shared_memory(f32, [NB * (NB - 1) // 2, BC, BC], PLAIN)
+    out = ttgl.allocate_shared_memory(dt, [BT, BT], OUT_SMEM)
 
     LHS: ttgl.constexpr = ttgl.DotOperandLayout(0, ACC_F32, 2)
     RHS: ttgl.constexpr = ttgl.DotOperandLayout(1, ACC_F32, 2)
@@ -188,7 +190,7 @@ def _solve_kernel(
         inv_b = diag_rows.slice(b * BC, BC)
         out_row.slice(b * BC, BC, dim=1).store(inv_b.load(layout=ACC_F32).to(dt))
         for c in ttgl.static_range(b):
-            x_slot = x_buf.index(b * NB + c)
+            x_slot = x_buf.index(b * (b - 1) // 2 + c)
             inv_c = diag_rows.slice(c * BC, BC).load(layout=RHS)
             if c == b - 1:
                 # The Triton kernel's association next to the diagonal: (inv m) inv.
@@ -200,7 +202,7 @@ def _solve_kernel(
                 b_p = cdna5.wmma(m_be, inv_c, zeros)
                 for e in ttgl.static_range(c + 1, b):
                     m_be = m_row.slice(e * BC, BC, dim=1).load(layout=LHS)
-                    x_ec = x_buf.index(e * NB + c).load(layout=RHS)
+                    x_ec = x_buf.index(e * (e - 1) // 2 + c).load(layout=RHS)
                     b_p = cdna5.wmma(m_be, x_ec, b_p)
                 b_p = ttgl.convert_layout(b_p, RHS)
                 b_x = -cdna5.wmma(inv_b.load(layout=LHS), b_p, zeros)
