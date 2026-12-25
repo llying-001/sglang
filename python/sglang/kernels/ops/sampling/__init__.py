@@ -61,6 +61,25 @@ def _use_jit_softmax() -> bool:
     return _JIT_SOFTMAX_CAPABILITY.is_satisfied_by(PlatformInfo.detect())
 
 
+@functools.cache
+def _is_gfx1250() -> bool:
+    from sglang.srt.utils import is_gfx1250_supported
+
+    return is_gfx1250_supported()
+
+
+def _use_split_softmax(logits: torch.Tensor, temperatures: torch.Tensor | None) -> bool:
+    """Whether the split-row kernels take these logits: with temperatures on ROCm, without
+    on gfx1250, where torch.softmax gives a whole row to one work-group."""
+    import torch
+
+    return (
+        logits.is_cuda
+        and torch.version.hip is not None
+        and (temperatures is not None or _is_gfx1250())
+    )
+
+
 def softmax(
     logits: torch.Tensor,
     temperatures: Optional[torch.Tensor] = None,
@@ -84,7 +103,7 @@ def softmax(
             )
     if temperatures is not None and rows_per_request > 1:
         temperatures = temperatures.repeat_interleave(rows_per_request, dim=0)
-    if temperatures is not None and logits.is_cuda and torch.version.hip is not None:
+    if _use_split_softmax(logits, temperatures):
         from sglang.kernels.ops.sampling.softmax_triton import (
             temperature_softmax,
         )
@@ -128,13 +147,6 @@ def softmax_sample(
 # Logits from which gfx1250 splits each row over workgroups. Its two launches take the GPU
 # less time at every size, but more host time; with fewer logits the difference is small.
 _GFX1250_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
-
-
-@functools.cache
-def _is_gfx1250() -> bool:
-    from sglang.srt.utils import is_gfx1250_supported
-
-    return is_gfx1250_supported()
 
 
 def argmax(logits: torch.Tensor) -> torch.Tensor:

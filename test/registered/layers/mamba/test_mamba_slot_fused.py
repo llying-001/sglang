@@ -15,13 +15,20 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
+from sglang.srt.environ import envs
+from sglang.srt.mem_cache import mamba_slot_fused
 from sglang.srt.mem_cache.mamba_slot_fused import (
     build_conv_slot_descriptor,
+    can_fuse_state_slots,
     fused_clear_conv_slots,
+    fused_clear_state_slots,
     fused_copy_conv_slots,
+    fused_copy_state_slots,
     warmup_fused_copy_conv_slots,
 )
-from sglang.srt.utils import get_device
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.utils import get_device, is_gfx1250_supported
 from sglang.srt.utils.device import get_device_module
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -241,6 +248,144 @@ class TestMambaSlotFused(CustomTestCase):
         get_device_module().synchronize()
         for r, g in zip(ref, got):
             self.assertTrue(torch.equal(r, g))
+
+
+@unittest.skipUnless(DEVICE == "cuda", "the state-slot kernels serve CUDA / ROCm only")
+class TestStateSlotsFused(CustomTestCase):
+    def test_state_copy_matches_reference(self):
+        # (layers, slots, per-slot shape, dtype, slots to copy); the odd block is
+        # shorter than one BLOCK of the kernel.
+        for layers, pool, shape, dtype, n in (
+            (3, 7, (6, 32, 64), torch.bfloat16, 1),
+            (2, 9, (6, 32, 64), torch.float32, 3),
+            (2, 5, (3, 4, 20), torch.bfloat16, 2),
+        ):
+            for index_dtype in (torch.int32, torch.int64):
+                with self.subTest(shape=shape, dtype=dtype, index=index_dtype):
+                    base = torch.randn(layers, pool, *shape, device=DEVICE).to(dtype)
+                    perm = torch.randperm(pool, device=DEVICE).to(index_dtype)
+                    src, dst = perm[:n], perm[n : 2 * n]
+                    ref, got = base.clone(), base.clone()
+                    _ref_copy([ref], src.long(), dst.long())
+                    self.assertTrue(can_fuse_state_slots(got))
+                    fused_copy_state_slots(got, src, dst)
+                    self.assertTrue(torch.equal(ref, got))
+                    _ref_clear([ref], src.long())
+                    fused_clear_state_slots(got, src)
+                    self.assertTrue(torch.equal(ref, got))
+
+    @unittest.skipUnless(DEVICE == "cuda" and is_gfx1250_supported(), "gfx1250 only")
+    def test_state_copy_far_offsets(self):
+        # A pool of 9.4 GB: a 32-bit byte offset would wrap to another slot. Only the
+        # touched slots are written.
+        pool = torch.empty(2, 3000, 48, 128, 128, dtype=torch.bfloat16, device=DEVICE)
+        src, dst = (torch.tensor([i], device=DEVICE) for i in (2900, 2999))
+        value = torch.randn(2, 1, 48, 128, 128).to(torch.bfloat16)
+        pool[:, 2900:2901] = value.to(DEVICE)
+        pool[:, 2999:] = float("nan")
+        fused_copy_state_slots(pool, src, dst)
+        self.assertTrue(torch.equal(pool[:, 2999:].cpu(), value))
+        self.assertTrue(torch.equal(pool[:, 2900:2901].cpu(), value))
+        fused_clear_state_slots(pool, dst)
+        self.assertTrue((pool[:, 2999:] == 0).all().item())
+        self.assertTrue(torch.equal(pool[:, 2900:2901].cpu(), value))
+
+    def test_state_copy_strided_slots(self):
+        # The state inside a wider per-slot entry: the other bytes stay.
+        buf = torch.randn(2, 6, 5000, device=DEVICE).to(torch.bfloat16)
+        view = lambda b: b[:, :, 200:4296].unflatten(2, (4, 32, 32))
+        src = torch.tensor([4, 1], device=DEVICE)
+        dst = torch.tensor([0, 5], device=DEVICE)
+        ref, got = buf.clone(), buf.clone()
+        _ref_copy([view(ref)], src, dst)
+        self.assertTrue(can_fuse_state_slots(view(got)))
+        fused_copy_state_slots(view(got), src, dst)
+        self.assertTrue(torch.equal(ref, got))
+        _ref_clear([view(ref)], dst)
+        fused_clear_state_slots(view(got), dst)
+        self.assertTrue(torch.equal(ref, got))
+
+    def test_declines_slots_without_whole_words(self):
+        for shape, dtype, served in (
+            ((2, 5, 4, 4), torch.bfloat16, True),
+            ((2, 5, 4, 3), torch.bfloat16, False),
+            ((2, 5, 4, 2), torch.float32, True),
+            ((2, 5, 4, 1), torch.float32, False),
+            ((2, 0, 4, 4), torch.bfloat16, False),
+        ):
+            with self.subTest(shape=shape, dtype=dtype):
+                state = torch.ones(shape, dtype=dtype, device=DEVICE)
+                self.assertEqual(can_fuse_state_slots(state), served)
+                if served:
+                    fused_clear_state_slots(state, torch.tensor([1], device=DEVICE))
+                    self.assertEqual(state.sum(), state[:, 1:].numel())
+        self.assertFalse(can_fuse_state_slots(torch.ones(2, 5, 4, 4)))
+
+    @unittest.skipUnless(is_gfx1250_supported(), "gfx1250 only")
+    def test_pool_ops_run_what_the_warmup_built(self):
+        kernels = (
+            mamba_slot_fused._state_slot_copy_kernel,
+            mamba_slot_fused._state_slot_clear_kernel,
+        )
+
+        def variants():
+            caches = [c for k in kernels for c in k.device_caches.values()]
+            return sum(len(c[0] if isinstance(c, tuple) else c) for c in caches)
+
+        shape = Mamba2StateShape.create(
+            tp_world_size=1,
+            intermediate_size=512,
+            n_groups=2,
+            num_heads=4,
+            head_dim=128,
+            state_size=128,
+            conv_kernel=4,
+        )
+        with envs.SGLANG_MAMBA_SSM_DTYPE.override("bfloat16"):
+            pool = HybridReqToTokenPool(
+                size=4,
+                mamba_size=8,
+                mamba_spec_state_size=4,
+                row_width=16,
+                device=DEVICE,
+                enable_memory_saver=False,
+                cache_params=Mamba2CacheParams(shape=shape, layers=[0, 1]),
+                mamba_layer_ids=[0, 1],
+                enable_mamba_extra_buffer=False,
+                speculative_num_draft_tokens=3,
+            ).mamba_pool
+        built = variants()
+        self.assertGreaterEqual(built, 2)
+        states = [pool.mamba_cache.temporal, *pool.mamba_cache.conv]
+        for state in states:
+            state.normal_()
+        want = [state.clone() for state in states]
+        with (
+            patch.object(
+                mamba_slot_fused, "fused_copy_state_slots", wraps=fused_copy_state_slots
+            ) as copy,
+            patch.object(
+                mamba_slot_fused,
+                "fused_clear_state_slots",
+                wraps=fused_clear_state_slots,
+            ) as clear,
+        ):
+            for dtype in (torch.int64, torch.int32):
+                # The batch concatenates slot ids that it cut out of the free list.
+                free = torch.arange(1, 9, device=DEVICE, dtype=dtype)
+                for src, dst in (
+                    (free[:1], torch.cat([free[3:4]])),
+                    (torch.cat([free[1:2], free[5:6]]), free[6:8]),
+                ):
+                    pool.copy_from(src, dst)
+                    _ref_copy(want, src.long(), dst.long())
+                for slots in (free[2:3], torch.cat([free[4:5], free[1:2]])):
+                    pool.clear_slots(slots)
+                    _ref_clear(want, slots.long())
+        self.assertEqual((copy.call_count, clear.call_count), (4, 4))
+        self.assertEqual(variants(), built)
+        for state, expected in zip(states, want):
+            self.assertTrue(torch.equal(state, expected))
 
 
 if __name__ == "__main__":

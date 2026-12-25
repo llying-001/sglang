@@ -1,4 +1,6 @@
-"""Split-row temperature softmax for sampling workloads."""
+"""Split-row softmax, with or without temperature, for sampling workloads."""
+
+from typing import Optional
 
 import torch
 import triton
@@ -22,11 +24,11 @@ def _partial_max_sumexp_kernel(
     logits_row_stride,
     vocab_size,
     num_splits,
+    HAS_TEMP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
-    t = tl.load(temperatures + row)
     offsets = split * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < vocab_size
     x = tl.load(
@@ -34,7 +36,8 @@ def _partial_max_sumexp_kernel(
         mask=mask,
         other=-float("inf"),
     )
-    x = x / t
+    if HAS_TEMP:
+        x = x / tl.load(temperatures + row)
     block_max = tl.max(x, axis=0)
     # Fully masked splits contribute zero without evaluating -inf - (-inf).
     safe_block_max = tl.where(block_max == -float("inf"), 0.0, block_max)
@@ -55,6 +58,7 @@ def _normalize_kernel(
     probs_row_stride,
     vocab_size,
     num_splits,
+    HAS_TEMP: tl.constexpr,
     BLOCK: tl.constexpr,
     SPLITS_BLOCK: tl.constexpr,
 ):
@@ -68,11 +72,12 @@ def _normalize_kernel(
     ps = tl.load(partial_sum + row * num_splits + s_offsets, mask=s_mask, other=0.0)
     m = tl.max(pm, axis=0)
     s = tl.sum(tl.where(s_mask, ps * tl.exp(pm - m), 0.0), axis=0)
-    t = tl.load(temperatures + row)
     offsets = split * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < vocab_size
     x = tl.load(logits + row * logits_row_stride + offsets, mask=mask, other=0.0)
-    p = tl.exp(x / t - m) / s
+    if HAS_TEMP:
+        x = x / tl.load(temperatures + row)
+    p = tl.exp(x - m) / s
     tl.store(probs + row * probs_row_stride + offsets, p, mask=mask)
 
 
@@ -86,10 +91,19 @@ def _split_geometry(rows: int, vocab_size: int):
     return block, triton.cdiv(vocab_size, block)
 
 
-def temperature_softmax(
-    logits: torch.Tensor, temperatures: torch.Tensor
+def _stock_softmax(
+    logits: torch.Tensor, temperatures: Optional[torch.Tensor]
 ) -> torch.Tensor:
-    """Apply temperature softmax, splitting eligible rows across CTAs."""
+    return torch.softmax(
+        logits if temperatures is None else logits / temperatures, dim=-1
+    )
+
+
+def temperature_softmax(
+    logits: torch.Tensor, temperatures: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """``softmax(logits / T)`` (T = 1 without ``temperatures``), splitting eligible rows
+    across CTAs."""
     if (
         logits.ndim != 2
         or logits.dtype != torch.float32
@@ -98,21 +112,21 @@ def temperature_softmax(
         or logits.stride(1) != 1
         or not logits.is_cuda
     ):
-        return torch.softmax(logits / temperatures, dim=-1)
+        return _stock_softmax(logits, temperatures)
 
     rows, vocab_size = logits.shape
-    t = temperatures.reshape(-1)
-    if (
+    t = None if temperatures is None else temperatures.reshape(-1)
+    if t is not None and (
         t.shape[0] != rows
         or t.stride(0) != 1
         or t.dtype != logits.dtype
         or t.device != logits.device
     ):
-        return torch.softmax(logits / temperatures, dim=-1)
+        return _stock_softmax(logits, temperatures)
 
     block, num_splits = _split_geometry(rows, vocab_size)
     if num_splits == 1:
-        return torch.softmax(logits / temperatures, dim=-1)
+        return _stock_softmax(logits, temperatures)
 
     probs = torch.empty_like(logits)
     partial_max = torch.empty(
@@ -129,6 +143,7 @@ def temperature_softmax(
         logits.stride(0),
         vocab_size,
         num_splits,
+        HAS_TEMP=t is not None,
         BLOCK=block,
         num_warps=8,
     )
@@ -142,6 +157,7 @@ def temperature_softmax(
         probs.stride(0),
         vocab_size,
         num_splits,
+        HAS_TEMP=t is not None,
         BLOCK=block,
         SPLITS_BLOCK=next_power_of_2(num_splits),
         num_warps=8,

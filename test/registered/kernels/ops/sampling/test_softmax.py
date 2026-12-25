@@ -7,10 +7,12 @@ register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd")
 
 import unittest
 from itertools import product
+from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.ops.sampling import softmax
+from sglang.kernels.ops.sampling import softmax, softmax_triton
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -57,6 +59,28 @@ class TestTemperatureSoftmax(CustomTestCase):
                 )
                 self.assert_matches_torch(logits, None)
                 self.assert_matches_torch(logits, self.temperatures(rows))
+
+    @unittest.skipUnless(is_gfx1250_supported(), "gfx1250 only")
+    def test_plain_softmax_split(self):
+        # Without a temperature: the split-row kernels, the argmax of torch.softmax and an
+        # error against fp64 that is not larger.
+        for rows, vocab_size in ((1, 131072), (3, 65537), (6, 248320)):
+            with self.subTest(rows=rows, vocab_size=vocab_size):
+                logits = torch.randn((rows, vocab_size), device="cuda") * 4
+                logits = logits.bfloat16().float()
+                logits[:, 5:9000] = -float("inf")
+                exact = torch.softmax(logits.double(), dim=-1)
+                stock = torch.softmax(logits, dim=-1)
+                with patch.object(
+                    softmax_triton, "_stock_softmax", side_effect=AssertionError
+                ):
+                    split = softmax(logits)
+                self.assertTrue(torch.equal(split.max(-1)[1], stock.max(-1)[1]))
+                error = [
+                    (p.double() - exact).abs().max().item() for p in (split, stock)
+                ]
+                self.assertLessEqual(error[0], error[1] + 1e-9)
+                torch.testing.assert_close(split, stock, rtol=2e-5, atol=1e-7)
 
     def test_noncontiguous_logits_fall_back(self):
         logits = torch.randn((4096, 3), dtype=torch.float32, device="cuda").T
