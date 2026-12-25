@@ -117,6 +117,12 @@ for _op in (
 ):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="qwen4_short_conv")
 del _op
+register_op(
+    "mamba.fused_mamba_track_slots",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="track_slots",
+)
 for _op in ("mamba.fused_lfm_short_conv_prefill", "mamba.fused_lfm_short_conv_decode"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="lfm_short_conv")
 del _op
